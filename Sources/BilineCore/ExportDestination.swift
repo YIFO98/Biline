@@ -65,7 +65,8 @@ public struct ExportDestination {
         _ dir: URL, root: URL, projectID: UUID, sourcePaths: [String]
     ) throws -> Bool {
         let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard dir.lastPathComponent == projectID.uuidString, root.lastPathComponent == "Work",
+        guard dir.lastPathComponent == projectID.uuidString,
+              (root.lastPathComponent == "Work" || root.lastPathComponent == "Biline_Work"),
               dir.standardizedFileURL.deletingLastPathComponent().path == root.standardizedFileURL.path else { return false }
         for folder in [dir, root, root.deletingLastPathComponent()] {
             let values = try folder.resourceValues(forKeys: keys)

@@ -40,6 +40,19 @@ public enum TranslationError: LocalizedError, Sendable {
     case httpFailure(statusCode: Int, chunkIndex: Int, detail: String)
     case malformedJSON(chunkIndex: Int, detail: String)
 
+    public static func describeHTTP429Body(_ body: Data, providerLabel: String) -> String {
+        let rawText = LogRedactor.redact(String(decoding: body.prefix(600), as: UTF8.self))
+        let low = rawText.lowercased()
+        if low.contains("resource_exhausted")
+            || low.contains("insufficient_quota")
+            || low.contains("exceeded your current quota")
+            || low.contains("quota")
+            || low.contains("billing") {
+            return "\(providerLabel) API 本月额度或配额已达上限（HTTP 429 Quota Exceeded），请切换另一引擎或检查官方账单额度"
+        }
+        return "\(providerLabel) 请求触发短时并发限流（HTTP 429 Rate Limit），请稍后重试"
+    }
+
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey(let p):
@@ -47,7 +60,10 @@ public enum TranslationError: LocalizedError, Sendable {
         case .budgetExceeded(let cur, let limit):
             return String(format: "本月累计费用 $%.3f 已达到预算熔断上限 $%.2f，已自动暂停防超支。", cur, limit)
         case .rateLimited(let idx, let total, let detail):
-            return "第 \(idx + 1)/\(total) 块遇到 API 429 限流，已保存的完整块可复用，未完成请求可能需要重试（\(detail)）。"
+            if total <= 1 {
+                return "\(detail)（已完成进度已安全保留，可切换另一引擎后重试）。"
+            }
+            return "第 \(idx + 1)/\(total) 块中止：\(detail)（已完成块可复用，未完成请求可切换引擎或稍后重试）。"
         case .httpFailure(let code, let idx, let detail):
             return "第 \(idx + 1) 块请求失败（HTTP \(code)），已完成块已安全落盘：\(detail)"
         case .malformedJSON(let idx, let detail):
@@ -590,7 +606,11 @@ public final class TranslationPipeline: @unchecked Sendable {
 
         let resp = try await transport.send(req)
         if resp.statusCode == 429 {
-            throw TranslationError.rateLimited(chunkIndex: chunkIndex, totalChunks: totalChunks, detail: "OpenAI 429")
+            throw TranslationError.rateLimited(
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks,
+                detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: "OpenAI")
+            )
         }
         guard (200..<300).contains(resp.statusCode) else {
             let errText = LogRedactor.redact(String(decoding: resp.body.prefix(240), as: UTF8.self))
@@ -660,7 +680,11 @@ public final class TranslationPipeline: @unchecked Sendable {
 
         let resp = try await transport.send(req)
         if resp.statusCode == 429 {
-            throw TranslationError.rateLimited(chunkIndex: chunkIndex, totalChunks: totalChunks, detail: "Gemini 429")
+            throw TranslationError.rateLimited(
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks,
+                detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: "Google Gemini")
+            )
         }
         guard (200..<300).contains(resp.statusCode) else {
             let errText = LogRedactor.redact(String(decoding: resp.body.prefix(240), as: UTF8.self))

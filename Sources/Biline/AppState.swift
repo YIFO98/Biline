@@ -42,7 +42,7 @@ enum SettingsPageTab: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .apiAndModels: return "API 与模型"
+        case .apiAndModels: return "快速开始"
         case .billingAndCache: return "费用与缓存"
         case .appearanceAndTools: return "外观与工具链"
         case .updatesAndAbout: return "更新与关于"
@@ -230,6 +230,11 @@ final class AppState: ObservableObject {
     @Published var selectedGlossaryPackIdInEditor: String = GlossaryPack.defaultPack.id
     @Published var glossary: [GlossaryEntry] = []
     @Published var stylePresets: [SubtitleStylePreset] = SubtitleStylePreset.builtInPresets
+    @Published var styleUndoStack: [SubtitleStylePreset] = []
+    @Published var styleRedoStack: [SubtitleStylePreset] = []
+    @Published var styleSessionBaseline: SubtitleStylePreset? = nil
+    private var styleHistoryProjectId: UUID? = nil
+    private var lastColorWheelPushAt: Date? = nil
     @Published var jobs: [TaskJob] = []
     @Published var usageRecords: [UsageRecord] = []
     @Published var logs: [RunLogEntry] = []
@@ -443,11 +448,43 @@ final class AppState: ObservableObject {
 
     private let transport: HTTPTransport
     #if BILINE_OFFLINE_TESTS
-    let workRoot = FileManager.default.temporaryDirectory.appendingPathComponent("BilineWindow-\(UUID())/Work")
+    let defaultWorkRoot = FileManager.default.temporaryDirectory.appendingPathComponent("BilineWindow-\(UUID())/Work")
+    var workRoot: URL { defaultWorkRoot }
     #else
-    private let workRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+    let defaultWorkRoot = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         .appendingPathComponent("Biline/Work", isDirectory: true)
+    var workRoot: URL {
+        switch settings.workspaceStorageMode {
+        case .customFolder:
+            let custom = settings.workspaceRootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !custom.isEmpty else { return defaultWorkRoot }
+            let expanded = (custom as NSString).expandingTildeInPath
+            let base = URL(fileURLWithPath: expanded, isDirectory: true)
+            if base.lastPathComponent == "Work" || base.lastPathComponent == "Biline_Work" {
+                return base
+            }
+            return base.appendingPathComponent("Biline_Work", isDirectory: true)
+        case .alongsideSourceVideo:
+            if let active = activeProject, let alongside = alongsideWorkRoot(for: active) {
+                return alongside
+            }
+            return defaultWorkRoot
+        case .systemDefault:
+            return defaultWorkRoot
+        }
+    }
     #endif
+
+    private func alongsideWorkRoot(for project: BilineProject) -> URL? {
+        #if BILINE_OFFLINE_TESTS
+        return nil
+        #else
+        guard let rawPath = project.videoPath ?? project.sourceSubtitlePath, !rawPath.isEmpty else { return nil }
+        let parent = URL(fileURLWithPath: rawPath).deletingLastPathComponent()
+        guard FileManager.default.fileExists(atPath: parent.path) else { return nil }
+        return parent.appendingPathComponent("Biline_Work", isDirectory: true)
+        #endif
+    }
 
     init(initialProjectId: UUID? = nil, store sqlStore: SQLiteStore = .sharedAppStore,
          keyStore: APIKeyStore = KeychainAPIKeyStore.shared, transport: HTTPTransport = URLSessionHTTPTransport()) {
@@ -567,7 +604,7 @@ final class AppState: ObservableObject {
             me.cacheStats = me.store.cacheCounts()
         }
         add(.bilineStylePresetsChanged) { me in
-            me.stylePresets = SubtitleStylePreset.builtInPresets + me.store.loadCustomStylePresets()
+            me.stylePresets = SubtitleStylePreset.mergingStoredOverrides(me.store.loadCustomStylePresets())
         }
     }
 
@@ -652,7 +689,7 @@ final class AppState: ObservableObject {
             selectedGlossaryPackIdInEditor = glossaryPacks.first?.id ?? GlossaryPack.defaultPack.id
         }
 
-        stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        stylePresets = SubtitleStylePreset.mergingStoredOverrides(store.loadCustomStylePresets())
         jobs = store.loadJobs()
         usageRecords = store.loadUsageRecords()
         logs = store.loadLogs(limit: 150)
@@ -810,6 +847,7 @@ final class AppState: ObservableObject {
         player.pause()
         isPlaying = false
         activeProject = project
+        resetStyleHistory(for: project)
         inspectSource()
         dismissedNoticeForProjectId = nil
         isMultiSelectMode = false
@@ -1026,8 +1064,182 @@ final class AppState: ObservableObject {
     }
 
     func projectWorkDirIfExists(for projectId: UUID) -> URL? {
-        let dir = workRoot.appendingPathComponent(projectId.uuidString, isDirectory: true)
-        return FileManager.default.fileExists(atPath: dir.path) ? dir : nil
+        let fm = FileManager.default
+        if let proj = (activeProject?.id == projectId ? activeProject : projects.first(where: { $0.id == projectId })),
+           let alongsideRoot = alongsideWorkRoot(for: proj) {
+            let candidate = alongsideRoot.appendingPathComponent(projectId.uuidString, isDirectory: true)
+            if fm.fileExists(atPath: candidate.path) { return candidate }
+        }
+        let primary = workRoot.appendingPathComponent(projectId.uuidString, isDirectory: true)
+        if fm.fileExists(atPath: primary.path) { return primary }
+        let fallback = defaultWorkRoot.appendingPathComponent(projectId.uuidString, isDirectory: true)
+        return fm.fileExists(atPath: fallback.path) ? fallback : nil
+    }
+
+    var displayWorkspaceRootPath: String {
+        switch settings.workspaceStorageMode {
+        case .alongsideSourceVideo:
+            return "与原视频同目录（<原片目录>/Biline_Work）"
+        case .customFolder:
+            return (workRoot.path as NSString).abbreviatingWithTildeInPath
+        case .systemDefault:
+            return (defaultWorkRoot.path as NSString).abbreviatingWithTildeInPath
+        }
+    }
+
+    var isUsingCustomWorkspaceRoot: Bool {
+        settings.workspaceStorageMode == .customFolder && !settings.workspaceRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func activeProjectSourceDirectoryLabel(_ project: BilineProject) -> String? {
+        guard let rawPath = project.videoPath ?? project.sourceSubtitlePath else { return nil }
+        let parent = URL(fileURLWithPath: rawPath).deletingLastPathComponent().path
+        return (parent as NSString).abbreviatingWithTildeInPath
+    }
+
+    /// Directly opens the project's primary working folder in Finder (source video's folder when available, otherwise its workspace folder).
+    func revealProjectFolderSmart(_ project: BilineProject) {
+        if let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) {
+            let folder = URL(fileURLWithPath: vPath).deletingLastPathComponent()
+            NSWorkspace.shared.open(folder)
+            return
+        }
+        if let sPath = project.sourceSubtitlePath, FileManager.default.fileExists(atPath: sPath) {
+            let folder = URL(fileURLWithPath: sPath).deletingLastPathComponent()
+            NSWorkspace.shared.open(folder)
+            return
+        }
+        let dir = projectWorkDirIfExists(for: project.id) ?? projectWorkDir(for: project.id)
+        NSWorkspace.shared.open(dir)
+    }
+
+    func revealProjectSourceInFinder(_ project: BilineProject) {
+        if let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: vPath)])
+            return
+        }
+        if let sPath = project.sourceSubtitlePath, FileManager.default.fileExists(atPath: sPath) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: sPath)])
+            return
+        }
+        revealProjectWorkspaceInFinder(project)
+    }
+
+    func revealProjectWorkspaceInFinder(_ project: BilineProject) {
+        let dir = projectWorkDirIfExists(for: project.id) ?? projectWorkDir(for: project.id)
+        NSWorkspace.shared.open(dir)
+    }
+
+    func revealWorkspaceRootInFinder() {
+        let root = workRoot
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(root)
+    }
+
+    func copyProjectSourcePath(_ project: BilineProject) {
+        let target = project.videoPath ?? project.sourceSubtitlePath ?? (projectWorkDirIfExists(for: project.id) ?? projectWorkDir(for: project.id)).path
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(target, forType: .string)
+        showToast("已复制路径到剪贴板")
+    }
+
+    private func recordPreviousWorkRootIfNeeded(_ oldRoot: URL, into updated: inout AppSettings) {
+        let std = oldRoot.standardizedFileURL.path
+        guard !std.isEmpty, std != defaultWorkRoot.standardizedFileURL.path else { return }
+        if !updated.previousWorkspaceRoots.contains(std) {
+            updated.previousWorkspaceRoots.append(std)
+        }
+    }
+
+    func setWorkspaceStorageMode(_ mode: WorkspaceStorageMode) {
+        let oldRoot = workRoot
+        var updated = settings
+        recordPreviousWorkRootIfNeeded(oldRoot, into: &updated)
+        updated.workspaceStorageMode = mode
+        if mode == .customFolder && updated.workspaceRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            saveSettings(updated)
+            chooseCustomWorkspaceRoot()
+            return
+        }
+        saveSettings(updated)
+        let leftover = inactiveWorkCacheBytes()
+        if leftover > 0 {
+            showToast("工作区已设为：\(mode.title)（旧目录残留 \(Self.formatBytes(leftover)) 缓存，可一键清理）")
+        } else {
+            showToast("工作区存放模式已设为：\(mode.title)")
+        }
+    }
+
+    func chooseCustomWorkspaceRoot() {
+        let panel = NSOpenPanel()
+        panel.title = "选择 Biline 工作区文件夹"
+        panel.message = "新建或运行工程产生的分块音频、对轴锚点与下载素材将统一存放在此文件夹内的 Biline_Work 目录。"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = workRoot
+        panel.prompt = "设为工作区目录"
+        if panel.runModal() == .OK, let picked = panel.url {
+            let oldRoot = workRoot
+            var updated = settings
+            recordPreviousWorkRootIfNeeded(oldRoot, into: &updated)
+            updated.workspaceStorageMode = .customFolder
+            updated.workspaceRootPath = picked.path
+            saveSettings(updated)
+            try? FileManager.default.createDirectory(at: workRoot, withIntermediateDirectories: true)
+            let leftover = inactiveWorkCacheBytes()
+            if leftover > 0 {
+                showToast("已设工作区：\((picked.path as NSString).abbreviatingWithTildeInPath)（旧目录残留 \(Self.formatBytes(leftover)) 可一键清理）")
+            } else {
+                showToast("已设工作区目录：\((picked.path as NSString).abbreviatingWithTildeInPath)")
+            }
+        }
+    }
+
+    func resetWorkspaceRootToDefault() {
+        let oldRoot = workRoot
+        var updated = settings
+        recordPreviousWorkRootIfNeeded(oldRoot, into: &updated)
+        updated.workspaceStorageMode = .systemDefault
+        updated.workspaceRootPath = ""
+        saveSettings(updated)
+        let leftover = inactiveWorkCacheBytes()
+        if leftover > 0 {
+            showToast("已恢复系统默认路径（旧目录残留 \(Self.formatBytes(leftover)) 缓存可一键清理）")
+        } else {
+            showToast("已恢复系统默认工作区路径")
+        }
+    }
+
+    func defaultExportDirectory(for project: BilineProject?) -> URL {
+        let desktop = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first!
+        let srcDir: URL? = {
+            guard let vPath = project?.videoPath, FileManager.default.fileExists(atPath: vPath) else { return nil }
+            return URL(fileURLWithPath: vPath).deletingLastPathComponent()
+        }()
+        switch settings.defaultExportDirMode {
+        case "desktop":
+            return desktop
+        case "custom":
+            let custom = settings.customExportDirPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !custom.isEmpty {
+                let u = URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+                if FileManager.default.fileExists(atPath: u.path) { return u }
+            }
+            return srcDir ?? desktop
+        default:
+            return srcDir ?? desktop
+        }
+    }
+
+    func saveDefaultExportDirectory(mode: String, customPath: String? = nil) {
+        var updated = settings
+        updated.defaultExportDirMode = mode
+        if let customPath {
+            updated.customExportDirPath = customPath
+        }
+        saveSettings(updated)
     }
 
     func projectLocalFilesBytes(for projectId: UUID) -> Int64 {
@@ -1035,10 +1247,127 @@ final class AppState: ObservableObject {
         return Self.directorySizeBytes(at: dir)
     }
 
+    private func activePreferredWorkRoots() -> Set<String> {
+        var active = Set<String>()
+        switch settings.workspaceStorageMode {
+        case .systemDefault:
+            active.insert(defaultWorkRoot.standardizedFileURL.path)
+        case .customFolder:
+            active.insert(workRoot.standardizedFileURL.path)
+        case .alongsideSourceVideo:
+            for p in projects {
+                if let a = alongsideWorkRoot(for: p) { active.insert(a.standardizedFileURL.path) }
+            }
+            if let a = activeProject.flatMap({ alongsideWorkRoot(for: $0) }) {
+                active.insert(a.standardizedFileURL.path)
+            }
+        }
+        return active
+    }
+
+    private func allCandidateWorkRoots() -> [URL] {
+        var seen = Set<String>()
+        var roots: [URL] = []
+        func add(_ u: URL) {
+            let p = u.standardizedFileURL.path
+            if seen.insert(p).inserted { roots.append(u) }
+        }
+        add(defaultWorkRoot)
+        add(workRoot)
+        for raw in settings.previousWorkspaceRoots {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let u = URL(fileURLWithPath: (trimmed as NSString).expandingTildeInPath, isDirectory: true)
+            if u.lastPathComponent == "Biline_Work" || u.lastPathComponent == "Work" {
+                add(u)
+            } else {
+                add(u.appendingPathComponent("Biline_Work", isDirectory: true))
+            }
+        }
+        for p in projects {
+            if let a = alongsideWorkRoot(for: p) { add(a) }
+        }
+        if let a = activeProject.flatMap({ alongsideWorkRoot(for: $0) }) { add(a) }
+        return roots
+    }
+
+    private func inactiveWorkRoots() -> [URL] {
+        let activePaths = activePreferredWorkRoots()
+        return allCandidateWorkRoots().filter { !activePaths.contains($0.standardizedFileURL.path) }
+    }
+
     func totalManagedWorkBytes() -> Int64 {
-        let root = workRoot
-        guard FileManager.default.fileExists(atPath: root.path) else { return 0 }
-        return Self.directorySizeBytes(at: root)
+        var total: Int64 = 0
+        for root in allCandidateWorkRoots() where FileManager.default.fileExists(atPath: root.path) {
+            total += Self.directorySizeBytes(at: root)
+        }
+        return total
+    }
+
+    func inactiveWorkCacheBytes() -> Int64 {
+        var total: Int64 = 0
+        for root in inactiveWorkRoots() where FileManager.default.fileExists(atPath: root.path) {
+            total += Self.directorySizeBytes(at: root)
+        }
+        return total
+    }
+
+    private func trashWorkRoots(_ roots: [URL]) -> (trashedDirs: Int, freedBytes: Int64) {
+        let fm = FileManager.default
+        let inputs = projects.flatMap { [$0.videoPath, $0.sourceSubtitlePath].compactMap { $0 } }
+        var trashedDirs = 0
+        var freedBytes: Int64 = 0
+        for root in roots {
+            guard fm.fileExists(atPath: root.path),
+                  let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+                continue
+            }
+            for dir in children {
+                guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                      let pid = UUID(uuidString: dir.lastPathComponent) else { continue }
+                guard (try? ExportDestination.canTrashWorkDirectory(dir, root: root, projectID: pid, sourcePaths: inputs)) == true else {
+                    continue
+                }
+                let bytes = Self.directorySizeBytes(at: dir)
+                if (try? fm.trashItem(at: dir, resultingItemURL: nil)) != nil {
+                    trashedDirs += 1
+                    freedBytes += bytes
+                }
+            }
+            // Remove empty Biline_Work shell folders so no leftover empty directories remain on disk
+            if root.lastPathComponent == "Biline_Work",
+               let remaining = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]),
+               remaining.isEmpty {
+                _ = try? fm.trashItem(at: root, resultingItemURL: nil)
+            }
+        }
+        let existingHistory = settings.previousWorkspaceRoots.filter { raw in
+            let p = (raw as NSString).expandingTildeInPath
+            return fm.fileExists(atPath: p)
+        }
+        if existingHistory != settings.previousWorkspaceRoots {
+            settings.previousWorkspaceRoots = existingHistory
+            try? store.saveSettings(settings)
+        }
+        return (trashedDirs, freedBytes)
+    }
+
+    @discardableResult
+    func trashInactiveWorkCaches() -> (trashedDirs: Int, freedBytes: Int64) {
+        guard Self.runningProjects.isEmpty else {
+            showToast("有工程正在处理中，暂不清理旧目录缓存。")
+            return (0, 0)
+        }
+        let res = trashWorkRoots(inactiveWorkRoots())
+        if res.trashedDirs > 0 {
+            let readable = Self.formatBytes(res.freedBytes)
+            log(.info, tag: "CLEAN", "已将旧工作区的 \(res.trashedDirs) 个残留缓存目录（约 \(readable)）移入废纸篓并移除空目录。")
+            showToast("已清理旧工作区残留缓存（\(readable) 已移入废纸篓）")
+            objectWillChange.send()
+        } else {
+            showToast("旧工作区已清空，没有残留缓存")
+        }
+        return res
     }
 
     @discardableResult
@@ -1047,37 +1376,16 @@ final class AppState: ObservableObject {
             showToast("有工程正在处理中，暂不清理临时缓存。")
             return (0, 0)
         }
-        let fm = FileManager.default
-        let root = workRoot
-        guard fm.fileExists(atPath: root.path),
-              let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
-            showToast("当前没有可清理的临时工作缓存")
-            return (0, 0)
-        }
-        let inputs = projects.flatMap { [$0.videoPath, $0.sourceSubtitlePath].compactMap { $0 } }
-        var trashedDirs = 0
-        var freedBytes: Int64 = 0
-        for dir in children {
-            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
-                  let pid = UUID(uuidString: dir.lastPathComponent) else { continue }
-            guard (try? ExportDestination.canTrashWorkDirectory(dir, root: root, projectID: pid, sourcePaths: inputs)) == true else {
-                continue
-            }
-            let bytes = Self.directorySizeBytes(at: dir)
-            if (try? fm.trashItem(at: dir, resultingItemURL: nil)) != nil {
-                trashedDirs += 1
-                freedBytes += bytes
-            }
-        }
-        if trashedDirs > 0 {
-            let readable = Self.formatBytes(freedBytes)
-            log(.info, tag: "CLEAN", "已将 \(trashedDirs) 个临时工作缓存目录（约 \(readable)）移入废纸篓，未触碰原视频与 AI 去重缓存。")
-            showToast("已将 \(trashedDirs) 个临时缓存目录（\(readable)）移入废纸篓")
+        let res = trashWorkRoots(allCandidateWorkRoots())
+        if res.trashedDirs > 0 {
+            let readable = Self.formatBytes(res.freedBytes)
+            log(.info, tag: "CLEAN", "已将 \(res.trashedDirs) 个临时工作缓存目录（约 \(readable)）移入废纸篓，未触碰原视频与 AI 去重缓存。")
+            showToast("已将 \(res.trashedDirs) 个临时缓存目录（\(readable)）移入废纸篓")
             objectWillChange.send()
         } else {
             showToast("当前没有可安全清理的临时工作缓存")
         }
-        return (trashedDirs, freedBytes)
+        return res
     }
 
     @discardableResult
@@ -1640,6 +1948,131 @@ final class AppState: ObservableObject {
         showToast("已按人声波形自动磁吸对齐")
     }
 
+    func startOfflineTimelineRecalibration() {
+        guard !isBusy, saveProblem == nil else {
+            showToast("当前有任务运行中或草稿待处理，请稍后再试。")
+            return
+        }
+        guard let project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
+            showToast("当前工程没有可用的本地视频文件，无法执行声纹对轴校准。")
+            return
+        }
+        guard !cues.isEmpty else {
+            showToast("当前还没有字幕条目，请先执行语音转写。")
+            return
+        }
+        let projectID = project.id
+        let revision = cueRevision
+        runningTaskHandle?.cancel()
+        runningTaskHandle = Task { @MainActor [weak self] in
+            guard let self, self.activeProject?.id == projectID, self.cueRevision == revision else { return }
+            await self.runOfflineTimelineRecalibration()
+        }
+    }
+
+    func runOfflineTimelineRecalibration() async {
+        guard var project = activeProject, let vPath = project.videoPath else { return }
+        let startCount = cues.count
+        var job = TaskJob(
+            projectId: project.id,
+            projectTitle: project.title,
+            kind: "transcribe",
+            status: .running,
+            progress: 0.05,
+            currentStage: .alignSegment,
+            detailMessage: "正在使用本机 Metal 重新校准时间轴（$0.00）…"
+        )
+        guard beginJob(project.id, jobId: job.id) else { return }
+        let recalibRevision = cueRevision
+        defer { endJob(project.id) }
+        upsertJob(job)
+        setBusy(true, label: "本机 Metal 离线重新对轴中（$0.00）…", progress: 0.05)
+        liveTask = LiveTaskBanner(
+            kind: .transcribe,
+            phase: .running,
+            title: "正在本机重新校准时间轴 · $0.00 离线",
+            subtitle: "正在扫描跨语种嵌入片段与词级锚点，不消耗任何云端 API 额度…",
+            progress: 0.05,
+            startedAt: Date()
+        )
+
+        do {
+            let workDir = projectWorkDirIfExists(for: project.id) ?? projectWorkDir(for: project.id)
+            let jobId = job.id
+            var recalibrated = try await TranscriptionService.recalibrateExistingCuesOffline(
+                videoURL: URL(fileURLWithPath: vPath),
+                existingCues: cues,
+                language: project.sourceLanguage,
+                settings: settings,
+                preset: project.customStyle,
+                workingDir: workDir,
+                onProgress: { [weak self] pct, msg in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeJobId == jobId else { return }
+                        self.busyProgress = pct
+                        self.busyLabel = msg
+                        self.liveTask?.progress = max(0.05, min(1.0, pct))
+                        self.liveTask?.subtitle = msg
+                        if var j = self.jobs.first(where: { $0.id == jobId }) {
+                            j.progress = pct
+                            j.detailMessage = msg
+                            self.upsertJob(j)
+                        }
+                    }
+                }
+            )
+            try Task.checkCancellation()
+            guard transcriptionStillCurrent(revision: recalibRevision, job: &job) else { return }
+            if let wf = waveform {
+                recalibrated = SegmentationAndQC.snapCuesToWaveformVAD(cues: recalibrated, waveform: wf, maxSnapWindowMs: 220)
+            }
+            let before = cues
+            let previousProject = activeProject
+            cues = recalibrated
+            project.plan[.alignSegment] = .completed(summary: "Metal 毫秒重校准")
+            activeProject = project
+            guard persistActiveProject() else {
+                activeProject = previousProject
+                cues = before
+                recomputeQC()
+                stopForDraftConflict(&job)
+                return
+            }
+            job.status = .completed
+            job.progress = 1.0
+            job.detailMessage = "时间轴离线重校准完成（\(startCount) → \(cues.count) 句 · $0.00）"
+            upsertJob(job)
+            log(.success, tag: "ALIGN", "本机 Metal 离线重新校准完成：\(startCount) → \(cues.count) 句（$0.00）。")
+            liveTask = LiveTaskBanner(
+                kind: .transcribe,
+                phase: .completed,
+                title: "时间轴重新校准完成 · 共 \(cues.count) 句（$0.00）",
+                subtitle: "已用本机 Metal 词锚与多语种片段恢复修复错轴挤句，未消耗云端 API",
+                progress: 1.0,
+                completedCount: cues.count,
+                totalCount: cues.count,
+                actualCostUSD: 0,
+                latestCueId: cues.first?.id
+            )
+            showToast("已完成全片时间轴离线重校准（\(cues.count) 句 · $0.00）")
+        } catch is CancellationError {
+            job.status = .cancelled
+            job.detailMessage = "已取消离线重校准，原时间轴保持不变"
+            upsertJob(job)
+            liveTask = nil
+            showToast("已取消离线重新对轴")
+        } catch {
+            job.status = .pausedResumable
+            job.errorMessage = error.localizedDescription
+            upsertJob(job)
+            liveTask?.phase = .failed
+            liveTask?.title = "离线重新对轴未完成"
+            liveTask?.errorReason = error.localizedDescription
+            log(.error, tag: "ALIGN", error.localizedDescription)
+            showToast(error.localizedDescription)
+        }
+    }
+
     // MARK: Import & Smart Skip Workflow
 
     func createProjectFromProbe(
@@ -2178,11 +2611,16 @@ final class AppState: ObservableObject {
             if let rl = rangeLabel {
                 job.detailMessage = "补转 \(rl) 新增 \(insertedCues.count) 句 · 总计 \(cues.count) 句（\(costTag)）"
                 log(.success, tag: "ASR", "\(engine.shortLabel) 局部补转 \(rl) 完成（\(result.modelUsed)）：新增 \(insertedCues.count) 句，合并后共 \(cues.count) 句，实花 \(costTag)。")
+                if let warn = result.warningMessage, !warn.isEmpty {
+                    log(.warning, tag: "ASR", warn)
+                    showToast(warn)
+                }
                 liveTask = LiveTaskBanner(
                     kind: .transcribe,
                     phase: .completed,
                     title: "局部补转完成 · 新增 \(insertedCues.count) 句",
                     subtitle: "区间 \(rl) 已合并入时间轴，当前共 \(cues.count) 句 · 实花 \(costTag)",
+                    errorReason: result.warningMessage,
                     progress: 1.0,
                     completedCount: insertedCues.count,
                     totalCount: cues.count,
@@ -2195,6 +2633,10 @@ final class AppState: ObservableObject {
                 let rescueNote = result.rescuedIntroCueCount > 0 ? " · 已确认补听片头 \(result.rescuedIntroCueCount) 句" : ""
                 job.detailMessage = "完成 \(cues.count) 句 · \(result.modelUsed)\(alignNote)\(rescueNote)（\(costTag)）"
                 log(.success, tag: "ASR", "\(engine.shortLabel) 转写完成（\(result.modelUsed)\(alignNote)\(rescueNote)）：生成 \(cues.count) 句，实花 \(costTag)，缓存命中 \(result.cacheHitChunks) 块。")
+                if let warn = result.warningMessage, !warn.isEmpty {
+                    log(.warning, tag: "ASR", warn)
+                    showToast(warn)
+                }
                 liveTask = LiveTaskBanner(
                     kind: .transcribe,
                     phase: .completed,
@@ -2202,6 +2644,7 @@ final class AppState: ObservableObject {
                         ? "语音转写完成 · 共 \(cues.count) 句（含补听片头 \(result.rescuedIntroCueCount) 句）"
                         : "语音转写完成 · 共 \(cues.count) 句",
                     subtitle: "\(result.modelUsed)\(alignNote) · 实花 \(costTag)（缓存复用 \(result.cacheHitChunks) 块）",
+                    errorReason: result.warningMessage,
                     progress: 1.0,
                     completedCount: cues.count,
                     totalCount: cues.count,
@@ -2239,10 +2682,11 @@ final class AppState: ObservableObject {
                 guard persistActiveProject() else { stopForDraftConflict(&job); return }
             }
             liveTask?.phase = .failed
-            liveTask?.title = "语音转写中断"
+            liveTask?.title = timeRangeMs == nil ? "语音转写中断" : "局部补转未完成"
             liveTask?.errorReason = error.localizedDescription
             liveTask?.canResume = true
             log(.error, tag: "ASR", error.localizedDescription)
+            showToast(error.localizedDescription)
         }
     }
 
@@ -3439,20 +3883,83 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: Style Preset & Export / Hardware Burn-in
+    // MARK: Style Undo / One-Click Revert, Presets & Export / Hardware Burn-in
 
-    /// Sliders publish the new style on every sample. Full-project QC, SQLite
-    /// and the cross-window notification run only when the drag ends.
+    private func resetStyleHistory(for project: BilineProject?) {
+        styleHistoryProjectId = project?.id
+        styleSessionBaseline = project?.customStyle
+        styleUndoStack.removeAll()
+        styleRedoStack.removeAll()
+        lastColorWheelPushAt = nil
+    }
+
+    private func ensureStyleHistoryContext(for project: BilineProject) {
+        if styleHistoryProjectId != project.id {
+            resetStyleHistory(for: project)
+        } else if styleSessionBaseline == nil {
+            styleSessionBaseline = project.customStyle
+        }
+    }
+
+    private func pushStyleUndoSnapshot(_ snapshot: SubtitleStylePreset) {
+        if let last = styleUndoStack.last, last.hasSameVisualStyle(as: snapshot) {
+            return
+        }
+        styleUndoStack.append(snapshot)
+        if styleUndoStack.count > 40 {
+            styleUndoStack.removeFirst(styleUndoStack.count - 40)
+        }
+        styleRedoStack.removeAll()
+    }
+
+    var canUndoStyle: Bool { !styleUndoStack.isEmpty }
+    var canRedoStyle: Bool { !styleRedoStack.isEmpty }
+
+    var activeMatchedPreset: SubtitleStylePreset? {
+        guard let project = activeProject else { return nil }
+        return stylePresets.first { $0.id == project.stylePresetId }
+    }
+
+    var isStyleModifiedFromPreset: Bool {
+        guard let project = activeProject, let matched = activeMatchedPreset else { return false }
+        return !project.customStyle.hasSameVisualStyle(as: matched)
+    }
+
+    var isStyleModifiedFromBaseline: Bool {
+        guard let project = activeProject, let baseline = styleSessionBaseline else { return false }
+        return !project.customStyle.hasSameVisualStyle(as: baseline)
+    }
+
+    var canQuickRevertStyle: Bool {
+        isStyleModifiedFromBaseline || isStyleModifiedFromPreset
+    }
+
+    /// Sliders publish the new style on every sample. Full-project QC, SQLite,
+    /// undo snapshot and cross-window notification run only when the drag ends.
     func beginStyleAdjustment() {
         guard let project = activeProject, adjustingStyle == nil else { return }
+        ensureStyleHistoryContext(for: project)
         adjustingStyle = (project.id, project.customStyle)
     }
 
     func editStyle(for id: UUID, _ change: (inout SubtitleStylePreset) -> Void) {
         guard var project = activeProject, project.id == id else { return }
+        ensureStyleHistoryContext(for: project)
         let previous = project.customStyle
         change(&project.customStyle)
         guard previous != project.customStyle else { return }
+        if adjustingStyle?.project != id {
+            // Coalesce rapid continuous ColorPicker drags while keeping every deliberate click undoable
+            let isColorOnlyChange = (previous.chineseTop.colorHex != project.customStyle.chineseTop.colorHex
+                                     || previous.originalBottom.colorHex != project.customStyle.originalBottom.colorHex)
+            let now = Date()
+            if isColorOnlyChange, let lastAt = lastColorWheelPushAt, now.timeIntervalSince(lastAt) < 0.45 {
+                lastColorWheelPushAt = now
+            } else {
+                pushStyleUndoSnapshot(previous)
+                lastColorWheelPushAt = isColorOnlyChange ? now : nil
+            }
+        }
         activeProject = project
         if adjustingStyle?.project != id { persistActiveProject() }
     }
@@ -3462,11 +3969,89 @@ final class AppState: ObservableObject {
         adjustingStyle = nil
         guard let project = activeProject, project.id == session.project,
               project.customStyle != session.initial else { return }
+        ensureStyleHistoryContext(for: project)
+        pushStyleUndoSnapshot(session.initial)
         persistActiveProject()
     }
 
-    func applyStylePreset(_ preset: SubtitleStylePreset) {
+    func undoStyleChange() {
+        finishStyleAdjustment()
+        guard var project = activeProject, let previous = styleUndoStack.popLast() else { return }
+        styleRedoStack.append(project.customStyle)
+        project.customStyle = previous
+        if stylePresets.contains(where: { $0.id == previous.id }) {
+            project.stylePresetId = previous.id
+        }
+        activeProject = project
+        showSafeZone = previous.isVerticalSafeZone || project.height > project.width
+        persistActiveProject()
+        showToast("已撤回上一步样式调整")
+    }
+
+    func redoStyleChange() {
+        finishStyleAdjustment()
+        guard var project = activeProject, let next = styleRedoStack.popLast() else { return }
+        styleUndoStack.append(project.customStyle)
+        project.customStyle = next
+        if stylePresets.contains(where: { $0.id == next.id }) {
+            project.stylePresetId = next.id
+        }
+        activeProject = project
+        showSafeZone = next.isVerticalSafeZone || project.height > project.width
+        persistActiveProject()
+        showToast("已恢复刚撤回的样式")
+    }
+
+    func resetStyleToSessionBaseline() {
+        finishStyleAdjustment()
+        guard var project = activeProject, let baseline = styleSessionBaseline else { return }
+        guard !project.customStyle.hasSameVisualStyle(as: baseline) else {
+            showToast("当前已经是修改前的样式")
+            return
+        }
+        pushStyleUndoSnapshot(project.customStyle)
+        project.customStyle = baseline
+        if stylePresets.contains(where: { $0.id == baseline.id }) {
+            project.stylePresetId = baseline.id
+        }
+        activeProject = project
+        showSafeZone = baseline.isVerticalSafeZone || project.height > project.width
+        persistActiveProject()
+        showToast("已一键还原到修改前的样式（可点「撤回」反悔）")
+    }
+
+    func resetStyleToSelectedPreset() {
+        finishStyleAdjustment()
         guard var project = activeProject else { return }
+        let target = activeMatchedPreset ?? .warmAmberDefault
+        guard !project.customStyle.hasSameVisualStyle(as: target) else {
+            showToast("当前已经是预设「\(target.name)」的默认参数")
+            return
+        }
+        pushStyleUndoSnapshot(project.customStyle)
+        project.stylePresetId = target.id
+        project.customStyle = target
+        activeProject = project
+        showSafeZone = target.isVerticalSafeZone || project.height > project.width
+        persistActiveProject()
+        showToast("已恢复预设「\(target.name)」默认参数")
+    }
+
+    func quickRevertStyle() {
+        if isStyleModifiedFromBaseline {
+            resetStyleToSessionBaseline()
+        } else if isStyleModifiedFromPreset {
+            resetStyleToSelectedPreset()
+        }
+    }
+
+    func applyStylePreset(_ preset: SubtitleStylePreset) {
+        finishStyleAdjustment()
+        guard var project = activeProject else { return }
+        ensureStyleHistoryContext(for: project)
+        if !project.customStyle.hasSameVisualStyle(as: preset) {
+            pushStyleUndoSnapshot(project.customStyle)
+        }
         project.stylePresetId = preset.id
         project.customStyle = preset
         activeProject = project
@@ -3475,44 +4060,117 @@ final class AppState: ObservableObject {
         showToast("已应用预设：\(preset.name)")
     }
 
-    func saveCurrentStyleAsPreset(name: String) {
-        guard var project = activeProject else { return }
+    func nextSuggestedPresetName() -> String {
+        let existing = Set(stylePresets.map(\.name))
+        for i in 1...99 {
+            let candidate = "我的样式 \(i)"
+            if !existing.contains(candidate) { return candidate }
+        }
+        return "我的自定义样式"
+    }
+
+    @discardableResult
+    func saveCurrentStyleAsPreset(name: String) -> Bool {
+        finishStyleAdjustment()
+        guard var project = activeProject else { return false }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else {
+            showToast("请先输入预设名称")
+            return false
+        }
         var copy = project.customStyle
         copy.id = "custom_\(UUID().uuidString.prefix(8))"
         copy.name = trimmed
         copy.isBuiltIn = false
-        try? store.saveStylePreset(copy)
-        stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        do {
+            try store.saveStylePreset(copy)
+        } catch {
+            showToast("保存预设失败：\(error.localizedDescription)")
+            return false
+        }
+        stylePresets = SubtitleStylePreset.mergingStoredOverrides(store.loadCustomStylePresets())
         project.stylePresetId = copy.id
+        project.customStyle = copy
+        styleSessionBaseline = copy
         activeProject = project
         persistActiveProject()
         broadcastSync(.bilineStylePresetsChanged)
-        showToast("已保存自建预设「\(trimmed)」（本机持久保存，所有工程通用）")
+        showToast("已保存自建预设「\(trimmed)」（所有工程通用）")
+        return true
     }
 
-    func overwriteCustomStylePreset(_ preset: SubtitleStylePreset) {
-        guard !preset.isBuiltIn, let current = activeProject?.customStyle else { return }
-        var copy = current
+    func isBuiltInPresetCustomized(_ preset: SubtitleStylePreset) -> Bool {
+        guard preset.isBuiltIn,
+              let factory = SubtitleStylePreset.builtInPresets.first(where: { $0.id == preset.id }) else {
+            return false
+        }
+        return !preset.hasSameVisualStyle(as: factory)
+    }
+
+    @discardableResult
+    func updateActiveStylePreset() -> Bool {
+        guard let matched = activeMatchedPreset else { return false }
+        return overwriteStylePreset(matched)
+    }
+
+    @discardableResult
+    func overwriteStylePreset(_ preset: SubtitleStylePreset) -> Bool {
+        finishStyleAdjustment()
+        guard var project = activeProject else { return false }
+        var copy = project.customStyle
         copy.id = preset.id
         copy.name = preset.name
-        copy.isBuiltIn = false
-        try? store.saveStylePreset(copy)
-        stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        copy.isBuiltIn = preset.isBuiltIn
+        do {
+            try store.saveStylePreset(copy)
+        } catch {
+            showToast("更新预设失败：\(error.localizedDescription)")
+            return false
+        }
+        stylePresets = SubtitleStylePreset.mergingStoredOverrides(store.loadCustomStylePresets())
+        project.stylePresetId = copy.id
+        project.customStyle = copy
+        styleSessionBaseline = copy
+        activeProject = project
+        persistActiveProject()
         broadcastSync(.bilineStylePresetsChanged)
-        showToast("已用当前样式更新预设「\(preset.name)」")
+        showToast("已更新预设「\(preset.name)」（之后所有工程均按新版生效）")
+        return true
+    }
+
+    func resetBuiltInPresetToFactory(_ preset: SubtitleStylePreset) {
+        guard preset.isBuiltIn,
+              let factory = SubtitleStylePreset.builtInPresets.first(where: { $0.id == preset.id }) else {
+            return
+        }
+        try? store.deleteStylePreset(id: preset.id)
+        stylePresets = SubtitleStylePreset.mergingStoredOverrides(store.loadCustomStylePresets())
+        if var p = activeProject, p.stylePresetId == preset.id {
+            pushStyleUndoSnapshot(p.customStyle)
+            p.customStyle = factory
+            styleSessionBaseline = factory
+            activeProject = p
+            showSafeZone = factory.isVerticalSafeZone || p.height > p.width
+            persistActiveProject()
+        }
+        broadcastSync(.bilineStylePresetsChanged)
+        showToast("已将预设「\(factory.name)」恢复为出厂默认参数")
     }
 
     func deleteCustomStylePreset(_ preset: SubtitleStylePreset) {
         guard !preset.isBuiltIn else {
-            showToast("内置预设不可删除")
+            showToast("内置预设不可删除，如需还原请点「恢复出厂默认参数」")
             return
         }
-        try? store.deleteStylePreset(id: preset.id)
-        stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        do {
+            try store.deleteStylePreset(id: preset.id)
+        } catch {
+            showToast("删除预设失败：\(error.localizedDescription)")
+            return
+        }
+        stylePresets = SubtitleStylePreset.mergingStoredOverrides(store.loadCustomStylePresets())
         if var p = activeProject, p.stylePresetId == preset.id {
-            p.stylePresetId = SubtitleStylePreset.builtInPresets.first?.id ?? "cinema_warm"
+            p.stylePresetId = SubtitleStylePreset.builtInPresets.first?.id ?? "preset_yt_warm_amber_16x9"
             activeProject = p
             persistActiveProject()
         }
@@ -3649,6 +4307,11 @@ final class AppState: ObservableObject {
         )
 
         do {
+            final class BurnThrottleBox: @unchecked Sendable {
+                var lastUIUpdate = Date.distantPast
+                var lastJobPersist = Date.distantPast
+            }
+            let throttle = BurnThrottleBox()
             let res = try await SubtitleBurner.burnHardSubtitlesNative(
                 sourceVideoURL: URL(fileURLWithPath: vPath),
                 outputVideoURL: outputURL,
@@ -3658,12 +4321,13 @@ final class AppState: ObservableObject {
                 codec: codec,
                 options: options,
                 sdrConsent: sdrConsent,
-                onProgress: { [weak self] p in
-                    Task { @MainActor [weak self] in
-                        if self?.activeJobId == jobId { self?.busyProgress = p }
-                    }
-                },
+                onProgress: nil,
                 onMetrics: { [weak self] m in
+                    let now = Date()
+                    guard now.timeIntervalSince(throttle.lastUIUpdate) >= 0.45 || m.progress >= 0.99 else { return }
+                    throttle.lastUIUpdate = now
+                    let shouldPersistJob = now.timeIntervalSince(throttle.lastJobPersist) >= 2.0 || m.progress >= 0.99
+                    if shouldPersistJob { throttle.lastJobPersist = now }
                     Task { @MainActor [weak self] in
                         guard let self, self.activeJobId == jobId else { return }
                         let pctText = String(format: "%.0f%%", m.progress * 100)
@@ -3672,11 +4336,14 @@ final class AppState: ObservableObject {
                         let msg = "\(deliveryTag) · \(pctText)（\(fpsText)\(etaPart)）"
                         self.busyProgress = m.progress
                         self.busyLabel = msg
-                        self.liveTask?.progress = max(0.03, min(1.0, m.progress))
-                        self.liveTask?.completedCount = m.renderedFrames
-                        self.liveTask?.totalCount = m.totalFrames
-                        self.liveTask?.subtitle = msg
-                        if var j = self.jobs.first(where: { $0.id == jobId }) {
+                        if var banner = self.liveTask {
+                            banner.progress = max(0.03, min(1.0, m.progress))
+                            banner.completedCount = m.renderedFrames
+                            banner.totalCount = m.totalFrames
+                            banner.subtitle = msg
+                            self.liveTask = banner
+                        }
+                        if shouldPersistJob, var j = self.jobs.first(where: { $0.id == jobId }) {
                             j.progress = m.progress
                             j.detailMessage = msg
                             self.upsertJob(j)
@@ -3805,7 +4472,18 @@ final class AppState: ObservableObject {
     }
 
     private func projectWorkDir(for projectId: UUID) -> URL {
-        let dir = workRoot.appendingPathComponent(projectId.uuidString, isDirectory: true)
+        if let existing = projectWorkDirIfExists(for: projectId) {
+            return existing
+        }
+        let baseRoot: URL = {
+            if settings.workspaceStorageMode == .alongsideSourceVideo,
+               let proj = (activeProject?.id == projectId ? activeProject : projects.first(where: { $0.id == projectId })),
+               let alongside = alongsideWorkRoot(for: proj) {
+                return alongside
+            }
+            return workRoot
+        }()
+        let dir = baseRoot.appendingPathComponent(projectId.uuidString, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }

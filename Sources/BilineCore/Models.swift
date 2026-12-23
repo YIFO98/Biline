@@ -204,6 +204,40 @@ public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
         value.isFinite ? min(300, max(-300, value)) : 0
     }
 
+    /// Compares all rendered typography, color, margin and alignment properties while ignoring preset metadata (`id`, `name`, `isBuiltIn`).
+    public func hasSameVisualStyle(as other: SubtitleStylePreset) -> Bool {
+        chineseTop == other.chineseTop
+            && originalBottom == other.originalBottom
+            && hasBackgroundBox == other.hasBackgroundBox
+            && abs(backgroundOpacity - other.backgroundOpacity) < 0.001
+            && abs(lineSpacing - other.lineSpacing) < 0.001
+            && abs(bottomMarginAt1080p - other.bottomMarginAt1080p) < 0.001
+            && abs(sideMarginRatio - other.sideMarginRatio) < 0.0001
+            && maxChineseCharsPerLine == other.maxChineseCharsPerLine
+            && maxSourceCharsPerLine == other.maxSourceCharsPerLine
+            && isVerticalSafeZone == other.isVerticalSafeZone
+            && horizontalAlignment == other.horizontalAlignment
+            && abs(horizontalOffsetAt1080p - other.horizontalOffsetAt1080p) < 0.001
+    }
+
+    /// Merges saved SQLite overrides onto built-in presets (preserving order and `isBuiltIn = true`)
+    /// and appends any user-created custom presets.
+    public static func mergingStoredOverrides(_ stored: [SubtitleStylePreset]) -> [SubtitleStylePreset] {
+        let overridesById = Dictionary(uniqueKeysWithValues: stored.map { ($0.id, $0) })
+        let builtInIds = Set(builtInPresets.map(\.id))
+        let mergedBuiltIns = builtInPresets.map { factory -> SubtitleStylePreset in
+            if var customized = overridesById[factory.id] {
+                customized.id = factory.id
+                customized.name = factory.name
+                customized.isBuiltIn = true
+                return customized
+            }
+            return factory
+        }
+        let customs = stored.filter { !builtInIds.contains($0.id) }
+        return mergedBuiltIns + customs
+    }
+
     public init(
         id: String = UUID().uuidString,
         name: String,
@@ -1412,6 +1446,33 @@ public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIter
     }
 }
 
+public enum WorkspaceStorageMode: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case alongsideSourceVideo = "alongside_source"
+    case customFolder = "custom_folder"
+    case systemDefault = "system_default"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .alongsideSourceVideo: return "与原视频同目录（推荐）"
+        case .customFolder: return "自定义统一文件夹"
+        case .systemDefault: return "系统默认缓存目录"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .alongsideSourceVideo:
+            return "在原视频旁自动创建 Biline_Work 目录，原片、任务缓存和成片集中在一起，访达一眼找到。"
+        case .customFolder:
+            return "将所有工程的工作区统一存放在你指定的固定文件夹（如桌面或外置盘）。"
+        case .systemDefault:
+            return "存放在系统 Application Support/Biline/Work，保持你的视频素材文件夹清爽无额外目录。"
+        }
+    }
+}
+
 public struct AppSettings: Codable, Hashable, Sendable {
     public var appearanceMode: AppAppearanceMode
     public var transcriptionEngine: TranscriptionEngine
@@ -1431,6 +1492,12 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var localASREngine: LocalASREngine
     public var whisperModelPath: String
     public var whisperCLIPath: String
+    public var workspaceStorageMode: WorkspaceStorageMode
+    public var workspaceRootPath: String
+    public var previousWorkspaceRoots: [String]
+    public var defaultExportDirMode: String // "source" | "desktop" | "custom"
+    public var customExportDirPath: String
+    public var askExportLocationOnSave: Bool
     public var ytdlpPath: String
     public var ffmpegPath: String
     public var autoConfirmThresholdUSD: Double
@@ -1460,6 +1527,12 @@ public struct AppSettings: Codable, Hashable, Sendable {
         localASREngine: LocalASREngine = .whisperCLI,
         whisperModelPath: String = "",
         whisperCLIPath: String = "/opt/homebrew/bin/whisper-cli",
+        workspaceStorageMode: WorkspaceStorageMode = .systemDefault,
+        workspaceRootPath: String = "",
+        previousWorkspaceRoots: [String] = [],
+        defaultExportDirMode: String = "source",
+        customExportDirPath: String = "",
+        askExportLocationOnSave: Bool = false,
         ytdlpPath: String = "",
         ffmpegPath: String = "/opt/homebrew/bin/ffmpeg",
         autoConfirmThresholdUSD: Double = 0.05,
@@ -1488,6 +1561,12 @@ public struct AppSettings: Codable, Hashable, Sendable {
         self.localASREngine = localASREngine
         self.whisperModelPath = whisperModelPath
         self.whisperCLIPath = whisperCLIPath
+        self.workspaceStorageMode = workspaceStorageMode
+        self.workspaceRootPath = workspaceRootPath
+        self.previousWorkspaceRoots = previousWorkspaceRoots
+        self.defaultExportDirMode = defaultExportDirMode
+        self.customExportDirPath = customExportDirPath
+        self.askExportLocationOnSave = askExportLocationOnSave
         self.ytdlpPath = ytdlpPath
         self.ffmpegPath = ffmpegPath
         self.autoConfirmThresholdUSD = autoConfirmThresholdUSD
@@ -1505,6 +1584,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         case defaultProvider, defaultOpenAIModel, defaultGeminiModel
         case editorialProvider, editorialOpenAIModel, editorialGeminiModel, editorialPolishStyle
         case openAIBaseURL, localASREngine, whisperModelPath, whisperCLIPath
+        case workspaceStorageMode, workspaceRootPath, previousWorkspaceRoots, defaultExportDirMode, customExportDirPath, askExportLocationOnSave
         case ytdlpPath, ffmpegPath, autoConfirmThresholdUSD, monthlyBudgetLimitUSD
         case chunkSizeCues, defaultBurnCodec
         case discoveredOpenAIModels, discoveredGeminiModels, modelsLastSyncedAt
@@ -1531,6 +1611,16 @@ public struct AppSettings: Codable, Hashable, Sendable {
         localASREngine = (try? c.decodeIfPresent(LocalASREngine.self, forKey: .localASREngine)) ?? d.localASREngine
         whisperModelPath = (try? c.decodeIfPresent(String.self, forKey: .whisperModelPath)) ?? d.whisperModelPath
         whisperCLIPath = (try? c.decodeIfPresent(String.self, forKey: .whisperCLIPath)) ?? d.whisperCLIPath
+        workspaceRootPath = (try? c.decodeIfPresent(String.self, forKey: .workspaceRootPath)) ?? d.workspaceRootPath
+        previousWorkspaceRoots = (try? c.decodeIfPresent([String].self, forKey: .previousWorkspaceRoots)) ?? []
+        if let explicitMode = try? c.decodeIfPresent(WorkspaceStorageMode.self, forKey: .workspaceStorageMode) {
+            workspaceStorageMode = explicitMode
+        } else {
+            workspaceStorageMode = workspaceRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .systemDefault : .customFolder
+        }
+        defaultExportDirMode = (try? c.decodeIfPresent(String.self, forKey: .defaultExportDirMode)) ?? d.defaultExportDirMode
+        customExportDirPath = (try? c.decodeIfPresent(String.self, forKey: .customExportDirPath)) ?? d.customExportDirPath
+        askExportLocationOnSave = (try? c.decodeIfPresent(Bool.self, forKey: .askExportLocationOnSave)) ?? d.askExportLocationOnSave
         ytdlpPath = (try? c.decodeIfPresent(String.self, forKey: .ytdlpPath)) ?? d.ytdlpPath
         ffmpegPath = (try? c.decodeIfPresent(String.self, forKey: .ffmpegPath)) ?? d.ffmpegPath
         autoConfirmThresholdUSD = (try? c.decodeIfPresent(Double.self, forKey: .autoConfirmThresholdUSD)) ?? d.autoConfirmThresholdUSD

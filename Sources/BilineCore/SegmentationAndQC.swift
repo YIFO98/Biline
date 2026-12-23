@@ -162,14 +162,23 @@ public enum SegmentationAndQC {
             if let prev = bucket.last {
                 let gap = word.startMs - prev.endMs
                 let candidateText = joinWordsSmartly(bucket.map(\.word) + [word.word])
+                let isCJKCandidate = usesUnspacedScript(candidateText)
+                let effectiveMaxChars = isCJKCandidate ? min(maxSourceChars, 26) : maxSourceChars
                 let spanMs = word.endMs - bucket[0].startMs
                 let prevEndsSentence = prev.word.hasSuffix(".") || prev.word.hasSuffix("?") || prev.word.hasSuffix("!") ||
                     prev.word.hasSuffix("。") || prev.word.hasSuffix("？") || prev.word.hasSuffix("！")
-                let prevSoftBreak = prev.word.hasSuffix(",") || prev.word.hasSuffix("，") || prev.word.hasSuffix(";") || prev.word.hasSuffix("；")
+                let prevSoftBreak = prev.word.hasSuffix(",") || prev.word.hasSuffix("，") || prev.word.hasSuffix("、") ||
+                    prev.word.hasSuffix(";") || prev.word.hasSuffix("；")
+                let minSplitGap: Int = {
+                    if isCJKCandidate && !prevEndsSentence && !prevSoftBreak && joinWordsSmartly(bucket.map(\.word)).count <= 4 {
+                        return max(pauseGapMs, 750)
+                    }
+                    return pauseGapMs
+                }()
 
-                if prevEndsSentence || gap >= pauseGapMs || candidateText.count > maxSourceChars || spanMs > maxDurationMs {
+                if prevEndsSentence || gap >= minSplitGap || candidateText.count > effectiveMaxChars || spanMs > maxDurationMs {
                     flush()
-                } else if prevSoftBreak && candidateText.count > Int(Double(maxSourceChars) * 0.72) {
+                } else if prevSoftBreak && candidateText.count > Int(Double(effectiveMaxChars) * 0.72) {
                     flush()
                 }
             }
@@ -185,7 +194,7 @@ public enum SegmentationAndQC {
         SubtitleCodec.containsCJK(text) || text.unicodeScalars.contains { (0x3040...0x30FF).contains($0.value) }
     }
 
-    private static func joinWordsSmartly(_ tokens: [String]) -> String {
+    public static func joinWordsSmartly(_ tokens: [String]) -> String {
         var out = ""
         for raw in tokens {
             let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)

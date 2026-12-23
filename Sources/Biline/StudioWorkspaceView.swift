@@ -67,7 +67,7 @@ struct LiveSubtitleOverlayView: View {
                             .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
                             .foregroundColor(Color(hex: "#F6C95E").opacity(0.68))
 
-                        Text(isVert ? "9:16 字幕安全区" : "16:9 字幕安全区")
+                        Text(isVert ? "9:16 安全区 · 仅预览不烧录" : "16:9 安全区 · 仅预览不烧录")
                             .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                             .foregroundColor(Color(hex: "#F6C95E").opacity(0.92))
                             .padding(.horizontal, 6)
@@ -92,6 +92,7 @@ struct LiveSubtitleOverlayView: View {
 struct StudioWorkspaceView: View {
     @EnvironmentObject var state: AppState
     @StateObject private var preview = StylePreviewWindow()
+    @State private var taskBannerCollapsed = false
 
     private var canPreviewStyle: Bool {
         state.activeProject != nil && !state.showCinemaPreview
@@ -100,55 +101,62 @@ struct StudioWorkspaceView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            if let task = state.liveTask {
-                liveTaskActivityBanner(task)
-                    .transition(.move(edge: .top).combined(with: .opacity))
-                Divider().background(BilineTheme.border)
-            }
-
-            GeometryReader { area in
-                let layout = state.editLayout
-                let inspector = state.showStyleInspector
-                let size = layout.dimensions(in: area.size, inspector: inspector)
-                let space = max(1, size.upper + size.lower)
-                VStack(spacing: 0) {
-                    HStack(spacing: 0) {
-                        if layout.indexVisible {
-                            subtitleTablePane
-                                .frame(width: layout.indexWidth, height: size.upper, alignment: .top)
-                                .clipped()
-                            EditDivider(vertical: true, value: layout.indexWidth,
-                                        reset: EditLayout.defaultIndex) { width in
-                                state.editLayout.resizeIndex(to: width)
-                            }
-                        }
-                        EditMonitor(state: state, preview: preview, options: preview.options)
-                            .frame(width: size.viewer, height: size.upper)
-                        if inspector {
-                            InlineStyleDrawer()
-                                .frame(width: EditLayout.inspectorWidth, height: size.upper)
-                                .overlay(alignment: .leading) { Divider().background(BilineTheme.border) }
-                                .clipped()
+        GeometryReader { area in
+            let layout = state.editLayout
+            let inspector = state.showStyleInspector
+            let size = layout.dimensions(in: area.size, inspector: inspector)
+            let space = max(1, size.upper + size.lower)
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    if layout.indexVisible {
+                        subtitleTablePane
+                            .frame(width: layout.indexWidth, height: size.upper, alignment: .top)
+                            .clipped()
+                        EditDivider(vertical: true, value: layout.indexWidth,
+                                    reset: EditLayout.defaultIndex) { width in
+                            state.editLayout.resizeIndex(to: width)
                         }
                     }
-                    .frame(width: area.size.width, height: size.upper, alignment: .leading)
-                    .clipped()
-
-                    EditDivider(vertical: false, value: size.upper,
-                                reset: space * EditLayout.defaultFraction) { height in
-                        state.editLayout.resizeStage(to: height / space)
+                    EditMonitor(state: state, preview: preview, options: preview.options)
+                        .frame(width: size.viewer, height: size.upper)
+                    if inspector {
+                        InlineStyleDrawer()
+                            .frame(width: EditLayout.inspectorWidth, height: size.upper)
+                            .overlay(alignment: .leading) { Divider().background(BilineTheme.border) }
+                            .clipped()
                     }
-
-                    WaveformTimelineView()
-                        .background(StudioFocusRegion(focus: state.studioFocus))
-                        .frame(width: area.size.width, height: size.lower)
-                        .clipped()
                 }
+                .frame(width: area.size.width, height: size.upper, alignment: .leading)
+                .clipped()
+
+                EditDivider(vertical: false, value: size.upper,
+                            reset: space * EditLayout.defaultFraction) { height in
+                    state.editLayout.resizeStage(to: height / space)
+                }
+
+                WaveformTimelineView()
+                    .background(StudioFocusRegion(focus: state.studioFocus))
+                    .frame(width: area.size.width, height: size.lower)
+                    .clipped()
             }
         }
         .background(BilineTheme.canvasBg)
+        .overlay(alignment: .top) {
+            if let task = state.liveTask {
+                floatingTaskProgressHUD(task)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
         .animation(.easeInOut(duration: 0.2), value: state.liveTask)
+        .animation(.easeInOut(duration: 0.16), value: taskBannerCollapsed)
+        .onChange(of: state.liveTask?.phase) { _, newPhase in
+            if newPhase == .failed || newPhase == .completed || newPhase == .paused {
+                taskBannerCollapsed = false
+            }
+        }
+        .onChange(of: state.liveTask?.kind) { _, _ in
+            taskBannerCollapsed = false
+        }
         .onChange(of: state.showStyleInspector) { _, visible in
             if !visible { preview.close(); state.finishStyleAdjustment() }
         }
@@ -165,9 +173,9 @@ struct StudioWorkspaceView: View {
         }
     }
 
-    // MARK: Sleek Live Task Progress / Resume / Error Activity Banner (Only Visible When Active)
+    // MARK: Zero-Compression Luminous Floating Task Progress HUD (Never Shrinks Video Stage!)
 
-    private func liveTaskActivityBanner(_ task: LiveTaskBanner) -> some View {
+    private func floatingTaskProgressHUD(_ task: LiveTaskBanner) -> some View {
         let accent: Color = {
             switch task.phase {
             case .running: return BilineTheme.warmGold
@@ -176,46 +184,150 @@ struct StudioWorkspaceView: View {
             case .completed: return BilineTheme.green
             }
         }()
-        let pctInt = Int((max(0, min(1, task.progress)) * 100).rounded())
+        let pct = max(0, min(1, task.progress))
+        let pctInt = Int((pct * 100).rounded())
 
-        return VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 10) {
+        return VStack(spacing: 0) {
+            // Edge-to-edge luminous top progress line (unmistakable even when HUD is collapsed)
+            if task.phase == .running || task.phase == .paused {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(accent.opacity(0.16))
+                        Rectangle()
+                            .fill(
+                                LinearGradient(
+                                    colors: [accent.opacity(0.85), accent],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(8, geo.size.width * CGFloat(pct)))
+                            .shadow(color: accent.opacity(0.55), radius: 4, y: 1)
+                            .animation(.easeOut(duration: 0.22), value: pct)
+                    }
+                }
+                .frame(height: 3.5)
+            }
+
+            HStack {
+                Spacer(minLength: 16)
+                if taskBannerCollapsed {
+                    collapsedTaskHUD(task, accent: accent, pctInt: pctInt)
+                } else {
+                    expandedTaskHUD(task, accent: accent, pct: pct, pctInt: pctInt)
+                }
+                Spacer(minLength: 16)
+            }
+            .padding(.top, 9)
+        }
+    }
+
+    private func collapsedTaskHUD(_ task: LiveTaskBanner, accent: Color, pctInt: Int) -> some View {
+        HStack(spacing: 8) {
+            if task.phase == .running {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(accent)
+            } else {
+                Image(systemName: task.phase == .completed ? "checkmark.circle.fill" : (task.phase == .failed ? "exclamationmark.triangle.fill" : "pause.circle.fill"))
+                    .font(.system(size: 13))
+                    .foregroundColor(accent)
+            }
+
+            Text(task.title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundColor(BilineTheme.paperWhite)
+                .lineLimit(1)
+
+            if task.phase == .running || task.phase == .paused {
+                Text("\(pctInt)%")
+                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accent)
+                    .clipShape(Capsule())
+            }
+
+            Button {
+                taskBannerCollapsed = false
+            } label: {
+                Label("展开", systemImage: "chevron.down")
+                    .font(.system(size: 11, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+
+            if task.phase == .running {
+                Button {
+                    state.cancelRunningTask()
+                } label: {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 10, weight: .bold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .help("暂停当前任务")
+            } else {
+                Button {
+                    state.dismissLiveTaskBanner()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 13)
+        .padding(.vertical, 7)
+        .background(BilineTheme.panelBg.opacity(0.96))
+        .overlay(Capsule().stroke(accent.opacity(0.75), lineWidth: 1.4))
+        .clipShape(Capsule())
+        .shadow(color: Color.black.opacity(0.22), radius: 12, y: 5)
+    }
+
+    private func expandedTaskHUD(_ task: LiveTaskBanner, accent: Color, pct: Double, pctInt: Int) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 9) {
                 switch task.phase {
                 case .running:
                     ProgressView()
                         .controlSize(.small)
+                        .tint(accent)
                 case .paused:
                     Image(systemName: "pause.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .foregroundColor(BilineTheme.warmGold)
                 case .failed:
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .foregroundColor(BilineTheme.red)
                 case .completed:
                     Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 14))
+                        .font(.system(size: 15))
                         .foregroundColor(BilineTheme.green)
                 }
 
                 Text(task.title)
-                    .font(.system(size: 12.5, weight: .semibold))
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundColor(BilineTheme.paperWhite)
                     .lineLimit(1)
 
                 if task.phase == .running || task.phase == .paused {
                     Text("\(pctInt)%")
-                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(accent)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(accent.opacity(0.14))
+                        .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2.5)
+                        .background(accent)
                         .clipShape(Capsule())
                 }
 
                 if task.totalCount > 0 && (task.kind == .translate || task.kind == .editorial) {
                     Text("\(task.completedCount)/\(task.totalCount) 句")
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
 
@@ -270,6 +382,17 @@ struct StudioWorkspaceView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .help("暂停后可复用匹配的缓存。云端请求已发出但未收到回执时，重试可能再次计费。")
+
+                    Button {
+                        taskBannerCollapsed = true
+                    } label: {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(BilineTheme.textMuted)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("收起为悬浮小胶囊（不影响后台进度）")
                 } else if task.phase == .paused || task.phase == .failed {
                     if task.latestCueId != nil {
                         Button("定位断点") {
@@ -311,16 +434,41 @@ struct StudioWorkspaceView: View {
                                 state.scrollRequestCueId = first.id
                             }
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(BilineTheme.teal)
+                        .buttonStyle(.bordered)
                         .controlSize(.small)
-                    } else if task.latestCueId != nil {
+                    } else if task.latestCueId != nil && task.kind != .transcribe {
                         Button("查看结果") {
                             state.jumpToLiveTaskCue()
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                     }
+
+                    // Clear Next-Step Action Button directly on Completion HUD
+                    if task.kind == .transcribe && !state.untranslatedCueIndices.isEmpty {
+                        Button {
+                            state.dismissLiveTaskBanner()
+                            state.openTranslateSheet()
+                        } label: {
+                            Label("下一步：翻译审校 ⌘T", systemImage: "arrow.right.circle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                    } else if task.kind == .translate || task.kind == .editorial {
+                        Button {
+                            state.dismissLiveTaskBanner()
+                            state.showExportSheet = true
+                        } label: {
+                            Label("下一步：导出 / 烧录 ⌘E", systemImage: "arrow.right.circle.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                    }
+
                     Button {
                         state.dismissLiveTaskBanner()
                     } label: {
@@ -337,14 +485,20 @@ struct StudioWorkspaceView: View {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(BilineTheme.borderSubtle)
+                            .fill(accent.opacity(0.16))
                         Capsule()
-                            .fill(accent)
-                            .frame(width: max(6, geo.size.width * CGFloat(max(0, min(1, task.progress)))))
-                            .animation(.easeOut(duration: 0.25), value: task.progress)
+                            .fill(
+                                LinearGradient(
+                                    colors: [accent.opacity(0.82), accent],
+                                    startPoint: .leading,
+                                    endPoint: .trailing
+                                )
+                            )
+                            .frame(width: max(8, geo.size.width * CGFloat(pct)))
+                            .animation(.easeOut(duration: 0.22), value: pct)
                     }
                 }
-                .frame(height: 4)
+                .frame(height: 7)
             }
 
             HStack(spacing: 8) {
@@ -373,9 +527,16 @@ struct StudioWorkspaceView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
             }
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 15)
         .padding(.vertical, 10)
-        .background(accent.opacity(task.phase == .completed ? 0.06 : 0.07))
+        .frame(maxWidth: 760)
+        .background(BilineTheme.panelBg.opacity(0.97))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(accent.opacity(task.phase == .running ? 0.8 : 0.6), lineWidth: 1.4)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .shadow(color: Color.black.opacity(0.24), radius: 16, y: 6)
     }
 
     // MARK: Left Pane — Clean Bilingual Subtitle List with Multi-Select & Launchpad
@@ -634,14 +795,28 @@ struct StudioWorkspaceView: View {
                         .foregroundColor(BilineTheme.textSecondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 320)
-                    Button {
-                        state.showImportSheet = true
-                    } label: {
-                        Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
+                    HStack(spacing: 10) {
+                        Button {
+                            state.showImportSheet = true
+                        } label: {
+                            Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+
+                        #if !BILINE_OFFLINE_TESTS
+                        if !state.keyStore.hasKey(for: .gemini) && !state.keyStore.hasKey(for: .openAI) {
+                            Button {
+                                state.openSettings(tab: .apiAndModels)
+                            } label: {
+                                Label("先去「快速开始」填 API Key", systemImage: "bolt.circle")
+                                    .font(.system(size: 12, weight: .medium))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        #endif
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(BilineTheme.warmGoldDim)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(20)
@@ -1038,6 +1213,7 @@ struct CinemaZoomPreviewOverlay: View {
     @State private var zoomScale: CGFloat = 1.0 // 1.0 = Fit, 1.5 = 150%, 2.0 = 200%, 2.5 = 250%
     @State private var panOffset: CGSize = .zero
     @State private var dragStartOffset: CGSize = .zero
+    @State private var showStyleDrawer: Bool = false
     @FocusState private var editingTranslation: Bool
     @State private var editingCueID: UUID?
 
@@ -1102,6 +1278,26 @@ struct CinemaZoomPreviewOverlay: View {
                 .clipShape(Capsule())
 
                 Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        showStyleDrawer.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "textformat.size").font(.system(size: 10.5, weight: .semibold))
+                        Text(showStyleDrawer ? "收起样式" : "调样式").font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundColor(showStyleDrawer ? Color(hex: "#141316") : Color(hex: "#F6C95E"))
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(showStyleDrawer ? Color(hex: "#F6C95E") : Color(hex: "#F6C95E").opacity(0.16))
+                    .overlay(Capsule().stroke(Color(hex: "#F6C95E").opacity(0.75), lineWidth: 0.8))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help("在影院放大画面旁实时调整字号、字体、颜色与水平偏移")
+
+                Button {
                     state.showSafeZone.toggle()
                 } label: {
                     HStack(spacing: 4) {
@@ -1117,6 +1313,7 @@ struct CinemaZoomPreviewOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
+                .help("字幕安全区参考线（仅预览辅助，不会烧录进成片）：提醒字幕避开进度条、水印与竖屏底部文案遮挡")
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -1126,7 +1323,7 @@ struct CinemaZoomPreviewOverlay: View {
                     HStack(spacing: 5) {
                         Image(systemName: "xmark")
                             .font(.system(size: 10.5, weight: .bold))
-                        Text("退出放大 (Esc)")
+                        Text("退出放大 (P / Esc)")
                             .font(.system(size: 11.5, weight: .semibold))
                     }
                     .foregroundColor(.white)
@@ -1145,74 +1342,94 @@ struct CinemaZoomPreviewOverlay: View {
 
             Divider().background(Color.white.opacity(0.1))
 
-            // Center Full-Canvas Zoom & Pan Stage
-            GeometryReader { geo in
-                ZStack {
-                    Color(hex: "#0A0A0D")
-
+            // Center Full-Canvas Zoom & Pan Stage + Optional Live Style Drawer
+            HStack(spacing: 0) {
+                GeometryReader { geo in
                     ZStack {
-                        if project?.videoPath != nil && state.previewBackdrop == "video" {
-                            CleanVideoLayerView(player: state.player)
-                        } else {
-                            StudioBackdrop(key: state.previewBackdrop)
-                        }
+                        Color(hex: "#0A0A0D")
 
-                        LiveSubtitleOverlayView(
-                            caption: state.currentSubtitleImage,
-                            showSafeZone: state.showSafeZone,
-                            sideInset: CGFloat(project?.customStyle.sideMarginRatio ?? 0.06)
-                        )
-                    }
-                    .aspectRatio(ratio, contentMode: .fit)
-                    .background(StudioFocusRegion(focus: state.studioFocus, cinema: true))
-                    .scaleEffect(zoomScale)
-                    .offset(panOffset)
-                    .frame(maxWidth: geo.size.width - 28, maxHeight: geo.size.height - 20)
-                    .contentShape(Rectangle())
-                    .gesture(
-                        DragGesture()
-                            .onChanged { value in
-                                guard zoomScale > 1.01 else { return }
-                                panOffset = CGSize(
-                                    width: dragStartOffset.width + value.translation.width,
-                                    height: dragStartOffset.height + value.translation.height
-                                )
-                            }
-                            .onEnded { _ in
-                                dragStartOffset = panOffset
-                            }
-                    )
-                    .onTapGesture(count: 2) {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            if zoomScale > 1.05 {
-                                zoomScale = 1.0
-                                panOffset = .zero
-                                dragStartOffset = .zero
+                        ZStack {
+                            if project?.videoPath != nil && state.previewBackdrop == "video" {
+                                CleanVideoLayerView(player: state.player)
                             } else {
-                                zoomScale = 1.5
+                                StudioBackdrop(key: state.previewBackdrop)
+                            }
+
+                            LiveSubtitleOverlayView(
+                                caption: state.currentSubtitleImage,
+                                showSafeZone: state.showSafeZone,
+                                sideInset: CGFloat(project?.customStyle.sideMarginRatio ?? 0.06)
+                            )
+                        }
+                        .aspectRatio(ratio, contentMode: .fit)
+                        .background(StudioFocusRegion(focus: state.studioFocus, cinema: true))
+                        .scaleEffect(zoomScale)
+                        .offset(panOffset)
+                        .frame(maxWidth: geo.size.width - 28, maxHeight: geo.size.height - 20)
+                        .contentShape(Rectangle())
+                        .gesture(
+                            DragGesture()
+                                .onChanged { value in
+                                    guard zoomScale > 1.01 else { return }
+                                    panOffset = CGSize(
+                                        width: dragStartOffset.width + value.translation.width,
+                                        height: dragStartOffset.height + value.translation.height
+                                    )
+                                }
+                                .onEnded { _ in
+                                    dragStartOffset = panOffset
+                                }
+                        )
+                        .onTapGesture(count: 2) {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                if zoomScale > 1.05 {
+                                    zoomScale = 1.0
+                                    panOffset = .zero
+                                    dragStartOffset = .zero
+                                } else {
+                                    zoomScale = 1.5
+                                }
                             }
                         }
-                    }
-                    .onTapGesture {
-                        state.togglePlayPause()
-                    }
-
-                    if zoomScale > 1.05 {
-                        VStack {
-                            Spacer()
-                            Text("按住画面拖拽平移细节 · 双击重置为适应画幅")
-                                .font(.system(size: 11))
-                                .foregroundColor(.white.opacity(0.72))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 4)
-                                .background(Color.black.opacity(0.6))
-                                .clipShape(Capsule())
-                                .padding(.bottom, 10)
+                        .onTapGesture {
+                            state.togglePlayPause()
                         }
-                        .allowsHitTesting(false)
+
+                        if zoomScale > 1.05 {
+                            VStack {
+                                Spacer()
+                                Text("按住画面拖拽平移细节 · 双击重置为适应画幅")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(.white.opacity(0.72))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 4)
+                                    .background(Color.black.opacity(0.6))
+                                    .clipShape(Capsule())
+                                    .padding(.bottom, 10)
+                            }
+                            .allowsHitTesting(false)
+                        }
                     }
+                    .clipped()
                 }
-                .clipped()
+
+                if showStyleDrawer {
+                    Divider().background(Color.white.opacity(0.14))
+                    InlineStyleDrawer(
+                        onClose: {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                showStyleDrawer = false
+                            }
+                        },
+                        onOpenExport: {
+                            state.showCinemaPreview = false
+                            state.showExportSheet = true
+                        }
+                    )
+                    .frame(width: EditLayout.inspectorWidth)
+                    .clipped()
+                    .transition(.move(edge: .trailing).combined(with: .opacity))
+                }
             }
 
             Divider().background(Color.white.opacity(0.1))
@@ -1322,9 +1539,17 @@ struct CinemaZoomPreviewOverlay: View {
                         .frame(width: 72)
                     }
                 }
+
+                HStack(spacing: 12) {
+                    Text("快捷键：空格 播放/暂停 · J/K/L 变速 · ←/→ 逐帧 · ↑/↓ 切句 · P / Esc 退出放大 · 右上「调样式」可直接改字号字体")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.48))
+                        .lineLimit(1)
+                    Spacer()
+                }
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.vertical, 10)
             .background(Color(hex: "#141418"))
         }
         .background(Color(hex: "#0A0A0D"))
@@ -1335,8 +1560,11 @@ struct CinemaZoomPreviewOverlay: View {
 
 struct InlineStyleDrawer: View {
     @EnvironmentObject var state: AppState
-    @State private var showSavePresetRow = false
+    var onClose: (() -> Void)? = nil
+    var onOpenExport: (() -> Void)? = nil
+    @State private var showSavePresetSheet = false
     @State private var newPresetName = ""
+    @FocusState private var presetNameFocused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1349,14 +1577,18 @@ struct InlineStyleDrawer: View {
                     Text("样式检视器")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("字号按短边 1080 换算").lineLimit(1)
+                    Text("字号按短边 1080 换算 · 快捷键 ⌘Y").lineLimit(1)
                         .font(.system(size: 10))
                         .foregroundColor(BilineTheme.textMuted)
                 }
                 Spacer()
                 Button {
-                    withAnimation(.easeInOut(duration: 0.18)) {
-                        state.showStyleInspector = false
+                    if let onClose {
+                        onClose()
+                    } else {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            state.showStyleInspector = false
+                        }
                     }
                 } label: {
                     Image(systemName: "xmark")
@@ -1378,59 +1610,168 @@ struct InlineStyleDrawer: View {
             Divider().background(BilineTheme.border)
 
             if let project = state.activeProject {
+                // Always-Accessible Style Undo / Redo / One-Click Revert Strip
+                HStack(spacing: 5) {
+                    Button {
+                        state.undoStyleChange()
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "arrow.uturn.backward")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("撤回")
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(state.canUndoStyle ? BilineTheme.paperWhite : BilineTheme.textMuted.opacity(0.55))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(state.canUndoStyle ? BilineTheme.cardBg : Color.clear)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(!state.canUndoStyle)
+                    .help("撤回上一步样式修改（最多保留 40 步）")
+
+                    Button {
+                        state.redoStyleChange()
+                    } label: {
+                        Image(systemName: "arrow.uturn.forward")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(state.canRedoStyle ? BilineTheme.paperWhite : BilineTheme.textMuted.opacity(0.45))
+                            .frame(width: 24, height: 22)
+                            .background(state.canRedoStyle ? BilineTheme.cardBg : Color.clear)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(!state.canRedoStyle)
+                    .help("重做刚撤回的样式修改")
+
+                    Spacer(minLength: 2)
+
+                    Button {
+                        state.quickRevertStyle()
+                    } label: {
+                        HStack(spacing: 3.5) {
+                            Image(systemName: "arrow.counterclockwise")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("一键还原")
+                                .font(.system(size: 11, weight: .semibold))
+                        }
+                        .foregroundColor(state.canQuickRevertStyle ? BilineTheme.warmGold : BilineTheme.textMuted.opacity(0.5))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(state.canQuickRevertStyle ? BilineTheme.warmGold.opacity(0.13) : Color.clear)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(state.canQuickRevertStyle ? BilineTheme.warmGold.opacity(0.6) : BilineTheme.borderSubtle, lineWidth: 0.8))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .disabled(!state.canQuickRevertStyle)
+                    .help(state.isStyleModifiedFromBaseline ? "一键还原到进入本工程修改前的样式（可点撤回反悔）" : "一键恢复当前选中预设的默认参数")
+
+                    Menu {
+                        Button("还原到刚才修改前") {
+                            state.resetStyleToSessionBaseline()
+                        }
+                        .disabled(!state.isStyleModifiedFromBaseline)
+
+                        if let matched = state.activeMatchedPreset {
+                            Button("恢复「\(matched.name)」当前预设参数") {
+                                state.resetStyleToSelectedPreset()
+                            }
+                            .disabled(!state.isStyleModifiedFromPreset)
+
+                            if matched.isBuiltIn && state.isBuiltInPresetCustomized(matched) {
+                                Button("恢复「\(matched.name)」出厂默认") {
+                                    state.resetBuiltInPresetToFactory(matched)
+                                }
+                            }
+                        }
+
+                        Divider()
+                        Button("切回出厂暖黄样式") {
+                            state.applyStylePreset(.warmAmberDefault)
+                        }
+                    } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundColor(BilineTheme.textSecondary)
+                            .frame(width: 22, height: 22)
+                            .background(BilineTheme.cardBg)
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .focusEffectDisabled()
+                    .help("更多还原选项：还原修改前 / 恢复所选预设 / 恢复出厂默认")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(BilineTheme.panelBg.opacity(0.85))
+
+                Divider().background(BilineTheme.borderSubtle)
+
                 ScrollView {
                     VStack(alignment: .leading, spacing: 8) {
                         // Visual 2-Column Preset Swatch Grid
                         VStack(alignment: .leading, spacing: 7) {
-                            HStack {
+                            HStack(spacing: 5) {
                                 Text("精选风格预设")
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundColor(BilineTheme.textSecondary)
-                                Spacer()
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.15)) {
-                                        showSavePresetRow.toggle()
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                if state.isStyleModifiedFromPreset, let matched = state.activeMatchedPreset {
+                                    Button {
+                                        state.updateActiveStylePreset()
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            Image(systemName: "arrow.triangle.2.circlepath")
+                                                .font(.system(size: 9, weight: .bold))
+                                            Text("更新预设")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                        }
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 7.5)
+                                        .padding(.vertical, 3)
+                                        .background(BilineTheme.warmGoldDim)
+                                        .clipShape(Capsule())
                                     }
+                                    .buttonStyle(.plain)
+                                    .focusEffectDisabled()
+                                    .help("直接用当前调好的字体、字号和颜色更新「\(matched.name)」（之后所有工程都会按这版生效）")
+                                }
+                                Button {
+                                    newPresetName = state.nextSuggestedPresetName()
+                                    showSavePresetSheet = true
                                 } label: {
                                     HStack(spacing: 3) {
-                                        Image(systemName: showSavePresetRow ? "minus" : "plus")
+                                        Image(systemName: "plus")
                                             .font(.system(size: 9.5, weight: .bold))
-                                        Text("存为预设")
-                                            .font(.system(size: 10.5, weight: .medium))
+                                        Text("另存")
+                                            .font(.system(size: 10.5, weight: .semibold))
                                     }
                                     .foregroundColor(BilineTheme.warmGold)
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 3)
+                                    .background(BilineTheme.warmGold.opacity(0.12))
+                                    .overlay(Capsule().stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 0.7))
+                                    .clipShape(Capsule())
                                 }
                                 .buttonStyle(.plain)
                                 .focusEffectDisabled()
+                                .help("将当前样式另存为一个新的自定义预设，所有工程均可复用")
                             }
 
                             LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
                                 ForEach(state.stylePresets) { preset in
                                     presetSwatchCard(preset: preset, isSelected: project.stylePresetId == preset.id)
                                 }
-                            }
-
-                            if showSavePresetRow {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        TextField("输入新预设名称（如：B站横屏 / 小红书竖屏）", text: $newPresetName)
-                                            .textFieldStyle(.roundedBorder)
-                                            .font(.system(size: 11.5))
-                                        Button("保存") {
-                                            state.saveCurrentStyleAsPreset(name: newPresetName)
-                                            newPresetName = ""
-                                            showSavePresetRow = false
-                                        }
-                                        .buttonStyle(.borderedProminent)
-                                        .tint(BilineTheme.warmGoldDim)
-                                        .controlSize(.small)
-                                        .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                    }
-                                    Text("保存在本机 SQLite 预设库，所有工程均可一键复用；右键自建预设可更新覆盖或删除。")
-                                        .font(.system(size: 10))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                }
-                                .padding(.top, 2)
                             }
                         }
 
@@ -1476,13 +1817,30 @@ struct InlineStyleDrawer: View {
 
                 Divider().background(BilineTheme.border)
                 VStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "keyboard")
+                            .font(.system(size: 9.5))
+                            .foregroundColor(BilineTheme.textMuted)
+                        Text("空格 播放 · P 放大调样式 · ⌘Y 开关 · ⌘E 导出")
+                            .font(.system(size: 10))
+                            .foregroundColor(BilineTheme.textMuted)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 2)
+
                     Button {
-                        state.showExportSheet = true
+                        if let onOpenExport {
+                            onOpenExport()
+                        } else {
+                            state.showExportSheet = true
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "square.and.arrow.up.fill")
                                 .font(.system(size: 11.5, weight: .semibold))
-                            Text("导出字幕 / 烧录成片…")
+                            Text("导出字幕 / 烧录成片… (⌘E)")
                                 .font(.system(size: 12.5, weight: .semibold))
                         }
                         .foregroundColor(.white)
@@ -1496,9 +1854,103 @@ struct InlineStyleDrawer: View {
                 }
                 .padding(7)
                 .background(BilineTheme.panelBg)
+                .sheet(isPresented: $showSavePresetSheet) {
+                    savePresetSheet(project: project)
+                }
             }
         }
         .background(BilineTheme.canvasBg)
+    }
+
+    private func savePresetSheet(project: BilineProject) -> some View {
+        let style = project.customStyle
+        let activePreset = state.activeMatchedPreset
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("保存自定义字幕预设", systemImage: "bookmark.fill")
+                    .font(.system(size: 14.5, weight: .bold))
+                    .foregroundColor(BilineTheme.paperWhite)
+                Spacer()
+                Button { showSavePresetSheet = false } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(BilineTheme.cardBg)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Live summary of what will be saved
+            HStack(spacing: 10) {
+                Text("字")
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(Color(hex: style.chineseTop.colorHex))
+                    .frame(width: 34, height: 34)
+                    .background(BilineTheme.cinemaFrame, in: RoundedRectangle(cornerRadius: 7))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("中 \(Int(style.chineseTop.fontSizeAt1080p.rounded()))pt · 原 \(Int(style.originalBottom.fontSizeAt1080p.rounded()))pt · \(style.horizontalAlignment.label)")
+                        .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    Text("底边距 \(Int(style.bottomMarginAt1080p.rounded()))px · X \(String(format: "%+.0fpx", style.horizontalOffsetAt1080p)) · \(style.isVerticalSafeZone ? "9:16 竖屏" : "16:9 横屏")")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(BilineTheme.panelBg)
+            .overlay(RoundedRectangle(cornerRadius: 9).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("新预设名称")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundColor(BilineTheme.textSecondary)
+                TextField("如：B站横屏 / 小红书竖屏 / 暖黄大字", text: $newPresetName)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 12.5))
+                    .focused($presetNameFocused)
+                    .onSubmit {
+                        if state.saveCurrentStyleAsPreset(name: newPresetName) {
+                            showSavePresetSheet = false
+                        }
+                    }
+                Text("保存到本机预设库，后续所有工程均可直接套用；随时可在卡片上右键覆盖或删除。")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BilineTheme.textMuted)
+            }
+
+            HStack(spacing: 8) {
+                if let currentPreset = activePreset {
+                    Button("直接更新「\(currentPreset.name)」") {
+                        if state.overwriteStylePreset(currentPreset) {
+                            showSavePresetSheet = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+                Spacer()
+                Button("取消") { showSavePresetSheet = false }
+                    .buttonStyle(.bordered)
+                    .keyboardShortcut(.cancelAction)
+                Button("保存为新预设") {
+                    if state.saveCurrentStyleAsPreset(name: newPresetName) {
+                        showSavePresetSheet = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(BilineTheme.warmGoldDim)
+                .keyboardShortcut(.defaultAction)
+                .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 400)
+        .background(BilineTheme.canvasBg)
+        .onAppear { presetNameFocused = true }
     }
 
     private func presetSwatchCard(preset: SubtitleStylePreset, isSelected: Bool) -> some View {
@@ -1514,7 +1966,7 @@ struct InlineStyleDrawer: View {
                 VStack(alignment: .leading, spacing: 1) {
                     Text(preset.name).lineLimit(1)
                         .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
-                    Text("\(preset.isVerticalSafeZone ? "竖屏" : "横屏") · \(Int(preset.chineseTop.fontSizeAt1080p)) pt")
+                    Text("\(preset.isVerticalSafeZone ? "竖屏" : "横屏") · \(Int(preset.chineseTop.fontSizeAt1080p)) pt\(state.isBuiltInPresetCustomized(preset) ? " · 已改" : "")")
                         .font(.system(size: 9.5)).foregroundStyle(BilineTheme.textSecondary)
                 }
                 Spacer(minLength: 0)
@@ -1536,17 +1988,24 @@ struct InlineStyleDrawer: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .contextMenu {
-            if !preset.isBuiltIn {
-                Button("用当前样式更新「\(preset.name)」") {
-                    state.overwriteCustomStylePreset(preset)
+            Button("用当前样式更新「\(preset.name)」") {
+                state.overwriteStylePreset(preset)
+            }
+            if preset.isBuiltIn {
+                if state.isBuiltInPresetCustomized(preset) {
+                    Divider()
+                    Button("恢复「\(preset.name)」出厂默认") {
+                        state.resetBuiltInPresetToFactory(preset)
+                    }
                 }
+            } else {
                 Divider()
                 Button("删除自建预设「\(preset.name)」", role: .destructive) {
                     state.deleteCustomStylePreset(preset)
                 }
             }
         }
-        .help(preset.isBuiltIn ? preset.name : "\(preset.name)（自建预设 · 右键可更新或删除）")
+        .help("\(preset.name)（右键可用当前样式直接更新\(preset.isBuiltIn ? "或恢复出厂默认" : "或删除")）")
     }
 
     private func trackInspectorCard(

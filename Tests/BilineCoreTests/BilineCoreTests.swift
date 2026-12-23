@@ -405,12 +405,67 @@ final class BilineCoreTests: XCTestCase {
         XCTAssertEqual(words[1].startMs, 320)
         XCTAssertEqual(words[1].endMs, 860)
 
-        // Legacy AppSettings JSON without `appearanceMode` or `transcriptionEngine` decodes cleanly
+        // Legacy AppSettings JSON without new workspace/export fields decodes cleanly
         let legacyJSON = #"{"defaultProvider":"openai","defaultOpenAIModel":"gpt-5.4-mini","chunkSizeCues":25}"#
         let decoded = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
         XCTAssertEqual(decoded.appearanceMode, .system)
         XCTAssertEqual(decoded.transcriptionEngine, .geminiAPI)
         XCTAssertEqual(decoded.defaultOpenAIModel, "gpt-5.4-mini")
+        XCTAssertEqual(decoded.workspaceStorageMode, .systemDefault)
+        XCTAssertEqual(decoded.defaultExportDirMode, "source")
+        XCTAssertEqual(decoded.askExportLocationOnSave, false)
+
+        // Round-trip encode/decode new workspace & export preferences
+        var updated = decoded
+        updated.workspaceStorageMode = .alongsideSourceVideo
+        updated.defaultExportDirMode = "custom"
+        updated.customExportDirPath = "/tmp/biline-exports"
+        updated.askExportLocationOnSave = true
+        let rt = try JSONDecoder().decode(AppSettings.self, from: JSONEncoder().encode(updated))
+        XCTAssertEqual(rt.workspaceStorageMode, .alongsideSourceVideo)
+        XCTAssertEqual(rt.defaultExportDirMode, "custom")
+        XCTAssertEqual(rt.customExportDirPath, "/tmp/biline-exports")
+        XCTAssertTrue(rt.askExportLocationOnSave)
+
+        // Alongside Biline_Work directory trash guard allows UUID child and blocks arbitrary folders
+        let tmpBase = FileManager.default.temporaryDirectory.appendingPathComponent("biline-work-guard-\(UUID().uuidString)")
+        let workRoot = tmpBase.appendingPathComponent("Biline_Work")
+        let pid = UUID()
+        let projWork = workRoot.appendingPathComponent(pid.uuidString)
+        try FileManager.default.createDirectory(at: projWork, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpBase) }
+        XCTAssertTrue(try ExportDestination.canTrashWorkDirectory(projWork, root: workRoot, projectID: pid, sourcePaths: []))
+        XCTAssertFalse(try ExportDestination.canTrashWorkDirectory(tmpBase, root: tmpBase, projectID: pid, sourcePaths: []))
+
+        // Visual style equality ignores preset id/name metadata and detects actual typography/offset edits
+        var renamed = SubtitleStylePreset.warmAmberDefault
+        renamed.id = "custom_1234"
+        renamed.name = "我的样式 1"
+        renamed.isBuiltIn = false
+        XCTAssertTrue(renamed.hasSameVisualStyle(as: .warmAmberDefault))
+        renamed.chineseTop.fontSizeAt1080p = 46
+        XCTAssertFalse(renamed.hasSameVisualStyle(as: .warmAmberDefault))
+
+        // SQLite custom style preset save/load/delete round-trip
+        let dbURL = tmpBase.appendingPathComponent("preset-test.sqlite")
+        let store = try SQLiteStore(path: dbURL.path)
+        try store.saveStylePreset(renamed)
+        let loadedPresets = store.loadCustomStylePresets()
+        XCTAssertEqual(loadedPresets.count, 1)
+        XCTAssertEqual(loadedPresets[0].name, "我的样式 1")
+        XCTAssertEqual(loadedPresets[0].chineseTop.fontSizeAt1080p, 46)
+        try store.deleteStylePreset(id: renamed.id)
+        XCTAssertTrue(store.loadCustomStylePresets().isEmpty)
+
+        // Built-in preset in-place override merges cleanly while preserving slot order & factory reset
+        var ytOverride = SubtitleStylePreset.warmAmberDefault
+        ytOverride.chineseTop.fontSizeAt1080p = 44
+        let merged = SubtitleStylePreset.mergingStoredOverrides([ytOverride])
+        XCTAssertEqual(merged.first?.id, SubtitleStylePreset.warmAmberDefault.id)
+        XCTAssertEqual(merged.first?.isBuiltIn, true)
+        XCTAssertEqual(merged.first?.chineseTop.fontSizeAt1080p, 44)
+        let restored = SubtitleStylePreset.mergingStoredOverrides([])
+        XCTAssertEqual(restored.first?.chineseTop.fontSizeAt1080p, 54)
     }
 
     // MARK: 8. Cloud Gemini & OpenAI ASR Parsing, Stretched-Word Clamp & SHA-256 ASR Cache
@@ -1520,8 +1575,10 @@ final class BilineCoreTests: XCTestCase {
             sourceCodecFourCC: av1FourCC,
             bitrateMultiplier: 1.0
         )
-        XCTAssertGreaterThanOrEqual(h264Bps, 35_000_000, "4K24 HW H.264 must have transparent bitrate floor >= 35 Mbps")
-        XCTAssertGreaterThanOrEqual(hevcBps, 24_000_000, "4K24 HW HEVC must have transparent bitrate floor >= 24 Mbps")
+        XCTAssertGreaterThanOrEqual(h264Bps, 22_000_000, "4K24 HW H.264 must have transparent bitrate floor >= 22 Mbps")
+        XCTAssertLessThanOrEqual(h264Bps, 28_000_000, "4K24 HW H.264 should not bloat low-bitrate YouTube AV1 to 40+ Mbps")
+        XCTAssertGreaterThanOrEqual(hevcBps, 14_000_000, "4K24 HW HEVC must have transparent bitrate floor >= 14 Mbps")
+        XCTAssertLessThanOrEqual(hevcBps, 18_000_000, "4K24 HW HEVC should stay compact (~15 Mbps) without multi-GB bloat")
 
         // Verify bitrate multiplier scales appropriately across 0.75 (省空间) < 1.0 (原画质) < 1.4 (极清母带)
         let hevcCompact = SubtitleBurner.recommendedVideoBitrateBps(width: 3840, height: 2160, fps: 24, codec: .hevc, sourceBitrateBps: 2_630_000, sourceCodecFourCC: av1FourCC, bitrateMultiplier: 0.75)

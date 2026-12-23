@@ -204,9 +204,9 @@ public enum BurnDeliveryPreset: String, Codable, CaseIterable, Sendable, Identif
 
     public var subtitle: String {
         switch self {
-        case .universalMP4: return "H.264 + 48kHz AAC，常用 SDR 交付"
-        case .compactHEVC: return "HEVC (H.265) + 48kHz AAC，画质清晰体积小，适合 4K 交付与 Mac 剪辑"
-        case .resolveProResMOV: return "ProRes 422 LT + 无损 PCM，直进达芬奇 / FCP 丝滑剪辑（体积较大）"
+        case .universalMP4: return "H.264 广泛兼容，老设备/网页/剪辑通用"
+        case .compactHEVC: return "H.265 高效编码，同画质比 H.264 省约 35%–45% 体积"
+        case .resolveProResMOV: return "ProRes 422 LT 剪辑中间片，直进达芬奇最丝滑（体积大）"
         }
     }
 
@@ -337,19 +337,20 @@ public enum SubtitleBurner {
 
         switch codec {
         case .h264:
-            // Transparent 1-pass HW H.264 floor: ~10 Mbps @ 1080p24, ~18 Mbps @ 1440p24, ~40 Mbps @ 4K24
-            let qualityFloor = 10_000_000.0 * workloadScale
-            let sourceFactor: Double = isUltraEfficientSource ? 3.5 : (isHEVCSource ? 1.65 : 1.28)
+            // Balanced transparent 1-pass HW H.264 floor: ~6.0 Mbps @ 1080p24, ~10.7 Mbps @ 1440p24, ~24 Mbps @ 4K24
+            // (avoids 4K AV1 blur while preventing 5-7x file bloat on 800MB YouTube 4K talking-head clips!)
+            let qualityFloor = 6_000_000.0 * workloadScale
+            let sourceFactor: Double = isUltraEfficientSource ? 2.6 : (isHEVCSource ? 1.45 : 1.18)
             let fromSource = (sourceBitrateBps ?? 0) * sourceFactor
             let base = max(qualityFloor, fromSource)
-            return min(140_000_000.0, max(5_000_000.0, base * mult))
+            return min(110_000_000.0, max(4_000_000.0, base * mult))
         case .hevc:
-            // Transparent 1-pass HW HEVC floor: ~6.5 Mbps @ 1080p24, ~11.5 Mbps @ 1440p24, ~26 Mbps @ 4K24
-            let qualityFloor = 6_500_000.0 * workloadScale
-            let sourceFactor: Double = isUltraEfficientSource ? 2.5 : (isHEVCSource ? 1.35 : 0.95)
+            // Balanced transparent 1-pass HW HEVC floor: ~3.75 Mbps @ 1080p24, ~6.7 Mbps @ 1440p24, ~15 Mbps @ 4K24
+            let qualityFloor = 3_750_000.0 * workloadScale
+            let sourceFactor: Double = isUltraEfficientSource ? 1.85 : (isHEVCSource ? 1.18 : 0.85)
             let fromSource = (sourceBitrateBps ?? 0) * sourceFactor
             let base = max(qualityFloor, fromSource)
-            return min(100_000_000.0, max(3_800_000.0, base * mult))
+            return min(85_000_000.0, max(2_800_000.0, base * mult))
         case .prores422LT:
             return 82_000_000.0 * workloadScale
         }

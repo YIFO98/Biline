@@ -202,10 +202,11 @@ private struct MonitorHeader: View {
                 .padding(1)
                 .background(.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 5))
                 tool("样字", "text.quote", active: options.sample, text: full) { options.sample.toggle() }
-                tool("安全线", "rectangle.dashed", active: state.showSafeZone, text: full) { state.showSafeZone.toggle() }
+                tool("安全线", "rectangle.dashed", active: state.showSafeZone, text: full,
+                     tip: "字幕安全区参考线（仅预览辅助，不会烧录进成片）：提醒字幕避开进度条、水印与竖屏底部文案遮挡") { state.showSafeZone.toggle() }
                 tool(preview.detached ? "收回浮窗" : "弹出浮窗", "macwindow.on.rectangle",
                      active: preview.detached, text: full) { preview.toggle(for: state) }
-                tool("影院放大 (P)", "arrow.up.left.and.arrow.down.right", text: full) { state.toggleCinemaPreview() }
+                tool(full ? "影院放大 (P)" : "放大 P", "arrow.up.left.and.arrow.down.right", text: !tiny) { state.toggleCinemaPreview() }
             }
             .buttonStyle(.plain)
             .font(.system(size: narrow ? 10 : 11))
@@ -217,7 +218,7 @@ private struct MonitorHeader: View {
     }
 
     private func tool(_ title: String, _ symbol: String, active: Bool = false,
-                      text: Bool, action: @escaping () -> Void) -> some View {
+                      text: Bool, tip: String? = nil, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: symbol)
@@ -228,7 +229,7 @@ private struct MonitorHeader: View {
             .frame(minWidth: 22, minHeight: 22)
             .contentShape(Rectangle())
         }
-        .help(title).accessibilityLabel(title)
+        .help(tip ?? title).accessibilityLabel(title)
     }
 }
 

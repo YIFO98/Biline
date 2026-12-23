@@ -150,19 +150,54 @@ public enum ForcedAligner {
         binMs: Int = 100,
         targetChunkMs: Int = 60_000,
         minChunkMs: Int = 35_000,
-        maxChunkMs: Int = 85_000
+        maxChunkMs: Int = 85_000,
+        isolateOpeningHook: Bool = false
     ) -> [(startMs: Int, endMs: Int)] {
         guard totalDurationMs > 0 else { return [] }
         guard minChunkMs > 0, targetChunkMs >= minChunkMs, maxChunkMs >= targetChunkMs else {
             return [(0, totalDurationMs)]
         }
-        if totalDurationMs <= maxChunkMs {
-            return [(0, totalDurationMs)]
+        let safeBinMs = max(20, binMs)
+        let medianRMS: Float = {
+            guard !energyBins.isEmpty else { return 0 }
+            let sorted = energyBins.sorted()
+            return sorted[sorted.count / 2]
+        }()
+
+        // Optional opening cold-open isolation when there is a deep pause valley around 12s–25s
+        var cursorMs = 0
+        var ranges: [(Int, Int)] = []
+        if isolateOpeningHook && totalDurationMs >= 32_000 && !energyBins.isEmpty {
+            let hookLo = max(1, 12_000 / safeBinMs)
+            let hookHi = min(energyBins.count - 2, min(totalDurationMs - 8_000, 25_000) / safeBinMs)
+            if hookHi > hookLo + 2 {
+                let targetBin = 16_500 / safeBinMs
+                var bestBin = targetBin
+                var bestAvg = Float.greatestFiniteMagnitude
+                var bestScore = Float.greatestFiniteMagnitude
+                for b in hookLo...hookHi {
+                    let localAvg = (energyBins[b - 1] + energyBins[b] + energyBins[b + 1]) / 3.0
+                    let score = localAvg + Float(abs(b - targetBin)) * 0.00018
+                    if score < bestScore {
+                        bestScore = score
+                        bestAvg = localAvg
+                        bestBin = b
+                    }
+                }
+                if bestAvg <= max(Float(0.016), medianRMS * 0.30) {
+                    let earlyCutMs = min(totalDurationMs - 5_000, max(12_000, bestBin * safeBinMs))
+                    ranges.append((0, earlyCutMs))
+                    cursorMs = earlyCutMs
+                }
+            }
         }
 
-        var ranges: [(Int, Int)] = []
-        var cursorMs = 0
-        let safeBinMs = max(20, binMs)
+        if totalDurationMs - cursorMs <= maxChunkMs {
+            if cursorMs < totalDurationMs {
+                ranges.append((cursorMs, totalDurationMs))
+            }
+            return ranges.isEmpty ? [(0, totalDurationMs)] : ranges
+        }
 
         while cursorMs < totalDurationMs {
             let remaining = totalDurationMs - cursorMs
@@ -247,10 +282,11 @@ public enum ForcedAligner {
         return filtered.isEmpty ? [SpeechEnergyIsland(startMs: 0, endMs: max(1, chunkDurationMs))] : filtered
     }
 
-    // MARK: 5. Monotonic Word-Anchor Forced Alignment (gpt-transcribe Text -> Local Metal Millisecond Anchors!)
+    // MARK: 5. Global Optimal Needleman-Wunsch Word-Anchor Forced Alignment (gpt-transcribe -> Local Metal Millisecond Anchors!)
 
-    /// Aligns high-accuracy punctuated transcript text onto millisecond-accurate `anchorWords` (e.g., from $0 local Metal whisper-cli).
-    /// Guaranteed monotonic, zero 10-minute drift, millisecond lock on every matched word.
+    /// Aligns high-accuracy punctuated transcript text onto millisecond-accurate `anchorWords` (e.g., from $0 local Metal whisper-cli)
+    /// using global dynamic programming (Needleman-Wunsch with 1:1, 1:2, 2:1 compound & contraction matching + stopword drift guard).
+    /// Eliminates greedy stopword jumps ("I"/"this"/"for" jumping 20s ahead) and prevents multi-sentence 0.20s squashing.
     public static func alignTokensToAnchors(
         transcriptText: String,
         anchorWords: [WordTiming],
@@ -262,7 +298,6 @@ public enum ForcedAligner {
         guard !tokens.isEmpty, chunkDurationMs > 0 else { return [] }
         let anchorWords = boundedWords(anchorWords, durationMs: chunkDurationMs)
 
-        // If no local anchor words exist, fall back to speech-island energy timing
         guard !anchorWords.isEmpty else {
             return distributeTokensAcrossSpeechIslands(
                 tokens: tokens,
@@ -272,64 +307,206 @@ public enum ForcedAligner {
             )
         }
 
-        let normTokens = tokens.map(normalizeToken)
-        let normAnchors = anchorWords.map { normalizeToken($0.word) }
+        let normTokens = tokens.map(canonicalAlignmentToken)
+        let normAnchors = anchorWords.map { canonicalAlignmentToken($0.word) }
+        let n = tokens.count
+        let m = anchorWords.count
+        let cols = m + 1
 
-        // Monotonic anchored matching with bounded lookahead window (fast O(N * W))
-        // Each entry: tokenIndex -> (anchorStartIndex, anchorEndIndex)
-        var matchRanges: [Int: (Int, Int)] = [:]
-        var aCursor = 0
-        let lookahead = 28
+        // Backtrack op codes:
+        // 1 = gap in anchor (advance transcript i-1 -> i)
+        // 2 = gap in transcript (advance anchor j-1 -> j)
+        // 3 = unmatched 1:1 step (advance both i-1, j-1 without locking false anchor)
+        // 4 = matched 1:1 (token i-1 <-> anchor j-1)
+        // 5 = matched 1:2 (token i-1 <-> anchors j-2...j-1, e.g. "four-minute" <-> "4"+"minute", "4.5" <-> "4"+"5", "ChatGPT" <-> "Chaji"+"PT")
+        // 6 = matched 2:1 (tokens i-2...i-1 <-> anchor j-1, e.g. "All"+"right" <-> "Alright", "Soul"+"2" <-> "Soul2")
+        let negInf = -1_000_000_000.0
+        let gapCost = -1.60
+        let unmatchedSubCost = -1.25
+        let contiguityBonus = 3.20
 
-        for ti in 0..<tokens.count {
-            let tn = normTokens[ti]
-            guard !tn.isEmpty else { continue }
+        var dp = Array(repeating: negInf, count: (n + 1) * cols)
+        var bt = Array(repeating: UInt8(0), count: (n + 1) * cols)
+        dp[0] = 0.0
+        if n > 0 {
+            for i in 1...n {
+                dp[i * cols] = Double(i) * gapCost
+                bt[i * cols] = 1
+            }
+        }
+        if m > 0 {
+            for j in 1...m {
+                dp[j] = Double(j) * gapCost
+                bt[j] = 2
+            }
+        }
 
-            let searchEnd = min(anchorWords.count, aCursor + lookahead)
-            var foundRange: (Int, Int)? = nil
+        let useBand = max(n, m) > 700
+        for i in 1...n {
+            let ti = normTokens[i - 1]
+            let fi = Double(i) / Double(max(1, n))
+            let rowOff = i * cols
+            let prevOff = (i - 1) * cols
+            let prev2Off = i >= 2 ? (i - 2) * cols : 0
 
-            // Pass 1: exact normalized match (prefer closest to aCursor)
-            for ai in aCursor..<searchEnd {
-                if normAnchors[ai] == tn {
-                    foundRange = (ai, ai)
-                    break
-                }
+            let jLo: Int
+            let jHi: Int
+            if useBand {
+                let center = Int((fi * Double(m)).rounded())
+                let radius = max(140, m / 3)
+                jLo = max(1, center - radius)
+                jHi = min(m, center + radius)
+            } else {
+                jLo = 1
+                jHi = m
             }
 
-            // Pass 2: 2 anchor words combine into 1 transcript token (e.g. "4" + "5" -> "4.5", "chat" + "gpt" -> "chatgpt")
-            if foundRange == nil {
-                for ai in aCursor..<max(aCursor, searchEnd - 1) {
-                    let combined = normAnchors[ai] + normAnchors[ai + 1]
-                    if combined == tn {
-                        foundRange = (ai, ai + 1)
-                        break
+            for j in jLo...jHi {
+                let aj = normAnchors[j - 1]
+                let drift = abs(fi - Double(j) / Double(max(1, m)))
+
+                var best = dp[prevOff + j] + gapCost
+                var code: UInt8 = 1
+
+                let gapA = dp[rowOff + j - 1] + gapCost
+                if gapA > best {
+                    best = gapA
+                    code = 2
+                }
+
+                if let matchScore = tokenPairMatchScore(ti, aj, drift: drift) {
+                    var cand = dp[prevOff + j - 1] + matchScore
+                    if i >= 2 && j >= 2 && bt[prevOff + j - 1] >= 4 {
+                        let anchorGap = anchorWords[j - 1].startMs - anchorWords[j - 2].endMs
+                        if anchorGap <= 850 {
+                            cand += contiguityBonus
+                        }
+                    }
+                    if cand > best {
+                        best = cand
+                        code = 4
+                    }
+                } else {
+                    let cand = dp[prevOff + j - 1] + unmatchedSubCost - drift * 0.45
+                    if cand > best {
+                        best = cand
+                        code = 3
                     }
                 }
-            }
 
-            // Pass 3: prefix / phonetic similarity for longer words (>= 4 chars) within close window
-            if foundRange == nil && tn.count >= 4 {
-                let tightEnd = min(anchorWords.count, aCursor + 10)
-                for ai in aCursor..<tightEnd {
-                    let an = normAnchors[ai]
-                    if an.count >= 4 && (an.hasPrefix(tn.prefix(4)) || tn.hasPrefix(an.prefix(4))) {
-                        if levenshteinDistance(tn, an) <= max(2, tn.count / 3) {
-                            foundRange = (ai, ai)
-                            break
+                // 1 transcript token <-> 2 consecutive anchor tokens
+                if j >= 2 && !ti.isEmpty {
+                    let aPrev = normAnchors[j - 2]
+                    if !aPrev.isEmpty && !aj.isEmpty {
+                        let combA = canonicalSpokenCompound(aPrev + aj)
+                        if combA == ti {
+                            let cand = dp[prevOff + j - 2] + 11.5 - drift * 4.0
+                            if cand > best {
+                                best = cand
+                                code = 5
+                            }
+                        } else if min(combA.count, ti.count) >= 5 && abs(combA.count - ti.count) <= 3 {
+                            let dist = levenshteinDistance(combA, ti)
+                            let sim = 1.0 - Double(dist) / Double(max(combA.count, ti.count))
+                            if sim >= 0.66 {
+                                let cand = dp[prevOff + j - 2] + (6.5 + 4.0 * sim) - drift * 4.0
+                                if cand > best {
+                                    best = cand
+                                    code = 5
+                                }
+                            }
                         }
                     }
                 }
-            }
 
-            if let r = foundRange {
-                matchRanges[ti] = r
-                aCursor = r.1 + 1
+                // 2 consecutive transcript tokens <-> 1 anchor token
+                if i >= 2 && !aj.isEmpty {
+                    let tPrev = normTokens[i - 2]
+                    if !tPrev.isEmpty && !ti.isEmpty {
+                        let combT = canonicalSpokenCompound(tPrev + ti)
+                        if combT == aj {
+                            let cand = dp[prev2Off + j - 1] + 11.0 - drift * 4.0
+                            if cand > best {
+                                best = cand
+                                code = 6
+                            }
+                        } else if min(combT.count, aj.count) >= 5 && abs(combT.count - aj.count) <= 3 {
+                            let dist = levenshteinDistance(combT, aj)
+                            let sim = 1.0 - Double(dist) / Double(max(combT.count, aj.count))
+                            if sim >= 0.66 {
+                                let cand = dp[prev2Off + j - 1] + (6.2 + 4.0 * sim) - drift * 4.0
+                                if cand > best {
+                                    best = cand
+                                    code = 6
+                                }
+                            }
+                        }
+                    }
+                }
+
+                dp[rowOff + j] = best
+                bt[rowOff + j] = code
+            }
+        }
+
+        // Backtrack optimal global alignment path -> exact millisecond spans for matched tokens
+        var matchedSpans: [Int: (startMs: Int, endMs: Int)] = [:]
+        var ci = n
+        var cj = m
+        while ci > 0 || cj > 0 {
+            if ci == 0 {
+                cj -= 1
+                continue
+            }
+            if cj == 0 {
+                ci -= 1
+                continue
+            }
+            let op = bt[ci * cols + cj]
+            switch op {
+            case 4:
+                let aw = anchorWords[cj - 1]
+                matchedSpans[ci - 1] = (aw.startMs, max(aw.startMs + 40, aw.endMs))
+                ci -= 1
+                cj -= 1
+            case 5:
+                let awLo = anchorWords[cj - 2]
+                let awHi = anchorWords[cj - 1]
+                matchedSpans[ci - 1] = (awLo.startMs, max(awLo.startMs + 40, awHi.endMs))
+                ci -= 1
+                cj -= 2
+            case 6:
+                let aw = anchorWords[cj - 1]
+                let s = aw.startMs
+                let e = max(s + 60, aw.endMs)
+                let w1 = max(1, tokens[ci - 2].count)
+                let w2 = max(1, tokens[ci - 1].count)
+                let mid = s + max(25, min(e - 25, Int((Double(e - s) * Double(w1) / Double(w1 + w2)).rounded())))
+                matchedSpans[ci - 2] = (s, mid)
+                matchedSpans[ci - 1] = (mid, max(mid + 25, e))
+                ci -= 2
+                cj -= 1
+            case 3:
+                ci -= 1
+                cj -= 1
+            case 1:
+                ci -= 1
+            case 2:
+                cj -= 1
+            default:
+                if ci > 0 && cj > 0 && dp[(ci - 1) * cols + cj] >= dp[ci * cols + (cj - 1)] {
+                    ci -= 1
+                } else if cj > 0 {
+                    cj -= 1
+                } else {
+                    ci -= 1
+                }
             }
         }
 
         // If fewer than 18% of tokens matched (e.g. different language between anchor & transcript),
-        // fall back cleanly to speech-island alignment anchored to the anchor speech span.
-        let matchRatio = Double(matchRanges.count) / Double(max(1, tokens.count))
+        // fall back cleanly to speech-island alignment anchored to the speech span.
+        let matchRatio = Double(matchedSpans.count) / Double(max(1, tokens.count))
         if matchRatio < 0.18 {
             let anchorStart = anchorWords.first?.startMs ?? 0
             let anchorEnd = max(anchorStart + 400, anchorWords.last?.endMs ?? chunkDurationMs)
@@ -343,27 +520,32 @@ public enum ForcedAligner {
             return boundedWords(aligned, durationMs: chunkDurationMs)
         }
 
-        // Build timed array: matched tokens get exact anchor ms; unmatched gaps interpolate strictly between surrounding matched anchors!
         var timed = Array<WordTiming?>(repeating: nil, count: tokens.count)
-        let sortedMatchedIndices = matchRanges.keys.sorted()
+        let sortedMatchedIndices = matchedSpans.keys.sorted()
 
         for ti in sortedMatchedIndices {
-            let (aLo, aHi) = matchRanges[ti]!
-            let s = anchorWords[aLo].startMs
-            let e = max(s + 40, anchorWords[aHi].endMs)
-            timed[ti] = WordTiming(word: tokens[ti], startMs: s, endMs: e, confidence: 0.97)
+            let span = matchedSpans[ti]!
+            timed[ti] = WordTiming(word: tokens[ti], startMs: span.startMs, endMs: span.endMs, confidence: 0.97)
         }
 
-        // Fill leading unmatched tokens before first matched anchor
+        // Fill leading unmatched tokens before first matched anchor (speech-energy aware)
         if let firstMatch = sortedMatchedIndices.first, firstMatch > 0 {
             let endBoundary = timed[firstMatch]!.startMs
-            let startBoundary = min(endBoundary - 60, max(0, anchorWords.first?.startMs ?? 0))
+            let anchorFirst = anchorWords.first?.startMs ?? 0
+            let estimatedLeadSpan = max(350, firstMatch * 280)
+            let startBoundary = min(max(0, endBoundary - 80), max(0, min(anchorFirst, endBoundary - estimatedLeadSpan)))
             let leadTokens = Array(tokens[0..<firstMatch])
-            let filled = distributeTokensLinearly(tokens: leadTokens, startMs: max(0, startBoundary), endMs: max(startBoundary + 120, endBoundary))
+            let filled = distributeTokensAcrossSpan(
+                tokens: leadTokens,
+                startMs: max(0, startBoundary),
+                endMs: max(startBoundary + 120, endBoundary),
+                energyBins: energyBins,
+                binMs: binMs
+            )
             for i in 0..<firstMatch { timed[i] = filled[i] }
         }
 
-        // Fill interior unmatched gaps strictly between neighboring matched anchors
+        // Fill interior unmatched gaps strictly between neighboring matched anchors (speech-energy aware)
         if sortedMatchedIndices.count >= 2 {
             for idx in 0..<(sortedMatchedIndices.count - 1) {
                 let leftIdx = sortedMatchedIndices[idx]
@@ -372,7 +554,9 @@ public enum ForcedAligner {
                     let gapTokens = Array(tokens[(leftIdx + 1)..<rightIdx])
                     let gapStart = timed[leftIdx]!.endMs
                     let gapEnd = max(gapStart + 80, timed[rightIdx]!.startMs)
-                    let filled = distributeTokensLinearly(tokens: gapTokens, startMs: gapStart, endMs: gapEnd)
+                    let filled = (gapEnd - gapStart >= 600)
+                        ? distributeTokensAcrossSpan(tokens: gapTokens, startMs: gapStart, endMs: gapEnd, energyBins: energyBins, binMs: binMs)
+                        : distributeTokensLinearly(tokens: gapTokens, startMs: gapStart, endMs: gapEnd)
                     for offset in 0..<gapTokens.count {
                         timed[leftIdx + 1 + offset] = filled[offset]
                     }
@@ -380,13 +564,19 @@ public enum ForcedAligner {
             }
         }
 
-        // Fill trailing unmatched tokens after last matched anchor
+        // Fill trailing unmatched tokens after last matched anchor (speech-energy aware)
         if let lastMatch = sortedMatchedIndices.last, lastMatch < tokens.count - 1 {
             let startBoundary = timed[lastMatch]!.endMs
             let anchorTailEnd = anchorWords.last?.endMs ?? chunkDurationMs
             let endBoundary = max(startBoundary + 200, min(chunkDurationMs, max(anchorTailEnd, startBoundary + (tokens.count - 1 - lastMatch) * 260)))
             let tailTokens = Array(tokens[(lastMatch + 1)..<tokens.count])
-            let filled = distributeTokensLinearly(tokens: tailTokens, startMs: startBoundary, endMs: endBoundary)
+            let filled = distributeTokensAcrossSpan(
+                tokens: tailTokens,
+                startMs: startBoundary,
+                endMs: endBoundary,
+                energyBins: energyBins,
+                binMs: binMs
+            )
             for offset in 0..<tailTokens.count {
                 timed[lastMatch + 1 + offset] = filled[offset]
             }
@@ -440,40 +630,75 @@ public enum ForcedAligner {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return [] }
 
-        // If primarily CJK/Japanese without spaces, split into short clause/phrase chunks of 2–6 chars or punctuation boundaries
-        let spaceCount = cleaned.filter { $0 == " " }.count
-        if SegmentationAndQC.usesUnspacedScript(cleaned) && spaceCount < max(1, cleaned.count / 14) {
-            var tokens: [String] = []
-            var buf = ""
-            let breakPunct = CharacterSet(charactersIn: "，。！？、；：,.!?;: ")
-            for ch in cleaned {
-                let s = String(ch)
-                if s.unicodeScalars.allSatisfy({ breakPunct.contains($0) }) {
-                    if buf.isEmpty && !tokens.isEmpty && !ch.isWhitespace {
-                        tokens[tokens.count - 1].append(ch)
-                    } else if !buf.isEmpty {
-                        buf.append(ch)
-                        tokens.append(buf.trimmingCharacters(in: .whitespaces))
-                        buf = ""
+        // Universal mixed-script tokenizer:
+        // - Keeps Latin/number words whole ("What", "Kling", "4.5", "four-minute")
+        // - Splits unspaced CJK / Japanese / Korean characters into individual 1-char tokens (with attached quote/sentence punctuation)
+        //   even inside mixed English+Japanese chunks so CJK aligns 1-to-1 with Whisper character anchors and never forms giant 30-char 0.20s blobs!
+        let leadPunct: Set<Character> = ["「", "『", "“", "‘", "(", "（", "["]
+        let trailPunct: Set<Character> = ["，", "。", "！", "？", "、", "；", "：", ",", ".", "!", "?", ";", ":", "」", "』", "”", "’", ")", "）", "]", "…"]
+        var tokens: [String] = []
+
+        for rawPiece in cleaned.split(whereSeparator: { $0.isWhitespace }) {
+            let piece = String(rawPiece)
+            guard SegmentationAndQC.usesUnspacedScript(piece) else {
+                tokens.append(piece)
+                continue
+            }
+            let chars = Array(piece)
+            var idx = 0
+            var pendingPrefix = ""
+            while idx < chars.count {
+                let ch = chars[idx]
+                if leadPunct.contains(ch) {
+                    pendingPrefix.append(ch)
+                    idx += 1
+                } else if isUnspacedCJKOrKana(ch) {
+                    var tok = pendingPrefix + String(ch)
+                    pendingPrefix = ""
+                    idx += 1
+                    while idx < chars.count && trailPunct.contains(chars[idx]) {
+                        tok.append(chars[idx])
+                        idx += 1
                     }
+                    tokens.append(tok)
                 } else {
-                    buf.append(ch)
-                    if buf.count >= 4 {
-                        tokens.append(buf)
-                        buf = ""
+                    var end = idx
+                    while end < chars.count && !isUnspacedCJKOrKana(chars[end]) && !leadPunct.contains(chars[end]) {
+                        end += 1
                     }
+                    let slice = String(chars[idx..<end])
+                    if slice.allSatisfy({ trailPunct.contains($0) }), !tokens.isEmpty, pendingPrefix.isEmpty {
+                        tokens[tokens.count - 1].append(contentsOf: slice)
+                    } else {
+                        let combined = pendingPrefix + slice
+                        pendingPrefix = ""
+                        if !combined.isEmpty {
+                            tokens.append(combined)
+                        }
+                    }
+                    idx = end
                 }
             }
-            if !buf.trimmingCharacters(in: .whitespaces).isEmpty {
-                tokens.append(buf.trimmingCharacters(in: .whitespaces))
+            if !pendingPrefix.isEmpty {
+                if !tokens.isEmpty {
+                    tokens[tokens.count - 1].append(contentsOf: pendingPrefix)
+                } else {
+                    tokens.append(pendingPrefix)
+                }
             }
-            return tokens
         }
+        return tokens.filter { !$0.isEmpty }
+    }
 
-        return cleaned
-            .split(whereSeparator: { $0.isWhitespace })
-            .map(String.init)
-            .filter { !$0.isEmpty }
+    public static func isUnspacedCJKOrKana(_ ch: Character) -> Bool {
+        ch.unicodeScalars.contains { sc in
+            let v = sc.value
+            return (0x3040...0x30FF).contains(v)
+                || (0x3400...0x4DBF).contains(v)
+                || (0x4E00...0x9FFF).contains(v)
+                || (0xF900...0xFAFF).contains(v)
+                || (0xAC00...0xD7AF).contains(v)
+        }
     }
 
     private static func distributeTokensAcrossSpeechIslands(
@@ -554,6 +779,85 @@ public enum ForcedAligner {
             out.append(WordTiming(word: tok, startMs: s, endMs: e, confidence: 0.9))
         }
         return out
+    }
+
+    private static let alignmentNumberWords: [(word: String, digit: String)] = [
+        ("thirty", "30"), ("twenty", "20"), ("twelve", "12"), ("eleven", "11"),
+        ("ten", "10"), ("nine", "9"), ("eight", "8"), ("seven", "7"), ("six", "6"),
+        ("five", "5"), ("four", "4"), ("three", "3"), ("two", "2"), ("one", "1"), ("zero", "0"),
+    ]
+
+    private static let alignmentStopwords: Set<String> = [
+        "a", "an", "the", "i", "to", "in", "on", "of", "for", "and", "or", "but", "so",
+        "is", "am", "are", "was", "were", "be", "it", "its", "my", "me", "we", "us",
+        "you", "he", "she", "her", "his", "at", "by", "as", "do", "if", "no", "up", "go",
+        "that", "this", "with", "from", "have", "has", "had",
+    ]
+
+    private static let alignmentContractions: [String: Set<String>] = [
+        "i": ["im", "ill", "ive", "id"],
+        "that": ["thats", "thatll"],
+        "here": ["heres"],
+        "there": ["theres"],
+        "what": ["whats"],
+        "it": ["its", "itll"],
+        "we": ["were", "weve", "well"],
+        "you": ["youre", "youll", "youve"],
+        "they": ["theyre", "theyll", "theyve"],
+        "he": ["hes", "hell"],
+        "she": ["shes", "shell"],
+        "let": ["lets"],
+    ]
+
+    private static func canonicalSpokenCompound(_ raw: String) -> String {
+        switch raw {
+        case "gonna": return "goingto"
+        case "wanna": return "wantto"
+        case "gotta": return "gotto"
+        case "alright": return "allright"
+        default: return raw
+        }
+    }
+
+    private static func canonicalAlignmentToken(_ s: String) -> String {
+        let raw = canonicalSpokenCompound(normalizeToken(s))
+        guard !raw.isEmpty else { return "" }
+        for (word, digit) in alignmentNumberWords {
+            if raw == word { return digit }
+            if raw.hasPrefix(word) && raw.count > word.count + 2 {
+                return digit + String(raw.dropFirst(word.count))
+            }
+        }
+        return raw
+    }
+
+    private static func tokenPairMatchScore(_ t: String, _ a: String, drift: Double) -> Double? {
+        guard !t.isEmpty, !a.isEmpty else { return nil }
+        // Gentle tie-breaker only: never let unequal N vs M pull the tail of a sentence across a 12-18s pause!
+        let driftPenalty = drift * 0.55
+        if t == a {
+            let isCJK = SegmentationAndQC.usesUnspacedScript(t)
+            if !isCJK && (alignmentStopwords.contains(t) || t.count <= 2) {
+                return 3.6 - driftPenalty
+            }
+            if !isCJK && t.count <= 4 {
+                return 7.2 - driftPenalty
+            }
+            return 10.5 - driftPenalty
+        }
+        if (alignmentContractions[t]?.contains(a) == true) || (alignmentContractions[a]?.contains(t) == true) {
+            return 4.2 - driftPenalty
+        }
+        let minLen = min(t.count, a.count)
+        let maxLen = max(t.count, a.count)
+        if minLen >= 4 && abs(t.count - a.count) <= 3 {
+            let dist = levenshteinDistance(t, a)
+            let sim = 1.0 - Double(dist) / Double(maxLen)
+            if sim >= 0.60 {
+                return (4.5 + 4.0 * sim) - driftPenalty
+            }
+        }
+        return nil
     }
 
     private static func normalizeToken(_ s: String) -> String {

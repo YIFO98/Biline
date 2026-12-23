@@ -450,7 +450,11 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
 
         let resp = try await transport.send(req)
         if resp.statusCode == 429 {
-            throw TranslationError.rateLimited(chunkIndex: chunkIndex, totalChunks: totalChunks, detail: "OpenAI 429")
+            throw TranslationError.rateLimited(
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks,
+                detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: "OpenAI")
+            )
         }
         guard (200..<300).contains(resp.statusCode) else {
             let errText = LogRedactor.redact(String(decoding: resp.body.prefix(240), as: UTF8.self))
@@ -523,7 +527,11 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
 
         let resp = try await transport.send(req)
         if resp.statusCode == 429 {
-            throw TranslationError.rateLimited(chunkIndex: chunkIndex, totalChunks: totalChunks, detail: "Gemini 429")
+            throw TranslationError.rateLimited(
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks,
+                detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: "Google Gemini")
+            )
         }
         guard (200..<300).contains(resp.statusCode) else {
             let errText = LogRedactor.redact(String(decoding: resp.body.prefix(240), as: UTF8.self))

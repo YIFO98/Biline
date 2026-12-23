@@ -165,33 +165,122 @@ struct WaveformTimelineView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            // Compact Timeline Toolbar (DaVinci Resolve Parity)
-            HStack(spacing: 9) {
-                HStack(spacing: 5) {
+            // Prominent DaVinci-Style Timeline Header & Calibration Action Dock
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
                     Image(systemName: "waveform")
-                        .font(.system(size: 11.5))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(BilineTheme.warmGold)
                     Text("声纹时间轴")
-                        .font(.system(size: 11.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                 }
 
-                Toggle(isOn: $state.magneticSnapEnabled) {
-                    Text("磁吸 (N)")
-                        .font(.system(size: 11))
-                        .foregroundColor(state.magneticSnapEnabled ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                Button {
+                    state.magneticSnapEnabled.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: state.magneticSnapEnabled ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 11))
+                            .foregroundColor(state.magneticSnapEnabled ? BilineTheme.warmGold : BilineTheme.textMuted)
+                        Text("磁吸 (N)")
+                            .font(.system(size: 11, weight: state.magneticSnapEnabled ? .semibold : .regular))
+                            .foregroundColor(state.magneticSnapEnabled ? BilineTheme.paperWhite : BilineTheme.textSecondary)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 4)
+                    .background(state.magneticSnapEnabled ? BilineTheme.warmGold.opacity(0.12) : BilineTheme.cardBg.opacity(0.6))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                .toggleStyle(.checkbox)
+                .buttonStyle(.plain)
+                .help("拖动字幕边缘时自动吸附播放头与相邻句边界（快捷键 N）")
 
-                Button { state.snapAllCuesToWaveform() } label: {
-                    Label("波形对齐", systemImage: "wand.and.stars").font(.system(size: 11))
-                }
-                .buttonStyle(.bordered).controlSize(.mini)
+                // Elevated High-Visibility Timeline Calibration Dock ("重新对轴 · 波形对齐 · 防重叠")
+                HStack(spacing: 6) {
+                    Text("对轴校准")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.warmGold)
+                        .padding(.leading, 4)
 
-                Button { state.fixAllOverlaps() } label: {
-                    Label("防重叠", systemImage: "checkmark.shield").font(.system(size: 11))
+                    if state.activeProject?.videoPath != nil && !state.cues.isEmpty {
+                        Button {
+                            state.startOfflineTimelineRecalibration()
+                        } label: {
+                            HStack(spacing: 4.5) {
+                                Image(systemName: "scope")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                Text("重新对轴 · $0")
+                                    .font(.system(size: 11.5, weight: .bold))
+                            }
+                            .foregroundColor(Color(hex: "#191510"))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(
+                                LinearGradient(
+                                    colors: [Color(hex: "#F6C95E"), Color(hex: "#DFAA3C")],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
+                            .clipShape(Capsule())
+                            .shadow(color: BilineTheme.warmGold.opacity(0.22), radius: 3, y: 1)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(state.hasActiveRunningTask)
+                        .opacity(state.hasActiveRunningTask ? 0.5 : 1.0)
+                        .help("本机 Metal 离线深度校准全片时间轴（$0.00 不耗 API，自动修复跨语种错轴、合并碎词并补齐云端漏块）")
+                    }
+
+                    Button {
+                        state.snapAllCuesToWaveform()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(BilineTheme.teal)
+                            Text("波形对齐")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(BilineTheme.paperWhite)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(BilineTheme.teal.opacity(0.14))
+                        .overlay(Capsule().stroke(BilineTheme.teal.opacity(0.45), lineWidth: 0.8))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(state.cues.isEmpty || state.hasActiveRunningTask)
+                    .help("将所有字幕起止点微调吸附到最近的人声波形边缘（±260ms）")
+
+                    Button {
+                        state.fixAllOverlaps()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "checkmark.shield.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(BilineTheme.green)
+                            Text("防重叠")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(BilineTheme.paperWhite)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4.5)
+                        .background(BilineTheme.green.opacity(0.13))
+                        .overlay(Capsule().stroke(BilineTheme.green.opacity(0.42), lineWidth: 0.8))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(state.cues.isEmpty || state.hasActiveRunningTask)
+                    .help("一键消除全片所有重叠时间码，确保相邻字幕至少留出 40ms 安全间隙")
                 }
-                .buttonStyle(.bordered).controlSize(.mini)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(BilineTheme.cardElevated.opacity(0.75))
+                .overlay(
+                    Capsule()
+                        .stroke(BilineTheme.warmGold.opacity(0.38), lineWidth: 1)
+                )
+                .clipShape(Capsule())
 
                 // Subtle DaVinci Shortcut Legend Popover
                 Button {
@@ -260,7 +349,7 @@ struct WaveformTimelineView: View {
                     .frame(width: 68, alignment: .trailing)
             }
             .padding(.horizontal, 14)
-            .frame(height: 32)
+            .frame(height: 38)
             .background(BilineTheme.panelBg)
             .focusEffectDisabled()
 

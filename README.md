@@ -6,6 +6,22 @@
 - **GitHub Releases**：[YIFO98/Biline/releases](https://github.com/YIFO98/Biline/releases)
 - **远端检查更新**：应用内支持 `Biline > 检查更新…` 与底部「设置 → 更新与关于」，优先从 `biline.duyifo.com` 与 GitHub Releases 拉取经 **Ed25519 + SHA-256** 校验的 `latest.json` 清单，下载验签后自动将旧版移入废纸篓并平滑重启升级（离线验收包禁用一切远端更新请求）。
 
+## 实机演示
+
+![Biline · 字轨一体化工作台实机演示](./docs/media/biline-tour.gif)
+
+| 深色剪辑室（达芬奇式布局 ＋ 底部光学透镜导航） | 暖纸浅色主题（全宽声纹时间轴） |
+| :---: | :---: |
+| ![深色剪辑室](./docs/media/workspace-dark.webp) | ![暖纸浅色](./docs/media/workspace-light.webp) |
+
+| 样式检视器（自动识别本机全部字体 ＋ 自建预设） | 独立整页设置中心（开放 API ＋ 三步模型流） |
+| :---: | :---: |
+| ![样式检视器与本机字体](./docs/media/style-fonts.webp) | ![独立整页设置中心](./docs/media/settings-api.webp) |
+
+> **所见即所得 · 五处像素同步（0 px 误差）**：主监视器、独立浮窗、ASS 渲染、整片宽度预检与 Apple Silicon VideoToolbox 实烧成片共用同一套 CoreText 排版引擎。
+>
+> ![水平对齐与 X 偏移实际硬件烧录对照](./docs/media/align-sync.webp)
+
 ## 为什么做 Biline（核心优势）
 
 - **一条工作流打通，告别繁琐软件与强制对齐**：很多字幕工具功能繁杂、语音转文本后还要折腾强制对齐；Biline 拖入视频后直接走完「语音转写 → 双语翻译 → 可选上下文审校 → 样式排版 → 硬件烧录」，全程**绝不破坏原始时间轴**，新手也能快速出片。

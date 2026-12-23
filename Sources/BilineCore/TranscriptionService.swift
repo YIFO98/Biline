@@ -19,6 +19,7 @@ public struct TranscriptionResult: Sendable {
     public var apiCalledChunks: Int
     public var rescuedIntroCueCount: Int
     public var alignmentMethod: String
+    public var warningMessage: String?
 
     public init(
         cues: [SubtitleCue],
@@ -33,7 +34,8 @@ public struct TranscriptionResult: Sendable {
         cacheHitChunks: Int = 0,
         apiCalledChunks: Int = 0,
         rescuedIntroCueCount: Int = 0,
-        alignmentMethod: String = ""
+        alignmentMethod: String = "",
+        warningMessage: String? = nil
     ) {
         self.cues = cues
         self.words = words
@@ -48,6 +50,7 @@ public struct TranscriptionResult: Sendable {
         self.apiCalledChunks = apiCalledChunks
         self.rescuedIntroCueCount = rescuedIntroCueCount
         self.alignmentMethod = alignmentMethod
+        self.warningMessage = warningMessage
     }
 }
 
@@ -607,16 +610,17 @@ public enum TranscriptionService {
             customRangesMs = nil
         }
 
+        let isTargetedOpeningRange = (timeRangeMs?.startMs == 0 && (timeRangeMs?.endMs ?? Int.max) <= 45_000)
         onProgress?(0.07, timeRangeMs == nil
             ? (isWhisper1 ? "正在提取音频分块（whisper-1 原生词级时间戳）…" : "正在按人声停顿谷切分 ~60 秒短块（杜绝时间轴漂移）…")
             : "正在切取目标区间音频…")
         let chunkDir = workingDir.appendingPathComponent("asr_openai_chunks", isDirectory: true)
-        let (chunks, totalDuration) = try await extractCompressedAudioChunks(
+        var (chunks, totalDuration) = try await extractCompressedAudioChunks(
             from: videoURL,
             chunkSeconds: isWhisper1 ? Double(TranscriptionEngine.openAIWhisper.defaultChunkSeconds) : 60.0,
             timeRangeMs: timeRangeMs,
             customRangesMs: customRangesMs,
-            voiceIsolateFilter: false,
+            voiceIsolateFilter: isTargetedOpeningRange,
             outputDir: chunkDir
         )
 
@@ -632,6 +636,60 @@ public enum TranscriptionService {
         let localModelURL = localCLI == nil ? nil : discoverWhisperModels(extraPath: settings.whisperModelPath).first
         let canUseLocalMetalAnchors = (localCLI != nil && localModelURL != nil && settings.whisperCLIPath != "__disabled__")
 
+        // Pre-probe Chunk #0 with $0 local Metal anchors BEFORE calling OpenAI:
+        // If Chunk #0 begins with a mixed-language cold open (e.g. 00:00->00:16.2 Japanese anime intro over BGM followed by English narration),
+        // majority English would otherwise suppress Japanese in both OpenAI and Whisper. Splitting Chunk #0 right at the detected first
+        // main-narration word isolates the pure cold open ($0.00 extra OpenAI cost!) so both Japanese & English transcribe cleanly.
+        var precomputedAnchorsByIndex: [Int: [WordTiming]] = [:]
+        if timeRangeMs == nil, !isWhisper1, canUseLocalMetalAnchors,
+           let cli = localCLI, let modelURL = localModelURL,
+           let firstChunk = chunks.first, firstChunk.offsetMs == 0, firstChunk.durationSeconds >= 18.0 {
+            let chunk0DurMs = max(1, Int((firstChunk.durationSeconds * 1000.0).rounded()))
+            onProgress?(0.09, "正在用本机 Metal 预检片头多语种与时间锚点（$0）…")
+            let initialAnchors = await extractLocalWhisperAnchorWords(
+                cliPath: cli,
+                modelURL: modelURL,
+                audioURL: firstChunk.url,
+                language: language,
+                workingDir: chunkDir.appendingPathComponent("anchor_pre0", isDirectory: true)
+            )
+            if let firstAnchorStartMs = initialAnchors.first?.startMs,
+               firstAnchorStartMs >= 3_000,
+               firstAnchorStartMs + 4_000 < chunk0DurMs {
+                let c0Bins = sliceEnergyBins(energyBins, binMs: energyBinMs, relativeStartMs: 0, durationMs: chunk0DurMs)
+                let probeCue = [SubtitleCue(index: 1, startMs: firstAnchorStartMs, endMs: firstAnchorStartMs + 400, sourceText: "probe")]
+                if ForcedAligner.detectOpeningSpeechGap(cues: probeCue, energyBins: c0Bins, binMs: energyBinMs, minGapMs: 3_000) != nil {
+                    let splitMs = max(2_500, firstAnchorStartMs - 120)
+                    let splitDir = chunkDir.appendingPathComponent("cold_open_split", isDirectory: true)
+                    let (introSlices, _) = (try? await extractCompressedAudioChunks(
+                        from: videoURL,
+                        chunkSeconds: 60.0,
+                        timeRangeMs: (startMs: 0, endMs: splitMs),
+                        customRangesMs: [(0, splitMs)],
+                        voiceIsolateFilter: true,
+                        outputDir: splitDir
+                    )) ?? ([], 0)
+                    let (bodySlices, _) = (try? await extractCompressedAudioChunks(
+                        from: videoURL,
+                        chunkSeconds: 60.0,
+                        timeRangeMs: (startMs: splitMs, endMs: chunk0DurMs),
+                        customRangesMs: [(splitMs, chunk0DurMs)],
+                        voiceIsolateFilter: false,
+                        outputDir: splitDir
+                    )) ?? ([], 0)
+                    if let introSlice = introSlices.first, let bodySlice = bodySlices.first {
+                        chunks = [introSlice, bodySlice] + Array(chunks.dropFirst())
+                    } else {
+                        precomputedAnchorsByIndex[0] = initialAnchors
+                    }
+                } else {
+                    precomputedAnchorsByIndex[0] = initialAnchors
+                }
+            } else if !initialAnchors.isEmpty {
+                precomputedAnchorsByIndex[0] = initialAnchors
+            }
+        }
+
         var allWords: [WordTiming] = []
         var allCues: [SubtitleCue] = []
         var totalCost = 0.0
@@ -641,6 +699,7 @@ public enum TranscriptionService {
         var usedNativeTimestamps = false
         var usedMetalAnchors = false
         var usedEnergyIslands = false
+        var negotiatedProfileHint: Int? = nil
 
         for (idx, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
@@ -651,6 +710,7 @@ public enum TranscriptionService {
                 videoTitle: videoTitle,
                 glossary: glossary,
                 language: language,
+                modelId: modelId,
                 isOpeningChunk: isOpeningChunk
             )
             let hash = chunkFingerprint(
@@ -667,6 +727,7 @@ public enum TranscriptionService {
             if timeRangeMs?.startMs == 0 {
                 try await confirmIntro(audio: audioData, chunk: chunk, model: modelId, provider: .openAI,
                                        settings: settings, cached: cached != nil,
+                                       enhanced: isTargetedOpeningRange && chunk.mimeType == "audio/mp3",
                                        terms: chunkPromptHint.isEmpty ? 0 : min(35, glossary.count), title: !videoTitle.isEmpty && !isOpeningChunk && chunkPromptHint.contains(videoTitle), review: reviewIntro)
             }
             if let cached {
@@ -690,7 +751,7 @@ public enum TranscriptionService {
                 throw TranslationError.missingAPIKey(.openAI)
             }
             try store?.checkBudget(settings.monthlyBudgetLimitUSD)
-            let parsed = try await callOpenAIWhisperChunk(
+            let (parsed, winningProfileIdx) = try await callOpenAIWhisperChunkWithProfileHint(
                 audioData: audioData,
                 filename: chunk.url.lastPathComponent,
                 mimeType: chunk.mimeType,
@@ -703,8 +764,12 @@ public enum TranscriptionService {
                 chunkDurationSec: chunk.durationSeconds,
                 chunkIndex: idx,
                 totalChunks: chunks.count,
+                preferredProfileIndex: negotiatedProfileHint,
                 transport: transport
             )
+            if negotiatedProfileHint == nil {
+                negotiatedProfileHint = winningProfileIdx
+            }
 
             let chunkDurMs = max(1, Int((chunk.durationSeconds * 1000.0).rounded()))
             let chunkEnergyBins = sliceEnergyBins(
@@ -729,15 +794,29 @@ public enum TranscriptionService {
                 }
             } else if let plainText = parsed.plainText, !plainText.isEmpty {
                 // Model returned accurate punctuated text without native timestamps -> Force-align!
-                var anchorWords: [WordTiming] = []
-                if canUseLocalMetalAnchors, let cli = localCLI, let modelURL = localModelURL {
+                var anchorWords: [WordTiming] = precomputedAnchorsByIndex[idx] ?? []
+                if anchorWords.isEmpty, canUseLocalMetalAnchors, let cli = localCLI, let modelURL = localModelURL {
                     onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块正在用本机 Metal 毫秒对轴（$0）…")
                     anchorWords = await extractLocalWhisperAnchorWords(
                         cliPath: cli,
                         modelURL: modelURL,
                         audioURL: chunk.url,
                         language: language,
+                        transcriptHint: plainText,
+                        chunkDurationMs: chunkDurMs,
                         workingDir: chunkDir.appendingPathComponent("anchor_\(idx)", isDirectory: true)
+                    )
+                } else if !anchorWords.isEmpty, SegmentationAndQC.usesUnspacedScript(plainText),
+                          canUseLocalMetalAnchors, let cli = localCLI, let modelURL = localModelURL {
+                    // Enrich precomputed Chunk #0 anchors if it still contains large multi-second foreign sub-gaps
+                    anchorWords = await enrichAnchorsWithForeignSubGaps(
+                        baseAnchors: anchorWords,
+                        cliPath: cli,
+                        modelURL: modelURL,
+                        audioURL: chunk.url,
+                        transcriptHint: plainText,
+                        chunkDurationMs: chunkDurMs,
+                        workingDir: chunkDir.appendingPathComponent("anchor_\(idx)_sub", isDirectory: true)
                     )
                 }
                 if !anchorWords.isEmpty {
@@ -764,6 +843,33 @@ public enum TranscriptionService {
                     )
                     finalChunkWords = aligned.words
                     finalChunkCues = aligned.cues
+                }
+            } else if finalChunkCues.isEmpty,
+                      canUseLocalMetalAnchors,
+                      let cli = localCLI,
+                      let modelURL = localModelURL {
+                // Safety fallback: if gpt-transcribe returned an empty string on an audible chunk (e.g. heavy fight SFX / music),
+                // recover speech with $0 local Metal whisper-cli instead of leaving a 55-second blank hole!
+                let activeMs = chunkEnergyBins.filter { $0 >= 0.018 }.count * energyBinMs
+                if activeMs >= 2_200 {
+                    onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块云端返回为空，正在用本机 Metal 自动补漏（$0）…")
+                    let fallbackWords = await extractLocalWhisperAnchorWords(
+                        cliPath: cli,
+                        modelURL: modelURL,
+                        audioURL: chunk.url,
+                        language: language,
+                        transcriptHint: "",
+                        chunkDurationMs: chunkDurMs,
+                        workingDir: chunkDir.appendingPathComponent("anchor_\(idx)", isDirectory: true)
+                    )
+                    if !fallbackWords.isEmpty {
+                        usedMetalAnchors = true
+                        finalChunkWords = ForcedAligner.boundedWords(fallbackWords, durationMs: chunkDurMs)
+                        finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
+                            words: finalChunkWords,
+                            maxSourceChars: preset.maxSourceCharsPerLine
+                        )
+                    }
                 }
             }
 
@@ -897,16 +1003,34 @@ public enum TranscriptionService {
                 updated.apiCalledChunks += gemRes.apiCalledChunks
             } catch is IntroReviewError {
                 return updated
+            } catch let err as TranslationError {
+                let reason = err.localizedDescription
+                updated.warningMessage = "Gemini 片头补听未完成：\(reason)"
+                onProgress?(0.94, "Gemini 片头补听未完成（\(reason)）")
+                let canOfferOpenAIFallback: Bool = {
+                    switch err {
+                    case .rateLimited, .missingAPIKey, .budgetExceeded:
+                        return true
+                    case .httpFailure(let code, _, _):
+                        return code == 400 || code == 401 || code == 403 || code == 404 || code == 429
+                    case .malformedJSON:
+                        return false
+                    }
+                }()
+                if !canOfferOpenAIFallback {
+                    return updated
+                }
             } catch {
-                // Do not cascade an ambiguous or failed cloud response to another service.
+                // Ambiguous transport/timeout error: do not cascade to another service, but surface warning explicitly.
+                updated.warningMessage = "Gemini 片头补听未收到明确回执：\(error.localizedDescription)"
                 onProgress?(0.94, "片头补听未完成，保留正文。请核实回执后再决定是否重试。")
                 return updated
             }
         }
 
-        // Route 2: OpenAI-only voice-isolated rescue (bandpass 120–7500Hz + dynaudnorm + zero English prompt bias)
+        // Route 2: OpenAI voice-isolated rescue (bandpass 120–7500Hz + dynaudnorm + multilingual instruction for gpt-* models)
         if !Task.isCancelled, rescuedCues.isEmpty, keyStore.hasKey(for: .openAI) {
-            onProgress?(0.94, "检测到片头 \(gapLabel) 有声音但没有字幕，正在准备增强版试听…")
+            onProgress?(0.94, "检测到片头 \(gapLabel) 有声音但没有字幕，正在准备 OpenAI 增强人声试听…")
             do {
                 let rescueDir = workingDir.appendingPathComponent("intro_rescue_openai", isDirectory: true)
                 let (isoSlices, _) = try await extractCompressedAudioChunks(
@@ -920,8 +1044,9 @@ public enum TranscriptionService {
                 if let slice = isoSlices.first {
                     let audioData = try Data(contentsOf: slice.url)
                     let rescueModel = settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
+                    let rescuePrompt = buildWhisperPromptHint(videoTitle: "", glossary: [], language: "auto", modelId: rescueModel, isOpeningChunk: true)
                     let hash = chunkFingerprint(audioData: audioData, engine: "openai_whisper", modelId: rescueModel,
-                                                language: "auto", glossaryHash: "", extraTag: "isolated-intro-v1")
+                                                language: "auto", glossaryHash: "", extraTag: "isolated-intro-v2")
                     let saved = store?.lookupASRCache(hash: hash)
                     try await confirmIntro(audio: audioData, chunk: slice, model: rescueModel, provider: .openAI,
                                            settings: settings, cached: saved != nil, enhanced: slice.mimeType == "audio/mp3",
@@ -931,7 +1056,7 @@ public enum TranscriptionService {
                         updated.savedByCacheUSD += saved.savedCostHintUSD
                         updated.cacheHitChunks += 1
                     } else {
-                        guard let openAIKey = keyStore.loadKey(for:.openAI), !openAIKey.isEmpty else { return updated }
+                        guard let openAIKey = keyStore.loadKey(for: .openAI), !openAIKey.isEmpty else { return updated }
                         try store?.checkBudget(settings.monthlyBudgetLimitUSD)
                         let parsed = try await callOpenAIWhisperChunk(
                             audioData: audioData,
@@ -941,7 +1066,7 @@ public enum TranscriptionService {
                             apiKey: openAIKey,
                             baseURL: settings.openAIBaseURL,
                             language: "auto",
-                            promptHint: "",
+                            promptHint: rescuePrompt,
                             keywords: [],
                             chunkDurationSec: slice.durationSeconds,
                             chunkIndex: 0,
@@ -960,14 +1085,38 @@ public enum TranscriptionService {
                             rescuedCues = SegmentationAndQC.splitAllOverlongCues(parsed.fallbackCues, preset: preset)
                         } else if let plainText = parsed.plainText, !plainText.isEmpty {
                             let gapBins = sliceEnergyBins(energyBins, binMs: 100, relativeStartMs: 0, durationMs: gapDurMs)
-                            let aligned = ForcedAligner.alignTranscriptToSpeechIslands(
-                                transcriptText: plainText,
-                                energyBins: gapBins,
-                                binMs: 100,
-                                chunkDurationMs: gapDurMs,
-                                maxSourceChars: preset.maxSourceCharsPerLine
-                            )
-                            rescuedCues = aligned.cues
+                            let localCLI = settings.whisperCLIPath == "__disabled__" ? nil
+                                : ShellRunner.locateBinary("whisper-cli", preferred: settings.whisperCLIPath)
+                            let localModel = localCLI == nil ? nil : discoverWhisperModels(extraPath: settings.whisperModelPath).first
+                            var introAnchors: [WordTiming] = []
+                            if let cli = localCLI, let modelURL = localModel {
+                                introAnchors = await extractLocalWhisperAnchorWords(
+                                    cliPath: cli,
+                                    modelURL: modelURL,
+                                    audioURL: slice.url,
+                                    language: "auto",
+                                    workingDir: rescueDir.appendingPathComponent("anchor_intro", isDirectory: true)
+                                )
+                            }
+                            if !introAnchors.isEmpty {
+                                let alignedWords = ForcedAligner.alignTokensToAnchors(
+                                    transcriptText: plainText,
+                                    anchorWords: introAnchors,
+                                    chunkDurationMs: gapDurMs,
+                                    energyBins: gapBins,
+                                    binMs: 100
+                                )
+                                rescuedCues = SegmentationAndQC.segmentWordsIntoCues(words: alignedWords, maxSourceChars: preset.maxSourceCharsPerLine)
+                            } else {
+                                let aligned = ForcedAligner.alignTranscriptToSpeechIslands(
+                                    transcriptText: plainText,
+                                    energyBins: gapBins,
+                                    binMs: 100,
+                                    chunkDurationMs: gapDurMs,
+                                    maxSourceChars: preset.maxSourceCharsPerLine
+                                )
+                                rescuedCues = aligned.cues
+                            }
                         }
                         try store?.saveASRCheckpoint(
                             hash: hash, engine: "openai_whisper", modelId: rescueModel, cues: rescuedCues,
@@ -975,9 +1124,19 @@ public enum TranscriptionService {
                             usage: usage(usageProject, engine: "openai_whisper", model: rescueModel, cost: cost)
                         )
                     }
+                    if !rescuedCues.isEmpty, updated.warningMessage != nil {
+                        updated.warningMessage = "Google Gemini 额度受限未完成，已改用 OpenAI 增强人声补听片头。"
+                    }
                 }
+            } catch is IntroReviewError {
+                // Keep any existing Gemini failure warning visible so the user knows why Gemini didn't run.
             } catch {
-                // Non-fatal: keep main transcription intact
+                let openAIErr = "OpenAI 片头补听未完成：\(error.localizedDescription)"
+                if let prev = updated.warningMessage, !prev.isEmpty {
+                    updated.warningMessage = "\(prev)；\(openAIErr)"
+                } else {
+                    updated.warningMessage = openAIErr
+                }
             }
         }
 
@@ -1013,12 +1172,15 @@ public enum TranscriptionService {
         return Array(bins[lo..<hi])
     }
 
-    /// Runs local Metal `whisper-cli` ($0) on a single short audio chunk to obtain millisecond word anchors for forced alignment.
+    /// Runs local Metal `whisper-cli` ($0) on a single short audio chunk to obtain millisecond word anchors for forced alignment,
+    /// and automatically runs isolated multi-language sub-gap passes when embedded foreign/anime dialogue clips (>= 4.2s) were skipped by primary language detection.
     private static func extractLocalWhisperAnchorWords(
         cliPath: String,
         modelURL: URL,
         audioURL: URL,
         language: String,
+        transcriptHint: String = "",
+        chunkDurationMs: Int = 0,
         workingDir: URL
     ) async -> [WordTiming] {
         do {
@@ -1028,33 +1190,175 @@ public enum TranscriptionService {
                 wavURL = audioURL
             } else {
                 wavURL = workingDir.appendingPathComponent("anchor_16k.wav")
-                _ = try await extractAudio16kWAV(from: audioURL, to: wavURL, timeRangeMs: nil)
+                if !FileManager.default.fileExists(atPath: wavURL.path) {
+                    _ = try await extractAudio16kWAV(from: audioURL, to: wavURL, timeRangeMs: nil)
+                }
             }
             let outBase = workingDir.appendingPathComponent("anchor_out").path
-            var args = [
-                "-m", modelURL.path,
-                "-f", wavURL.path,
-                "-ojf",
-                "-sow",
-                "-of", outBase,
-                "-l", language.isEmpty ? "auto" : language,
-            ]
-            let lowerModel = modelURL.lastPathComponent.lowercased()
-            if lowerModel.contains("large-v3-turbo") {
-                args.append(contentsOf: ["-dtw", "large.v3.turbo"])
-            } else if lowerModel.contains("large-v3") {
-                args.append(contentsOf: ["-dtw", "large.v3"])
-            }
-            let res = try await ShellRunner.run(executable: cliPath, arguments: args, timeoutSeconds: 180)
             let jsonURL = URL(fileURLWithPath: outBase + ".json")
-            guard res.exitCode == 0, FileManager.default.fileExists(atPath: jsonURL.path) else {
-                return []
+            var words: [WordTiming] = []
+            if FileManager.default.fileExists(atPath: jsonURL.path),
+               let cachedData = try? Data(contentsOf: jsonURL) {
+                words = parseWhisperFullJSONWords(cachedData)
             }
-            let data = try Data(contentsOf: jsonURL)
-            return parseWhisperFullJSONWords(data)
+            if words.isEmpty {
+                var args = [
+                    "-m", modelURL.path,
+                    "-f", wavURL.path,
+                    "-ojf",
+                    "-sow",
+                    "-of", outBase,
+                    "-l", language.isEmpty ? "auto" : language,
+                ]
+                if let dtwPreset = detectWhisperDTWPreset(modelURL: modelURL) {
+                    args.append(contentsOf: ["-dtw", dtwPreset])
+                }
+                let res = try await ShellRunner.run(executable: cliPath, arguments: args, timeoutSeconds: 180)
+                guard res.exitCode == 0, FileManager.default.fileExists(atPath: jsonURL.path) else {
+                    return []
+                }
+                let data = try Data(contentsOf: jsonURL)
+                words = parseWhisperFullJSONWords(data)
+            }
+
+            if chunkDurationMs >= 8_000 && !words.isEmpty {
+                words = await enrichAnchorsWithForeignSubGaps(
+                    baseAnchors: words,
+                    cliPath: cliPath,
+                    modelURL: modelURL,
+                    audioURL: wavURL,
+                    transcriptHint: transcriptHint,
+                    chunkDurationMs: chunkDurationMs,
+                    workingDir: workingDir
+                )
+            }
+            return words
         } catch {
             return []
         }
+    }
+
+    /// Slices large unanchored intervals (>= 4.2s) inside a 16kHz WAV and runs `$0` local `whisper-cli -l auto`
+    /// so embedded Japanese/Chinese anime clips inside an English tutorial get true millisecond word anchors instead of getting skipped!
+    private static func enrichAnchorsWithForeignSubGaps(
+        baseAnchors: [WordTiming],
+        cliPath: String,
+        modelURL: URL,
+        audioURL: URL,
+        transcriptHint: String,
+        chunkDurationMs: Int,
+        workingDir: URL
+    ) async -> [WordTiming] {
+        guard !baseAnchors.isEmpty, chunkDurationMs >= 8_000 else { return baseAnchors }
+        // Only run secondary multi-language sub-gap Whisper passes when the transcript actually contains unspaced CJK/Japanese/Korean text!
+        // Running sub-gap Whisper on pure-English chunks only risks injecting BGM hallucinations into silent anime/music intervals.
+        guard SegmentationAndQC.usesUnspacedScript(transcriptHint) else { return baseAnchors }
+        let minGapMs = 3_600
+
+        var candidateGaps: [(startMs: Int, endMs: Int)] = []
+        let sorted = baseAnchors.sorted { $0.startMs < $1.startMs }
+        if let first = sorted.first, first.startMs >= minGapMs {
+            candidateGaps.append((0, first.startMs - 40))
+        }
+        if sorted.count >= 2 {
+            for i in 0..<(sorted.count - 1) {
+                let gStart = sorted[i].endMs
+                let gEnd = sorted[i + 1].startMs
+                if gEnd - gStart >= minGapMs {
+                    candidateGaps.append((gStart + 30, gEnd - 30))
+                }
+            }
+        }
+        if let last = sorted.last, chunkDurationMs - last.endMs >= minGapMs {
+            candidateGaps.append((last.endMs + 30, chunkDurationMs))
+        }
+        guard !candidateGaps.isEmpty else { return baseAnchors }
+
+        // Resolve 16kHz WAV once
+        let wavURL: URL
+        if audioURL.pathExtension.lowercased() == "wav" {
+            wavURL = audioURL
+        } else {
+            let candidateWav = workingDir.appendingPathComponent("anchor_16k.wav")
+            if FileManager.default.fileExists(atPath: candidateWav.path) {
+                wavURL = candidateWav
+            } else {
+                try? FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
+                guard (try? await extractAudio16kWAV(from: audioURL, to: candidateWav, timeRangeMs: nil)) != nil else {
+                    return baseAnchors
+                }
+                wavURL = candidateWav
+            }
+        }
+
+        // Probe up to 2 largest unanchored intervals per chunk
+        let topGaps = candidateGaps
+            .sorted { ($0.endMs - $0.startMs) > ($1.endMs - $1.startMs) }
+            .prefix(2)
+
+        var merged = sorted
+        let dtwPreset = detectWhisperDTWPreset(modelURL: modelURL)
+        for (gIdx, gap) in topGaps.enumerated() {
+            if Task.isCancelled { break }
+            let subWav = workingDir.appendingPathComponent("subgap_\(gap.startMs)_\(gap.endMs)_\(gIdx).wav")
+            let subOutBase = workingDir.appendingPathComponent("subgap_\(gap.startMs)_\(gap.endMs)_\(gIdx)_out").path
+            let subJSON = URL(fileURLWithPath: subOutBase + ".json")
+
+            var subWords: [WordTiming] = []
+            if FileManager.default.fileExists(atPath: subJSON.path),
+               let cached = try? Data(contentsOf: subJSON) {
+                subWords = parseWhisperFullJSONWords(cached)
+            } else if (try? sliceWAVTimeRange(wavURL: wavURL, startMs: gap.startMs, endMs: gap.endMs, outputURL: subWav)) == true {
+                var args = [
+                    "-m", modelURL.path,
+                    "-f", subWav.path,
+                    "-ojf",
+                    "-sow",
+                    "-of", subOutBase,
+                    "-l", "auto",
+                ]
+                if let dtwPreset {
+                    args.append(contentsOf: ["-dtw", dtwPreset])
+                }
+                if let res = try? await ShellRunner.run(executable: cliPath, arguments: args, timeoutSeconds: 90),
+                   res.exitCode == 0,
+                   let data = try? Data(contentsOf: subJSON) {
+                    subWords = parseWhisperFullJSONWords(data)
+                }
+            }
+            let spanMs = max(200, gap.endMs - gap.startMs)
+            let shifted = ForcedAligner.boundedWords(subWords, durationMs: spanMs).map { w in
+                WordTiming(
+                    word: w.word,
+                    startMs: gap.startMs + w.startMs,
+                    endMs: min(gap.endMs, max(gap.startMs + w.startMs + 30, gap.startMs + w.endMs)),
+                    confidence: w.confidence
+                )
+            }
+            if !shifted.isEmpty {
+                merged.append(contentsOf: shifted)
+            }
+        }
+        return merged.sorted { $0.startMs < $1.startMs }
+    }
+
+    private static func sliceWAVTimeRange(wavURL: URL, startMs: Int, endMs: Int, outputURL: URL) throws -> Bool {
+        guard endMs > startMs + 300 else { return false }
+        let inFile = try AVAudioFile(forReading: wavURL)
+        let sr = inFile.processingFormat.sampleRate
+        let totalFrames = inFile.length
+        let startFrame = min(totalFrames, max(0, AVAudioFramePosition((Double(startMs) / 1000.0 * sr).rounded())))
+        let endFrame = min(totalFrames, max(startFrame, AVAudioFramePosition((Double(endMs) / 1000.0 * sr).rounded())))
+        let count = AVAudioFrameCount(max(0, endFrame - startFrame))
+        guard count > AVAudioFrameCount(sr * 0.25),
+              let buffer = AVAudioPCMBuffer(pcmFormat: inFile.processingFormat, frameCapacity: count) else {
+            return false
+        }
+        inFile.framePosition = startFrame
+        try inFile.read(into: buffer, frameCount: count)
+        let outFile = try AVAudioFile(forWriting: outputURL, settings: inFile.fileFormat.settings)
+        try outFile.write(from: buffer)
+        return true
     }
 
     private struct OpenAIRequestProfile {
@@ -1079,6 +1383,41 @@ public enum TranscriptionService {
         totalChunks: Int,
         transport: HTTPTransport
     ) async throws -> OpenAIChunkParseResult {
+        let (parsed, _) = try await callOpenAIWhisperChunkWithProfileHint(
+            audioData: audioData,
+            filename: filename,
+            mimeType: mimeType,
+            modelId: modelId,
+            apiKey: apiKey,
+            baseURL: baseURL,
+            language: language,
+            promptHint: promptHint,
+            keywords: keywords,
+            chunkDurationSec: chunkDurationSec,
+            chunkIndex: chunkIndex,
+            totalChunks: totalChunks,
+            preferredProfileIndex: nil,
+            transport: transport
+        )
+        return parsed
+    }
+
+    private static func callOpenAIWhisperChunkWithProfileHint(
+        audioData: Data,
+        filename: String,
+        mimeType: String,
+        modelId: String,
+        apiKey: String,
+        baseURL: String,
+        language: String,
+        promptHint: String,
+        keywords: [String] = [],
+        chunkDurationSec: Double,
+        chunkIndex: Int,
+        totalChunks: Int,
+        preferredProfileIndex: Int?,
+        transport: HTTPTransport
+    ) async throws -> (OpenAIChunkParseResult, Int) {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(cleanBase)/audio/transcriptions") else {
             throw TranslationError.httpFailure(statusCode: 0, chunkIndex: chunkIndex, detail: "无效的 OpenAI Base URL")
@@ -1091,13 +1430,11 @@ public enum TranscriptionService {
                 OpenAIRequestProfile(responseFormat: "verbose_json", includeTimestampGranularities: true, chunkingStrategyAuto: false, includeKeywords: false),
             ]
         } else if low.hasPrefix("gpt-4o-") {
-            // Known OpenAI gpt-4o-transcribe / mini only accept json
             profiles = [
                 OpenAIRequestProfile(responseFormat: "json", includeTimestampGranularities: false, chunkingStrategyAuto: true, includeKeywords: false),
                 OpenAIRequestProfile(responseFormat: "json", includeTimestampGranularities: false, chunkingStrategyAuto: false, includeKeywords: false),
             ]
         } else {
-            // gpt-transcribe & newer OpenAI models: negotiate richest timestamp format gracefully on HTTP 400 ($0 on 400!)
             profiles = [
                 OpenAIRequestProfile(responseFormat: "verbose_json", includeTimestampGranularities: true, chunkingStrategyAuto: true, includeKeywords: !keywords.isEmpty),
                 OpenAIRequestProfile(responseFormat: "diarized_json", includeTimestampGranularities: false, chunkingStrategyAuto: true, includeKeywords: false),
@@ -1106,8 +1443,15 @@ public enum TranscriptionService {
             ]
         }
 
+        var orderedIndices = Array(profiles.indices)
+        if let hint = preferredProfileIndex, profiles.indices.contains(hint) {
+            orderedIndices.removeAll { $0 == hint }
+            orderedIndices.insert(hint, at: 0)
+        }
+
         var lastError: Error?
-        for (pIdx, profile) in profiles.enumerated() {
+        for (attemptPos, pIdx) in orderedIndices.enumerated() {
+            let profile = profiles[pIdx]
             let req = buildOpenAITranscriptionRequest(
                 url: url,
                 apiKey: apiKey,
@@ -1122,9 +1466,9 @@ public enum TranscriptionService {
             )
             do {
                 let resp = try await sendWithTransient5xxRetry(req, transport: transport, chunkIndex: chunkIndex, totalChunks: totalChunks, providerLabel: "OpenAI")
-                return try parseOpenAITranscriptionPayload(resp.body, chunkDurationSec: chunkDurationSec, chunkIndex: chunkIndex)
-            } catch TranslationError.httpFailure(let statusCode, _, _) where statusCode == 400 && pIdx < profiles.count - 1 {
-                // Format/parameter unsupported by this model/endpoint -> fall through cleanly to next profile
+                let parsed = try parseOpenAITranscriptionPayload(resp.body, chunkDurationSec: chunkDurationSec, chunkIndex: chunkIndex)
+                return (parsed, pIdx)
+            } catch TranslationError.httpFailure(let statusCode, _, _) where statusCode == 400 && attemptPos < orderedIndices.count - 1 {
                 continue
             } catch {
                 lastError = error
@@ -1457,7 +1801,11 @@ public enum TranscriptionService {
             try Task.checkCancellation()
             let resp = try await transport.send(req)
             if resp.statusCode == 429 {
-                throw TranslationError.rateLimited(chunkIndex: chunkIndex, totalChunks: totalChunks, detail: "\(providerLabel) 语音转写 429 限流（已完成块已缓存）")
+                throw TranslationError.rateLimited(
+                    chunkIndex: chunkIndex,
+                    totalChunks: totalChunks,
+                    detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: providerLabel)
+                )
             }
             if (200..<300).contains(resp.statusCode) {
                 return resp
@@ -1483,7 +1831,7 @@ public enum TranscriptionService {
     ) -> String {
         let ver: String
         if engine == "openai_whisper" {
-            ver = "asr-v3"
+            ver = "asr-v6"
         } else if engine == "gemini_api" {
             ver = "asr-v2"
         } else {
@@ -1499,10 +1847,31 @@ public enum TranscriptionService {
         videoTitle: String,
         glossary: [GlossaryEntry],
         language: String = "auto",
+        modelId: String = "whisper-1",
         isOpeningChunk: Bool = false
     ) -> String {
         let shortLang = String(language.prefix(2)).lowercased()
-        // Never inject English prompt bias when language is CJK or auto-detecting opening mixed-language hooks (e.g. Japanese anime intro)
+        let isGPTTranscribe = modelId.lowercased().contains("gpt-")
+
+        if isGPTTranscribe {
+            // gpt-transcribe / gpt-4o-transcribe treat `prompt` as an explicit transcription instruction rather than Whisper token continuation.
+            if isOpeningChunk && (language.isEmpty || language == "auto" || ["ja", "zh", "ko"].contains(shortLang)) {
+                return "Transcribe every spoken line verbatim in its original spoken language (such as Japanese, English, Chinese, or Korean), even quiet voices over music or sound effects. Never skip or translate non-English speech."
+            }
+            var parts: [String] = [
+                "Transcribe all spoken speech verbatim in its original spoken language without skipping mixed-language quotes."
+            ]
+            if !videoTitle.isEmpty && !isOpeningChunk {
+                parts.append("Title: \(videoTitle).")
+            }
+            let terms = glossary.prefix(28).map(\.sourceTerm).filter { !$0.isEmpty }
+            if !terms.isEmpty {
+                parts.append("Spell terms accurately: \(terms.joined(separator: ", ")).")
+            }
+            return String(parts.joined(separator: " ").prefix(640))
+        }
+
+        // Classic Whisper (`whisper-1` / `whisper-cli`): never inject English prompt bias on CJK or auto-detected opening hooks
         if ["ja", "zh", "ko"].contains(shortLang) {
             return ""
         }
@@ -1790,15 +2159,12 @@ public enum TranscriptionService {
             "-of", outBase,
             "-l", language.isEmpty ? "auto" : language,
         ]
-        let promptHint = buildWhisperPromptHint(videoTitle: "", glossary: glossary, language: language, isOpeningChunk: true)
+        let promptHint = buildWhisperPromptHint(videoTitle: "", glossary: glossary, language: language, modelId: "whisper-cli", isOpeningChunk: true)
         if !promptHint.isEmpty {
             args.append(contentsOf: ["--prompt", promptHint])
         }
-        let lowerModel = modelURL.lastPathComponent.lowercased()
-        if lowerModel.contains("large-v3-turbo") {
-            args.append(contentsOf: ["-dtw", "large.v3.turbo"])
-        } else if lowerModel.contains("large-v3") {
-            args.append(contentsOf: ["-dtw", "large.v3"])
+        if let dtwPreset = detectWhisperDTWPreset(modelURL: modelURL) {
+            args.append(contentsOf: ["-dtw", dtwPreset])
         }
 
         let res = try await ShellRunner.run(executable: cliPath, arguments: args, timeoutSeconds: 1800)
@@ -1826,54 +2192,608 @@ public enum TranscriptionService {
         )
     }
 
-    /// Parses whisper-cli `-ojf` full JSON and cleanly stitches BPE subword tokens into whole words.
+    /// Auto-detects the exact whisper.cpp `-dtw` preset from filename OR 48-byte ggml binary header (e.g. Subtitle Edit's `large.bin` -> `large.v3`).
+    public static func detectWhisperDTWPreset(modelURL: URL) -> String? {
+        let lower = modelURL.lastPathComponent.lowercased()
+        if lower.contains("large-v3-turbo") || lower.contains("large.v3.turbo") { return "large.v3.turbo" }
+        if lower.contains("large-v3") || lower.contains("large.v3") { return "large.v3" }
+        if lower.contains("large-v2") || lower.contains("large.v2") { return "large.v2" }
+        if lower.contains("large-v1") || lower.contains("large.v1") { return "large.v1" }
+        if lower.contains("medium.en") { return "medium.en" }
+        if lower.contains("medium") { return "medium" }
+        if lower.contains("small.en") { return "small.en" }
+        if lower.contains("small") { return "small" }
+        if lower.contains("base.en") { return "base.en" }
+        if lower.contains("base") { return "base" }
+        if lower.contains("tiny.en") { return "tiny.en" }
+        if lower.contains("tiny") { return "tiny" }
+
+        guard let fh = try? FileHandle(forReadingFrom: modelURL) else { return nil }
+        defer { try? fh.close() }
+        guard let hdr = try? fh.read(upToCount: 48), hdr.count == 48 else { return nil }
+        let ints: [Int32] = hdr.withUnsafeBytes { raw in
+            (0..<12).map { idx in
+                raw.loadUnaligned(fromByteOffset: idx * 4, as: Int32.self).littleEndian
+            }
+        }
+        // ggml magic = 0x67676d6c ("ggml")
+        guard ints[0] == 0x67676d6c else { return nil }
+        let nVocab = ints[1]
+        let nAudioLayer = ints[5]
+        let nTextLayer = ints[9]
+        let nMels = ints[10]
+        if nAudioLayer == 32 && nMels == 128 {
+            return nTextLayer <= 6 ? "large.v3.turbo" : "large.v3"
+        }
+        if nAudioLayer == 32 && nMels == 80 { return "large.v2" }
+        if nAudioLayer == 24 { return nVocab == 51864 ? "medium.en" : "medium" }
+        if nAudioLayer == 12 { return nVocab == 51864 ? "small.en" : "small" }
+        if nAudioLayer == 6 { return nVocab == 51864 ? "base.en" : "base" }
+        if nAudioLayer == 4 { return nVocab == 51864 ? "tiny.en" : "tiny" }
+        return nil
+    }
+
+    private static let whisperHallucinationSubstrings: [String] = [
+        "teksting av",
+        "nicolai winther",
+        "amara.org",
+        "subtitles by",
+        "captioned by",
+        "字幕由",
+        "请不吝点赞",
+        "谢谢观看",
+        "感謝觀看",
+        "明镜与点点",
+        "优优独播剧场",
+    ]
+
+    private static func filterWhisperHallucinatedSegments(_ rawSegments: [[String: Any]]) -> [[String: Any]] {
+        guard !rawSegments.isEmpty else { return [] }
+        func effectiveSegText(_ seg: [String: Any]) -> String {
+            if let s = seg["text"] as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return s.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let toks = seg["tokens"] as? [[String: Any]] {
+                let joined = toks.compactMap { t -> String? in
+                    guard let s = t["text"] as? String else { return nil }
+                    let tr = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if tr.hasPrefix("[_") || (tr.hasPrefix("[") && tr.hasSuffix("]")) { return nil }
+                    return s
+                }.joined()
+                return joined.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            return ""
+        }
+
+        // Group consecutive runs of identical normalized segment text
+        var runs: [(norm: String, items: [[String: Any]])] = []
+        for seg in rawSegments {
+            let raw = effectiveSegText(seg)
+            if raw.isEmpty { continue }
+            let low = raw.lowercased()
+            if whisperHallucinationSubstrings.contains(where: { low.contains($0) }) {
+                continue
+            }
+            let n = low.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
+            if n.isEmpty {
+                runs.append((UUID().uuidString, [seg]))
+                continue
+            }
+            if let last = runs.last, last.norm == n {
+                runs[runs.count - 1].items.append(seg)
+            } else {
+                runs.append((n, [seg]))
+            }
+        }
+
+        var filtered: [[String: Any]] = []
+        for run in runs {
+            if run.items.count >= 4 {
+                // 4+ identical segments looped back-to-back is a pure instrumental BGM hallucination loop (e.g. '我会为你带来最好的消息的' x10) -> drop all!
+                continue
+            }
+            // 2-3 consecutive identical segments (e.g. 'お姉ちゃん' echoed across trailing sword-fight BGM) -> keep only the first authentic utterance!
+            filtered.append(run.items[0])
+        }
+        return filtered
+    }
+
+    /// Parses whisper-cli `-ojf` full JSON, filters BGM hallucinations, recovers multi-byte CJK/Japanese UTF-8 characters split across BPE subword tokens,
+    /// explodes multi-character CJK tokens into 1-char anchors, and compresses left/right segments stretched across skipped foreign/BGM intervals!
     public static func parseWhisperFullJSONWords(_ data: Data) -> [WordTiming] {
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let segments = root["transcription"] as? [[String: Any]] else {
+        let jsonObject: Any? = (try? JSONSerialization.jsonObject(with: data)) ?? {
+            let repaired = Data(String(decoding: data, as: UTF8.self).utf8)
+            return try? JSONSerialization.jsonObject(with: repaired)
+        }()
+        guard let root = jsonObject as? [String: Any],
+              let rawSegments = root["transcription"] as? [[String: Any]] else {
             return []
         }
+        let segments = filterWhisperHallucinatedSegments(rawSegments)
+        let quotePunct = CharacterSet(charactersIn: "「」『』\"'…— ")
+        let sentenceEndChars: Set<Character> = [".", "?", "!", "。", "？", "！"]
         var words: [WordTiming] = []
+        var prevSegEndedSentence = true
+        var prevSegEndMs = -10_000
+
         for seg in segments {
+            let rawSegText = ((seg["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if let tokens = seg["tokens"] as? [[String: Any]], !tokens.isEmpty {
-                var segStart = true
+                var validTokens: [(raw: String, trimmed: String, from: Int, to: Int, prob: Double)] = []
+                var hasSplitUTF8Replacement = false
                 for tok in tokens {
                     guard let rawText = tok["text"] as? String else { continue }
                     let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
                     if trimmed.isEmpty { continue }
                     if trimmed.hasPrefix("[_") || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) { continue }
-
+                    if trimmed.contains("\u{FFFD}") {
+                        hasSplitUTF8Replacement = true
+                    }
                     let offsets = tok["offsets"] as? [String: Any]
-                    let s = (offsets?["from"] as? Int) ?? 0
-                    let e = (offsets?["to"] as? Int) ?? (s + 120)
+                    let s = max(0, (offsets?["from"] as? Int) ?? 0)
+                    let e = max(s + 30, (offsets?["to"] as? Int) ?? (s + 110))
                     let prob = (tok["p"] as? Double) ?? 0.95
+                    validTokens.append((rawText, trimmed, s, e, prob))
+                }
+                guard !validTokens.isEmpty else { continue }
 
-                    let startsWithSpace = rawText.first?.isWhitespace == true
-                    let isCJKToken = SegmentationAndQC.usesUnspacedScript(trimmed)
+                var segWords: [WordTiming] = []
+                if hasSplitUTF8Replacement,
+                   !rawSegText.isEmpty,
+                   !rawSegText.contains("\u{FFFD}") {
+                    let contentSpans = validTokens.filter { item in
+                        !item.trimmed.unicodeScalars.allSatisfy { quotePunct.contains($0) }
+                    }
+                    let spanTokens = contentSpans.isEmpty ? validTokens : contentSpans
+                    let segStartMs = spanTokens.first!.from
+                    let segEndMs = max(segStartMs + 120, spanTokens.last!.to)
+                    let subPieces = ForcedAligner.tokenizeForAlignment(rawSegText)
+                    let totalWeight = max(1, subPieces.reduce(0) { $0 + max(1, $1.count) })
+                    var acc = 0
+                    for (pIdx, piece) in subPieces.enumerated() {
+                        let ps = segStartMs + Int((Double(acc) / Double(totalWeight) * Double(segEndMs - segStartMs)).rounded())
+                        acc += max(1, piece.count)
+                        let pe = pIdx == subPieces.count - 1
+                            ? segEndMs
+                            : max(ps + 30, segStartMs + Int((Double(acc) / Double(totalWeight) * Double(segEndMs - segStartMs)).rounded()))
+                        segWords.append(WordTiming(word: piece, startMs: ps, endMs: max(ps + 30, pe), confidence: 0.92))
+                    }
+                } else {
+                    var segStart = true
+                    for item in validTokens {
+                        let startsWithSpace = item.raw.first?.isWhitespace == true
+                        let isCJKToken = SegmentationAndQC.usesUnspacedScript(item.trimmed)
+                        if !segStart, !startsWithSpace, !isCJKToken, let lastIdx = segWords.indices.last {
+                            let gapMs = item.from - segWords[lastIdx].endMs
+                            if gapMs <= 250 {
+                                segWords[lastIdx].word += item.trimmed
+                                segWords[lastIdx].endMs = max(segWords[lastIdx].endMs, item.to)
+                                segWords[lastIdx].confidence = min(segWords[lastIdx].confidence, item.prob)
+                                continue
+                            }
+                        }
+                        segWords.append(WordTiming(word: item.trimmed, startMs: item.from, endMs: max(item.from + 30, item.to), confidence: item.prob))
+                        segStart = false
+                    }
+                }
 
-                    if !segStart, !startsWithSpace, !isCJKToken, let lastIdx = words.indices.last {
-                        let gapMs = s - words[lastIdx].endMs
-                        if gapMs <= 250 {
-                            words[lastIdx].word += trimmed
-                            words[lastIdx].endMs = max(words[lastIdx].endMs, e)
-                            words[lastIdx].confidence = min(words[lastIdx].confidence, prob)
+                // Explode multi-character CJK words into per-character anchors so Needleman-Wunsch matches 1:1 with tokenizeForAlignment!
+                var exploded: [WordTiming] = []
+                for sw in segWords {
+                    if SegmentationAndQC.usesUnspacedScript(sw.word) {
+                        let pieces = ForcedAligner.tokenizeForAlignment(sw.word)
+                        if pieces.count > 1 {
+                            let span = max(pieces.count * 30, sw.endMs - sw.startMs)
+                            for (k, piece) in pieces.enumerated() {
+                                let ks = sw.startMs + Int((Double(k) / Double(pieces.count) * Double(span)).rounded())
+                                let ke = sw.startMs + Int((Double(k + 1) / Double(pieces.count) * Double(span)).rounded())
+                                exploded.append(WordTiming(word: piece, startMs: ks, endMs: max(ks + 25, ke), confidence: sw.confidence))
+                            }
                             continue
                         }
                     }
-
-                    words.append(WordTiming(word: trimmed, startMs: s, endMs: max(s + 40, e), confidence: prob))
-                    segStart = false
+                    exploded.append(sw)
                 }
-            } else if let text = seg["text"] as? String {
+                segWords = exploded
+                guard !segWords.isEmpty else { continue }
+
+                // Direction-Aware Stretched-Segment & Stretched-Prefix Compression:
+                // 1) If `segWords` has a tight tail (normal sub-500ms tokens) preceded by multi-second stretched prefix tokens
+                //    (e.g. `'that' 3.3s, 'is' 1.8s, 'the' 2.7s, 'girl' 3.7s` before `'my swordswoman...'`), RIGHT-pack the stretched prefix onto `anchorRightMs`.
+                // 2) Else if the entire segment was smeared by `-sow` AND the previous segment ended mid-sentence right at `segFirstMs`
+                //    (e.g. `"...and kept everything"` -> `"consistent across 40 seconds of generation."` before a 14s anime clip), LEFT-pack right after `segFirstMs`!
+                // 3) Otherwise (new sentence spoken after a skipped clip/pause), RIGHT-pack ending at `segLastMs`.
+                let segFirstMs = segWords.first!.startMs
+                let segLastMs = segWords.last!.endMs
+                let segSpanMs = segLastMs - segFirstMs
+                let effectiveText = rawSegText.isEmpty ? segWords.map(\.word).joined(separator: " ") : rawSegText
+                let cjkChars = effectiveText.filter { ForcedAligner.isUnspacedCJKOrKana($0) }.count
+                let nonSpaceChars = effectiveText.filter { !$0.isWhitespace }.count
+                let naturalSegMs = max(1_100, cjkChars * 220 + max(0, nonSpaceChars - cjkChars) * 84)
+                let stretchThresholdMs = max(4_400, Int((Double(naturalSegMs) * 2.15).rounded()))
+                let slowTokenCount = segWords.filter { ($0.endMs - $0.startMs) >= 1_350 }.count
+                let hasStretchedMultiTokenPrefix = (slowTokenCount >= 2 && segSpanMs > naturalSegMs + 2_200)
+
+                if segSpanMs > stretchThresholdMs || hasStretchedMultiTokenPrefix {
+                    var tailCutoffIdx = segWords.count - 1
+                    var anchorRightMs = segLastMs
+                    while tailCutoffIdx >= 0 {
+                        let w = segWords[tailCutoffIdx]
+                        let isCJK = SegmentationAndQC.usesUnspacedScript(w.word)
+                        let maxTightDur = isCJK ? 550 : max(480, w.word.count * 115)
+                        let gapNext = (tailCutoffIdx + 1 < segWords.count) ? (segWords[tailCutoffIdx + 1].startMs - w.endMs) : 0
+                        if (w.endMs - w.startMs) <= maxTightDur && gapNext <= 380 {
+                            anchorRightMs = w.startMs
+                            tailCutoffIdx -= 1
+                        } else {
+                            break
+                        }
+                    }
+                    let tightTailCount = (segWords.count - 1) - tailCutoffIdx
+                    let firstAlpha = segWords.first?.word.first(where: { $0.isLetter })
+                    let startsLowercase = (firstAlpha?.isASCII == true && firstAlpha?.isLowercase == true)
+                    let gapFromPrevSeg = segFirstMs - prevSegEndMs
+                    let isMidSentenceContinuation = !prevSegEndedSentence
+                        && gapFromPrevSeg >= -60
+                        && gapFromPrevSeg <= 350
+                        && tightTailCount == 0
+                        && startsLowercase
+
+                    if isMidSentenceContinuation {
+                        var cursorStart = segFirstMs
+                        for p in segWords.indices {
+                            let txt = segWords[p].word
+                            let isCJK = SegmentationAndQC.usesUnspacedScript(txt)
+                            let estDur = isCJK ? 190 : max(140, min(520, txt.count * 78))
+                            let ns = min(segLastMs - 40, cursorStart)
+                            let ne = min(segLastMs, max(ns + 30, ns + estDur))
+                            segWords[p].startMs = ns
+                            segWords[p].endMs = ne
+                            cursorStart = min(segLastMs - 30, ne + 15)
+                        }
+                    } else if tailCutoffIdx >= 0 {
+                        var cursorEnd = anchorRightMs
+                        for p in stride(from: tailCutoffIdx, through: 0, by: -1) {
+                            let txt = segWords[p].word
+                            let isCJK = SegmentationAndQC.usesUnspacedScript(txt)
+                            let estDur = isCJK ? 190 : max(140, min(520, txt.count * 78))
+                            let ns = max(segFirstMs, cursorEnd - estDur)
+                            let ne = max(ns + 30, cursorEnd)
+                            segWords[p].startMs = ns
+                            segWords[p].endMs = ne
+                            cursorEnd = max(segFirstMs, ns - 15)
+                        }
+                    }
+                } else {
+                    for idx in segWords.indices {
+                        let dur = segWords[idx].endMs - segWords[idx].startMs
+                        let maxTok = max(1_400, min(3_200, segWords[idx].word.count * 260))
+                        if dur > maxTok {
+                            let nat = min(650, max(220, segWords[idx].word.count * 88))
+                            segWords[idx].startMs = max(segWords[idx].startMs, segWords[idx].endMs - nat)
+                        }
+                    }
+                }
+
+                let trimmedEndCheck = effectiveText.trimmingCharacters(in: CharacterSet(charactersIn: "\"'」』）) "))
+                prevSegEndedSentence = trimmedEndCheck.last.map { sentenceEndChars.contains($0) } ?? true
+                prevSegEndMs = segWords.last?.endMs ?? segLastMs
+                words.append(contentsOf: segWords)
+            } else if !rawSegText.isEmpty {
                 let offsets = seg["offsets"] as? [String: Any]
                 let s = (offsets?["from"] as? Int) ?? 0
                 let e = (offsets?["to"] as? Int) ?? (s + 1000)
-                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleaned.isEmpty {
-                    words.append(WordTiming(word: cleaned, startMs: s, endMs: max(s + 120, e), confidence: 0.9))
-                }
+                let trimmedEndCheck = rawSegText.trimmingCharacters(in: CharacterSet(charactersIn: "\"'」』）) "))
+                prevSegEndedSentence = trimmedEndCheck.last.map { sentenceEndChars.contains($0) } ?? true
+                prevSegEndMs = max(s + 120, e)
+                words.append(WordTiming(word: rawSegText, startMs: s, endMs: max(s + 120, e), confidence: 0.9))
             }
         }
         return words
+    }
+
+    // MARK: $0 Offline Timeline Recalibration (Re-Aligns Existing Transcript Cues Onto Local Metal Multi-Language Anchors!)
+
+    /// Recalibrates an already-transcribed project's timeline 100% offline ($0.00, zero cloud API calls) using local Metal `whisper-cli`
+    /// (with stretched-segment right-anchoring + isolated foreign sub-gap recovery + global Needleman-Wunsch alignment).
+    /// Preserves existing `targetText` translations 1-to-1 when translations exist, or heals & re-segments untranslated cues cleanly.
+    public static func recalibrateExistingCuesOffline(
+        videoURL: URL,
+        existingCues: [SubtitleCue],
+        language: String = "auto",
+        settings: AppSettings,
+        preset: SubtitleStylePreset,
+        workingDir: URL,
+        onProgress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> [SubtitleCue] {
+        guard !existingCues.isEmpty else { return [] }
+        let sortedCues = existingCues.sorted { $0.startMs < $1.startMs }
+        let hasTranslations = sortedCues.contains { !$0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        let localCLI = settings.whisperCLIPath == "__disabled__" ? nil
+            : ShellRunner.locateBinary("whisper-cli", preferred: settings.whisperCLIPath)
+        let localModelURL = localCLI == nil ? nil : discoverWhisperModels(extraPath: settings.whisperModelPath).first
+
+        onProgress?(0.05, "正在提取全片人声包络以规划离线校准分块（$0.00）…")
+        let energyBinMs = 100
+        let (energyBins, totalDurMs) = await ForcedAligner.extractAudioEnergyBins(from: videoURL, timeRangeMs: nil, binMs: energyBinMs)
+        guard totalDurMs > 300 else { return existingCues }
+        try Task.checkCancellation()
+
+        // Reuse existing chunk files in `asr_openai_chunks` when available so cached anchor JSONs hit in <0.5s!
+        let existingOpenAIDir = workingDir.appendingPathComponent("asr_openai_chunks", isDirectory: true)
+        let recalibDir = workingDir.appendingPathComponent("recalibrate_offline", isDirectory: true)
+        try FileManager.default.createDirectory(at: recalibDir, withIntermediateDirectories: true)
+
+        // Build ~60s windows: prefer exact original OpenAI chunk boundaries + cached anchor directories when present on disk!
+        struct RecalibWindow {
+            let startMs: Int
+            let endMs: Int
+            let cues: [SubtitleCue]
+            let cachedAudioURL: URL?
+            let cachedAnchorDir: URL?
+        }
+
+        var windows: [RecalibWindow] = []
+        if let existingChunks = discoverExistingOpenAIChunkSlices(in: existingOpenAIDir, totalDurMs: totalDurMs),
+           !existingChunks.isEmpty {
+            for item in existingChunks {
+                let winCues = sortedCues.filter { c in
+                    let mid = c.startMs + (c.endMs - c.startMs) / 2
+                    return item.isLast ? (mid >= item.startMs) : (mid >= item.startMs && mid < item.endMs)
+                }
+                // Include even empty windows (!hasTranslations) so dropped cloud chunks (like 25:00->25:55!) get recovered by $0 local Metal!
+                if !winCues.isEmpty || (!hasTranslations && localCLI != nil && localModelURL != nil) {
+                    windows.append(RecalibWindow(
+                        startMs: item.startMs,
+                        endMs: item.endMs,
+                        cues: winCues,
+                        cachedAudioURL: item.audioURL,
+                        cachedAnchorDir: item.anchorDir
+                    ))
+                }
+            }
+        }
+
+        if windows.isEmpty {
+            var bucket: [SubtitleCue] = []
+            var winStartMs = 0
+            for (idx, cue) in sortedCues.enumerated() {
+                bucket.append(cue)
+                let approxEnd = max(winStartMs + 1_000, min(totalDurMs, cue.endMs))
+                let isLast = (idx == sortedCues.count - 1)
+                let nextStart = isLast ? totalDurMs : max(approxEnd, min(totalDurMs, sortedCues[idx + 1].startMs))
+                let endsSentence = [".", "?", "!", "。", "？", "！"].contains(where: { cue.sourceText.hasSuffix($0) })
+                if isLast || ((nextStart - winStartMs >= 52_000 && endsSentence) || (nextStart - winStartMs >= 72_000)) {
+                    let cutMs = isLast ? totalDurMs : min(totalDurMs, max(winStartMs + 2_000, (approxEnd + nextStart) / 2))
+                    windows.append(RecalibWindow(startMs: winStartMs, endMs: cutMs, cues: bucket, cachedAudioURL: nil, cachedAnchorDir: nil))
+                    bucket.removeAll(keepingCapacity: true)
+                    winStartMs = cutMs
+                }
+            }
+            if !bucket.isEmpty {
+                windows.append(RecalibWindow(startMs: winStartMs, endMs: totalDurMs, cues: bucket, cachedAudioURL: nil, cachedAnchorDir: nil))
+            }
+        }
+
+        var outputCues: [SubtitleCue] = []
+
+        for (wIdx, win) in windows.enumerated() {
+            try Task.checkCancellation()
+            let pct = 0.10 + 0.85 * (Double(wIdx) / Double(max(1, windows.count)))
+            let winDurMs = max(500, win.endMs - win.startMs)
+            let winBins = sliceEnergyBins(energyBins, binMs: energyBinMs, relativeStartMs: win.startMs, durationMs: winDurMs)
+            let joinedTranscript = SegmentationAndQC.joinWordsSmartly(win.cues.map(\.sourceText))
+            if joinedTranscript.isEmpty {
+                // Dropped cloud chunk recovery ($0 local Metal): check if this empty window actually has sustained speech energy!
+                let activeMs = winBins.filter { $0 >= 0.018 }.count * energyBinMs
+                guard !hasTranslations, activeMs >= 2_400, let cli = localCLI, let modelURL = localModelURL else {
+                    continue
+                }
+                onProgress?(pct, "检测到 \(PacificTime.formatTimecode(ms: win.startMs))–\(PacificTime.formatTimecode(ms: win.endMs)) 存在漏识片段，正在用本机 Metal 自动补齐（$0.00）…")
+                let winDir = win.cachedAnchorDir ?? recalibDir.appendingPathComponent("win_recover_\(win.startMs)_\(win.endMs)", isDirectory: true)
+                try FileManager.default.createDirectory(at: winDir, withIntermediateDirectories: true)
+                let audioInputURL: URL
+                if let cachedAudio = win.cachedAudioURL, FileManager.default.fileExists(atPath: cachedAudio.path) {
+                    audioInputURL = cachedAudio
+                } else {
+                    let wavURL = winDir.appendingPathComponent("anchor_16k.wav")
+                    if !FileManager.default.fileExists(atPath: wavURL.path) {
+                        _ = try await extractAudio16kWAV(from: videoURL, to: wavURL, timeRangeMs: (win.startMs, win.endMs))
+                    }
+                    audioInputURL = wavURL
+                }
+                let recoveredWords = await extractLocalWhisperAnchorWords(
+                    cliPath: cli,
+                    modelURL: modelURL,
+                    audioURL: audioInputURL,
+                    language: language,
+                    transcriptHint: "",
+                    chunkDurationMs: winDurMs,
+                    workingDir: winDir
+                )
+                if !recoveredWords.isEmpty {
+                    let bounded = ForcedAligner.boundedWords(recoveredWords, durationMs: winDurMs)
+                    let localCues = SegmentationAndQC.segmentWordsIntoCues(words: bounded, maxSourceChars: preset.maxSourceCharsPerLine)
+                    outputCues.append(contentsOf: shiftCues(localCues, byOffsetMs: win.startMs))
+                }
+                continue
+            }
+
+            onProgress?(pct, "正在用本机 Metal 校准第 \(wIdx + 1)/\(windows.count) 段（\(PacificTime.formatTimecode(ms: win.startMs))–\(PacificTime.formatTimecode(ms: win.endMs)) · $0.00）…")
+
+            var anchorWords: [WordTiming] = []
+            if let cli = localCLI, let modelURL = localModelURL {
+                let winDir = win.cachedAnchorDir ?? recalibDir.appendingPathComponent("win_\(win.startMs)_\(win.endMs)", isDirectory: true)
+                try FileManager.default.createDirectory(at: winDir, withIntermediateDirectories: true)
+                let audioInputURL: URL
+                if let cachedAudio = win.cachedAudioURL, FileManager.default.fileExists(atPath: cachedAudio.path) {
+                    audioInputURL = cachedAudio
+                } else {
+                    let wavURL = winDir.appendingPathComponent("anchor_16k.wav")
+                    if !FileManager.default.fileExists(atPath: wavURL.path) {
+                        _ = try await extractAudio16kWAV(from: videoURL, to: wavURL, timeRangeMs: (win.startMs, win.endMs))
+                    }
+                    audioInputURL = wavURL
+                }
+                anchorWords = await extractLocalWhisperAnchorWords(
+                    cliPath: cli,
+                    modelURL: modelURL,
+                    audioURL: audioInputURL,
+                    language: language,
+                    transcriptHint: joinedTranscript,
+                    chunkDurationMs: winDurMs,
+                    workingDir: winDir
+                )
+            }
+
+            if !hasTranslations {
+                // Re-align and cleanly re-segment untranslated transcript (heals broken CJK fragments & 0.20s squashed lines!)
+                let alignedWords: [WordTiming]
+                if !anchorWords.isEmpty {
+                    alignedWords = ForcedAligner.alignTokensToAnchors(
+                        transcriptText: joinedTranscript,
+                        anchorWords: anchorWords,
+                        chunkDurationMs: winDurMs,
+                        energyBins: winBins,
+                        binMs: energyBinMs
+                    )
+                } else {
+                    alignedWords = ForcedAligner.alignTranscriptToSpeechIslands(
+                        transcriptText: joinedTranscript,
+                        energyBins: winBins,
+                        binMs: energyBinMs,
+                        chunkDurationMs: winDurMs,
+                        maxSourceChars: preset.maxSourceCharsPerLine
+                    ).words
+                }
+                let localCues = SegmentationAndQC.segmentWordsIntoCues(words: alignedWords, maxSourceChars: preset.maxSourceCharsPerLine)
+                outputCues.append(contentsOf: shiftCues(localCues, byOffsetMs: win.startMs))
+            } else {
+                // Preserve 1-to-1 translated cues while updating each cue's startMs/endMs from aligned tokens!
+                var allWinTokens: [String] = []
+                var cueTokenRanges: [Range<Int>] = []
+                for c in win.cues {
+                    let cToks = ForcedAligner.tokenizeForAlignment(c.sourceText)
+                    let startIdx = allWinTokens.count
+                    if cToks.isEmpty {
+                        allWinTokens.append("…")
+                        cueTokenRanges.append(startIdx..<(startIdx + 1))
+                    } else {
+                        allWinTokens.append(contentsOf: cToks)
+                        cueTokenRanges.append(startIdx..<(startIdx + cToks.count))
+                    }
+                }
+                let synthText = allWinTokens.joined(separator: " ")
+                // Align pre-tokenized list by aligning joined text or directly using anchorWords
+                let alignedWords: [WordTiming]
+                if !anchorWords.isEmpty {
+                    alignedWords = ForcedAligner.alignTokensToAnchors(
+                        transcriptText: joinedTranscript,
+                        anchorWords: anchorWords,
+                        chunkDurationMs: winDurMs,
+                        energyBins: winBins,
+                        binMs: energyBinMs
+                    )
+                } else {
+                    alignedWords = ForcedAligner.alignTranscriptToSpeechIslands(
+                        transcriptText: synthText,
+                        energyBins: winBins,
+                        binMs: energyBinMs,
+                        chunkDurationMs: winDurMs,
+                        maxSourceChars: preset.maxSourceCharsPerLine
+                    ).words
+                }
+                for (cIdx, origCue) in win.cues.enumerated() {
+                    var updated = origCue
+                    let r = cueTokenRanges[cIdx]
+                    if r.lowerBound < alignedWords.count {
+                        let lo = min(alignedWords.count - 1, r.lowerBound)
+                        let hi = min(alignedWords.count - 1, max(lo, r.upperBound - 1))
+                        updated.startMs = win.startMs + alignedWords[lo].startMs
+                        updated.endMs = max(updated.startMs + 280, win.startMs + alignedWords[hi].endMs)
+                        updated.words = Array(alignedWords[lo...hi]).map {
+                            WordTiming(word: $0.word, startMs: win.startMs + $0.startMs, endMs: win.startMs + $0.endMs, confidence: $0.confidence)
+                        }
+                    }
+                    outputCues.append(updated)
+                }
+            }
+        }
+
+        var cleaned = hasTranslations ? outputCues : SegmentationAndQC.splitAllOverlongCues(outputCues, preset: preset)
+        cleaned = SegmentationAndQC.fixOverlaps(cleaned, minGapMs: 40)
+        for i in cleaned.indices {
+            cleaned[i].index = i + 1
+        }
+        onProgress?(1.0, "本机离线时间轴校准完成（共 \(cleaned.count) 句 · $0.00）")
+        return cleaned
+    }
+
+    private struct DiscoveredChunkWindow {
+        let startMs: Int
+        let endMs: Int
+        let audioURL: URL
+        let anchorDir: URL
+        let isLast: Bool
+    }
+
+    private static func discoverExistingOpenAIChunkSlices(in openAIDir: URL, totalDurMs: Int) -> [DiscoveredChunkWindow]? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: openAIDir.path),
+              let topItems = try? fm.contentsOfDirectory(at: openAIDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+            return nil
+        }
+        func parseChunkOffset(_ url: URL) -> Int? {
+            let name = url.deletingPathExtension().lastPathComponent
+            guard name.hasPrefix("asr_chunk_") else { return nil }
+            let parts = name.split(separator: "_")
+            guard parts.count >= 4, let off = Int(parts[2]) else { return nil }
+            return off
+        }
+        let baseAudio = topItems
+            .filter { ["mp3", "wav"].contains($0.pathExtension.lowercased()) && parseChunkOffset($0) != nil }
+            .sorted { (parseChunkOffset($0) ?? 0) < (parseChunkOffset($1) ?? 0) }
+        guard baseAudio.count >= 2 else { return nil }
+
+        var runtimeSlices: [(offsetMs: Int, url: URL)] = []
+        let coldOpenDir = openAIDir.appendingPathComponent("cold_open_split", isDirectory: true)
+        if let splitItems = try? fm.contentsOfDirectory(at: coldOpenDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) {
+            let splitAudio = splitItems
+                .filter { ["mp3", "wav"].contains($0.pathExtension.lowercased()) && parseChunkOffset($0) != nil }
+                .sorted { (parseChunkOffset($0) ?? 0) < (parseChunkOffset($1) ?? 0) }
+            if splitAudio.count == 2,
+               let o0 = parseChunkOffset(splitAudio[0]), o0 == 0,
+               let o1 = parseChunkOffset(splitAudio[1]), o1 > 0 {
+                runtimeSlices.append((0, splitAudio[0]))
+                runtimeSlices.append((o1, splitAudio[1]))
+                for item in baseAudio.dropFirst() {
+                    if let off = parseChunkOffset(item) {
+                        runtimeSlices.append((off, item))
+                    }
+                }
+            }
+        }
+        if runtimeSlices.isEmpty {
+            for item in baseAudio {
+                if let off = parseChunkOffset(item) {
+                    runtimeSlices.append((off, item))
+                }
+            }
+        }
+        guard !runtimeSlices.isEmpty else { return nil }
+
+        return runtimeSlices.enumerated().map { idx, item in
+            let isLast = (idx == runtimeSlices.count - 1)
+            let endMs = isLast ? max(item.offsetMs + 500, totalDurMs) : max(item.offsetMs + 500, runtimeSlices[idx + 1].offsetMs)
+            return DiscoveredChunkWindow(
+                startMs: item.offsetMs,
+                endMs: endMs,
+                audioURL: item.url,
+                anchorDir: openAIDir.appendingPathComponent("anchor_\(idx)", isDirectory: true),
+                isLast: isLast
+            )
+        }
     }
 
     // MARK: Chunked Apple On-Device Speech Fallback

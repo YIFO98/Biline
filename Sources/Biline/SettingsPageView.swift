@@ -20,6 +20,7 @@ struct SettingsPageView: View {
     @State private var showCustomUpdateSource = false
     @State private var confirmClearAICache = false
     @State private var managedWorkBytes: Int64 = 0
+    @State private var inactiveWorkBytes: Int64 = 0
 
     private struct OpenAIEndpointPreset: Identifiable {
         let id: String
@@ -108,7 +109,7 @@ struct SettingsPageView: View {
             syncLocalDrafts()
         }
         .onChange(of: state.selectedSettingsTab) { _, newTab in
-            if newTab == .billingAndCache {
+            if newTab == .billingAndCache || newTab == .apiAndModels {
                 refreshWorkCacheBytes()
             }
         }
@@ -150,51 +151,78 @@ struct SettingsPageView: View {
     }
 
     private var headerGlassFill: some View {
-        ZStack {
-            Rectangle().fill(.ultraThinMaterial)
-            (colorScheme == .dark
-                ? Color(hex: "#18161C").opacity(0.62)
-                : Color(hex: "#F9F7F2").opacity(0.72))
-        }
+        LinearGradient(
+            colors: colorScheme == .dark
+                ? [Color(hex: "#1B1920"), Color(hex: "#16151B")]
+                : [Color(hex: "#FAF8F3"), Color(hex: "#F4F0E7")],
+            startPoint: .top,
+            endPoint: .bottom
+        )
     }
 
-    // MARK: - Tab 1: API & Models (Logical 3-Step Pipeline)
+    // MARK: - Tab 1: Quick Start (3-Step Setup Checklist → ① API Keys → ② Paths → ③ Models)
 
     @ViewBuilder
     private var apiAndModelsTab: some View {
-        // Software Philosophy & Open API Banner
+        // Quick Start 3-Step Readiness Strip
+        let hasAnyKey = hasGeminiKey || hasOpenAIKey
+        let modelsReady = state.settings.modelsLastSyncedAt != nil || state.settings.transcriptionEngine == .localWhisper
         BilineGlassCard {
-            HStack(alignment: .top, spacing: 14) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [BilineTheme.warmGold.opacity(0.24), BilineTheme.teal.opacity(0.16)],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                        .frame(width: 42, height: 42)
-                    Image(systemName: "key.horizontal.fill")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundColor(BilineTheme.warmGold)
+            VStack(alignment: .leading, spacing: 11) {
+                HStack(alignment: .center, spacing: 10) {
+                    Image(systemName: hasAnyKey ? "checkmark.seal.fill" : "bolt.circle.fill")
+                        .font(.system(size: 19, weight: .semibold))
+                        .foregroundColor(hasAnyKey ? BilineTheme.green : BilineTheme.warmGold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(hasAnyKey ? "基础配置已就绪，随时可以开始做片" : "快速开始 · 30 秒填好基础项就能开用")
+                            .font(.system(size: 14, weight: .bold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Text("按顺序填好 ① API 密钥、② 文件存放与导出路径、③ 默认模型即可。支持 Gemini / OpenAI 官方及第三方开放接口。")
+                            .font(.system(size: 12))
+                            .foregroundColor(BilineTheme.textSecondary)
+                    }
+                    Spacer()
+                    if hasAnyKey {
+                        Button {
+                            state.selectedSection = .studio
+                        } label: {
+                            Label("回工作台做片", systemImage: "arrow.right.circle.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                        .focusEffectDisabled()
+                    }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("开箱即用：直连你自己的 API，也全面开放第三方兼容接口")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(BilineTheme.paperWhite)
-                    Text("推荐先填入 Gemini 或 OpenAI 官方 API Key，保存后 Biline 会自动免费探测账号下最新可用模型（$0.00）。如果你使用 DeepSeek、OpenRouter、本机 Ollama 或任意 OpenAI 兼容中转站，下方修改「开放接口地址」即可无缝接入。")
-                        .font(.system(size: 12.5))
-                        .foregroundColor(BilineTheme.textSecondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) {
+                    quickStartStepPill(
+                        step: "①",
+                        title: "API 密钥",
+                        status: hasAnyKey ? "已填写" : "待填写",
+                        done: hasAnyKey
+                    )
+                    quickStartStepPill(
+                        step: "②",
+                        title: "工作区与导出路径",
+                        status: state.settings.workspaceStorageMode.title,
+                        done: true
+                    )
+                    quickStartStepPill(
+                        step: "③",
+                        title: "默认模型",
+                        status: modelsReady ? "已同步推荐" : "可一键推荐",
+                        done: modelsReady
+                    )
+                    Spacer(minLength: 0)
                 }
             }
         }
 
-        // API Keys + Open Compatible Endpoint
+        // Step 1: API Keys + Open Compatible Endpoint
         #if BILINE_OFFLINE_TESTS
-        BilineGlassCard(title: "API 密钥与开放接口", subtitle: "离线验收保护模式") {
+        BilineGlassCard(title: "① API 密钥与开放接口", subtitle: "离线验收保护模式") {
             HStack(spacing: 10) {
                 Image(systemName: "network.slash")
                     .font(.system(size: 16))
@@ -207,8 +235,8 @@ struct SettingsPageView: View {
         }
         #else
         BilineGlassCard(
-            title: "API 密钥与开放接口",
-            subtitle: "密钥仅存入本机 macOS 钥匙串，绝不写入工程或上传第三方服务器"
+            title: "① API 密钥与开放接口",
+            subtitle: "必填其一即可用云端转写与翻译；密钥仅存本机 macOS 钥匙串，绝不写入工程或上传第三方"
         ) {
             VStack(alignment: .leading, spacing: 16) {
                 apiKeyRow(
@@ -348,12 +376,193 @@ struct SettingsPageView: View {
         }
         #endif
 
-        // Clean 3-Step Pipeline Default Model Chooser (Only displays the active engine's model per step!)
+        // Step 2: Workspace & Default Export Path (Right Below API Keys in Quick Start!)
+        BilineGlassCard(
+            title: "② 工作区与默认导出路径",
+            subtitle: "定好工程缓存与成片保存在哪里；所有中间文件均与原视频隔离，绝不误删原片"
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(alignment: .center, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("工程工作区存放位置")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Text("决定转写分块、对轴锚点等工作文件存放在哪里。切到「与原视频同目录」最方便在访达中集中查看。")
+                            .font(.system(size: 12))
+                            .foregroundColor(BilineTheme.textSecondary)
+                    }
+                    Spacer()
+                    Button {
+                        state.revealWorkspaceRootInFinder()
+                    } label: {
+                        Label("在访达中打开", systemImage: "folder")
+                            .font(.system(size: 12, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                HStack(spacing: 10) {
+                    ForEach(WorkspaceStorageMode.allCases) { mode in
+                        let isSelected = state.settings.workspaceStorageMode == mode
+                        Button {
+                            state.setWorkspaceStorageMode(mode)
+                            refreshWorkCacheBytes()
+                        } label: {
+                            VStack(alignment: .leading, spacing: 5) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: isSelected ? "largecircle.fill.circle" : "circle")
+                                        .font(.system(size: 12.5))
+                                        .foregroundColor(isSelected ? BilineTheme.warmGold : BilineTheme.textMuted)
+                                    Text(mode.title)
+                                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                                        .foregroundColor(BilineTheme.paperWhite)
+                                        .lineLimit(1)
+                                }
+                                Text(mode.detail)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                                    .lineLimit(3)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .padding(10)
+                            .frame(maxWidth: .infinity, minHeight: 78, alignment: .topLeading)
+                            .background(isSelected ? BilineTheme.warmGold.opacity(0.10) : BilineTheme.cardBg.opacity(0.55))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .stroke(isSelected ? BilineTheme.warmGold.opacity(0.75) : BilineTheme.borderSubtle, lineWidth: isSelected ? 1.3 : 0.7)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                        .disabled(state.hasActiveRunningTask)
+                    }
+                }
+
+                HStack(spacing: 8) {
+                    Image(systemName: "externaldrive.fill")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(BilineTheme.warmGold)
+                    Text(state.settings.workspaceStorageMode == .alongsideSourceVideo
+                         ? "当前模式：<每个原视频所在目录>/Biline_Work/（新工程自动跟随原视频）"
+                         : state.workRoot.path)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(BilineTheme.paperWhite)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer()
+                    if state.settings.workspaceStorageMode == .customFolder {
+                        Button("更改文件夹…") {
+                            state.chooseCustomWorkspaceRoot()
+                            refreshWorkCacheBytes()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                        .disabled(state.hasActiveRunningTask)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(BilineTheme.cardBg.opacity(0.65))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                if inactiveWorkBytes > 0 {
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles.rectangle.stack.fill")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(BilineTheme.warmGold)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("检测到旧工作区残留 \(AppState.formatBytes(inactiveWorkBytes)) 临时缓存")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(BilineTheme.paperWhite)
+                            Text("切换路径后旧目录里的音频切片不再需要，移入废纸篓并移除空壳目录，绝不碰原视频与字幕。")
+                                .font(.system(size: 11))
+                                .foregroundColor(BilineTheme.textSecondary)
+                        }
+                        Spacer()
+                        Button {
+                            state.trashInactiveWorkCaches()
+                            refreshWorkCacheBytes()
+                        } label: {
+                            Label("一键清理旧残留", systemImage: "trash")
+                                .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                        .disabled(state.hasActiveRunningTask)
+                    }
+                    .padding(10)
+                    .background(BilineTheme.warmGold.opacity(0.09))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 0.8)
+                    )
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+
+                Divider().opacity(0.45)
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        Text("成片与字幕默认导出位置")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Text(state.settings.defaultExportDirMode == "custom" && !state.settings.customExportDirPath.isEmpty
+                             ? "当前固定目录：\(state.settings.customExportDirPath)"
+                             : (state.settings.defaultExportDirMode == "desktop" ? "当前默认保存到桌面（~/Desktop）" : "当前默认保存到原视频所在目录"))
+                            .font(.system(size: 11.5))
+                            .foregroundColor(BilineTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        exportModeChip("原片目录", mode: "source")
+                        exportModeChip("桌面", mode: "desktop")
+                        Button("自选固定…") {
+                            let panel = NSOpenPanel()
+                            panel.canChooseFiles = false
+                            panel.canChooseDirectories = true
+                            panel.canCreateDirectories = true
+                            panel.prompt = "设为默认导出目录"
+                            if panel.runModal() == .OK, let dir = panel.url {
+                                state.saveDefaultExportDirectory(mode: "custom", customPath: dir.path)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+
+                HStack(alignment: .center, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("每次导出时弹出保存窗口选路径")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Text("开启后，点导出按钮会弹出 macOS 保存框，方便随时选文件夹和改文件名。")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(BilineTheme.textMuted)
+                    }
+                    Spacer()
+                    Toggle("", isOn: binding(\.askExportLocationOnSave))
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .tint(BilineTheme.warmGoldDim)
+                }
+            }
+        }
+
+        // Step 3: Clean 3-Step Pipeline Default Model Chooser
         BilineGlassCard {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("三步字幕流水线默认模型")
+                        Text("③ 默认转写与翻译模型")
                             .font(.system(size: 14.5, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
                         Text("按实际工作顺序只展示当前启用引擎的模型，不确定选哪个就点右侧一键套用最新推荐。")
@@ -758,10 +967,10 @@ struct SettingsPageView: View {
             }
         }
 
-        // Card 3: One-Click Safe Cache Cleanup
+        // Card 3: One-Click Safe Cache Cleanup (Workspace Path Moved to Tab 1「快速开始」)
         BilineGlassCard(
-            title: "缓存体检与一键清理",
-            subtitle: "临时音频与 AI 去重缓存分开管理，清理一律安全可控，绝不触碰你的原始视频与工程字幕"
+            title: "缓存一键清理",
+            subtitle: "清理一律安全移入废纸篓，绝不触碰原视频与已保存字幕；如需修改工作区路径请到首页「快速开始」"
         ) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 14) {
@@ -772,11 +981,19 @@ struct SettingsPageView: View {
                                 .foregroundColor(BilineTheme.paperWhite)
                             PillBadge(text: AppState.formatBytes(managedWorkBytes), color: BilineTheme.warmGold)
                         }
-                        Text("转写和波形分析产生的临时音频文件。清理时移入废纸篓，随时可还原，不影响任何已保存字幕与 AI 缓存。")
+                        Text("当前模式：\(state.settings.workspaceStorageMode.title)。清理时移入废纸篓，随时可还原，不影响任何已保存字幕与 AI 缓存。")
                             .font(.system(size: 12))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
                     Spacer()
+                    Button("修改路径") {
+                        state.selectedSettingsTab = .apiAndModels
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(BilineTheme.warmGold)
+                    .focusEffectDisabled()
+
                     Button {
                         state.trashAllSafeWorkCaches()
                         refreshWorkCacheBytes()
@@ -815,6 +1032,46 @@ struct SettingsPageView: View {
                 }
             }
         }
+    }
+
+    private func quickStartStepPill(step: String, title: String, status: String, done: Bool) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: done ? "checkmark.circle.fill" : "circle.dashed")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(done ? BilineTheme.green : BilineTheme.warmGold)
+            Text("\(step) \(title)")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(BilineTheme.paperWhite)
+            Text(status)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(done ? BilineTheme.green : BilineTheme.warmGold)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background((done ? BilineTheme.green : BilineTheme.warmGold).opacity(0.10))
+        .overlay(
+            Capsule().stroke((done ? BilineTheme.green : BilineTheme.warmGold).opacity(0.4), lineWidth: 0.7)
+        )
+        .clipShape(Capsule())
+    }
+
+    private func exportModeChip(_ title: String, mode: String) -> some View {
+        let active = state.settings.defaultExportDirMode == mode
+        return Button {
+            state.saveDefaultExportDirectory(mode: mode)
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                .foregroundColor(active ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(active ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
+                .overlay(Capsule().stroke(active ? BilineTheme.warmGold.opacity(0.65) : BilineTheme.borderSubtle, lineWidth: 0.8))
+                .clipShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 
     // MARK: - Tab 3: Appearance & Local Apple Silicon Toolchain
@@ -1389,8 +1646,10 @@ struct SettingsPageView: View {
     private func refreshWorkCacheBytes() {
         #if BILINE_OFFLINE_TESTS
         managedWorkBytes = 0
+        inactiveWorkBytes = 0
         #else
         managedWorkBytes = state.totalManagedWorkBytes()
+        inactiveWorkBytes = state.inactiveWorkCacheBytes()
         #endif
     }
 
@@ -1452,12 +1711,26 @@ private struct BilineGlassCard<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background {
             ZStack {
-                shape.fill(.ultraThinMaterial)
                 shape.fill(
-                    colorScheme == .dark
-                        ? Color(hex: "#1E1D24").opacity(0.68)
-                        : Color.white.opacity(0.76)
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [Color(hex: "#212028").opacity(0.95), Color(hex: "#1B1A21").opacity(0.97)]
+                            : [Color.white.opacity(0.94), Color(hex: "#FCFBF8").opacity(0.92)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
                 )
+                shape.inset(by: 0.5)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(colorScheme == .dark ? 0.05 : 0.65),
+                                Color.clear,
+                            ],
+                            startPoint: .top,
+                            endPoint: .center
+                        )
+                    )
             }
         }
         .overlay(
@@ -1509,14 +1782,15 @@ private struct BilineSlidingLensTabBar: View {
         .frame(height: 38)
         .padding(4)
         .background {
-            ZStack {
-                trackShape.fill(.ultraThinMaterial)
-                trackShape.fill(
-                    colorScheme == .dark
-                        ? Color.black.opacity(0.32)
-                        : Color(hex: "#EAE5DA").opacity(0.75)
+            trackShape.fill(
+                LinearGradient(
+                    colors: colorScheme == .dark
+                        ? [Color(hex: "#222029"), Color(hex: "#1B1A22")]
+                        : [Color(hex: "#ECE7DC"), Color(hex: "#E5DFD2")],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
-            }
+            )
         }
         .overlay(
             trackShape.strokeBorder(

@@ -620,6 +620,66 @@ struct MainShellView: View {
             .focusEffectDisabled()
             .help("查看或切换历史工程（也可直接拖入视频到任意区域）")
 
+            if let activeProj = state.activeProject, !state.isWelcomeSampleProject {
+                Menu {
+                    if let srcDir = state.activeProjectSourceDirectoryLabel(activeProj) {
+                        Text("所在目录：\(srcDir)")
+                    }
+                    Text("工作区模式：\(state.settings.workspaceStorageMode.title)")
+                    Divider()
+                    Button {
+                        state.revealProjectFolderSmart(activeProj)
+                    } label: {
+                        Label("在访达中打开工程文件夹", systemImage: "folder")
+                    }
+                    Button {
+                        state.revealProjectWorkspaceInFinder(activeProj)
+                    } label: {
+                        Label("打开临时缓存工作区 (Biline_Work)", systemImage: "tray.full")
+                    }
+                    Button {
+                        state.copyProjectSourcePath(activeProj)
+                    } label: {
+                        Label("复制原视频路径", systemImage: "doc.on.doc")
+                    }
+                    Divider()
+                    Menu("工作区存放位置") {
+                        ForEach(WorkspaceStorageMode.allCases) { mode in
+                            Button {
+                                state.setWorkspaceStorageMode(mode)
+                            } label: {
+                                HStack {
+                                    Text(mode.title)
+                                    if state.settings.workspaceStorageMode == mode {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("选择自定义工作区文件夹…") {
+                            state.chooseCustomWorkspaceRoot()
+                        }
+                    }
+                    Button {
+                        state.openSettings(tab: .apiAndModels)
+                    } label: {
+                        Label("前往工作区与路径设置…", systemImage: "gearshape")
+                    }
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(BilineTheme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(BilineTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .focusEffectDisabled()
+                .help("打开工程所在访达文件夹，或设置工作区存放路径（支持与原视频同目录）")
+            }
+
             Button { state.toggleSubtitleIndex() } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "sidebar.left")
@@ -638,34 +698,43 @@ struct MainShellView: View {
             .help("展开或收起字幕索引（⇧⌘L）")
             Spacer(minLength: 4)
 
-            // Three creation steps
+            // Guided Sequential Creation Steps: ① 转写 › ② 翻译审校 › ③ 样式 › (④ 导出)
             if hasProject {
                 let isTranslatingOrPolishing = isTranslating || isPolishing
+                let step1Next = needTranscribe
+                let step2Next = !needTranscribe && needTranslate
+                let step3Next = allTranslated && !state.showStyleInspector
                 let translatePolishBadge: String? = {
-                    if untranslatedCount > 0 { return "\(untranslatedCount)" }
+                    if untranslatedCount > 0 { return step2Next ? "下一步 · \(untranslatedCount)" : "\(untranslatedCount)" }
                     if polishedCount > 0 { return "已审" }
                     return nil
                 }()
                 HStack(spacing: 3) {
                     workflowPill(
-                        title: "转写",
+                        title: compact ? "① 转写" : "① 转写",
                         systemImage: hasCues ? "checkmark.circle.fill" : "waveform",
-                        iconTint: hasCues ? BilineTheme.green : (needTranscribe ? BilineTheme.warmGold : BilineTheme.textSecondary),
-                        isHighlighted: needTranscribe || isTranscribing,
+                        iconTint: hasCues ? BilineTheme.green : (step1Next ? Color(hex: "#191510") : BilineTheme.textSecondary),
+                        isHighlighted: step1Next || isTranscribing,
+                        isPrimaryNextStep: step1Next && !isTranscribing,
                         isRunning: isTranscribing,
-                        badge: nil,
+                        badge: step1Next ? "下一步" : nil,
                         disabled: !hasVideo
                     ) {
                         state.selectedSection = .studio
                         state.openTranscribeFlow()
                     }
-                    .help("语音转文字：支持 Gemini / OpenAI API（自动对轴，片头补听先试听再确认）或本机离线转写")
+                    .help("第 1 步 · 语音转文字：支持 Gemini / OpenAI API（自动对轴）或本机离线转写")
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(BilineTheme.textMuted.opacity(0.65))
 
                     workflowPill(
-                        title: compact ? "翻译审校" : "翻译审校 ⌘T",
+                        title: compact ? "② 翻译审校" : "② 翻译审校 ⌘T",
                         systemImage: allTranslated ? "checkmark.circle.fill" : "sparkles",
-                        iconTint: allTranslated ? BilineTheme.green : (needTranslate ? BilineTheme.warmGold : BilineTheme.textSecondary),
-                        isHighlighted: needTranslate || isTranslatingOrPolishing,
+                        iconTint: allTranslated ? BilineTheme.green : (step2Next ? Color(hex: "#191510") : BilineTheme.textSecondary),
+                        isHighlighted: step2Next || isTranslatingOrPolishing,
+                        isPrimaryNextStep: step2Next && !isTranslatingOrPolishing,
                         isRunning: isTranslatingOrPolishing,
                         badge: translatePolishBadge,
                         disabled: !hasCues
@@ -673,15 +742,20 @@ struct MainShellView: View {
                         state.selectedSection = .studio
                         state.openTranslateSheet()
                     }
-                    .help("统一翻译与智能审校台：支持边译边审、快速直译、仅审校已译与单行护航（⌘T）")
+                    .help("第 2 步 · 翻译与智能审校：对轴完成后点这里生成中文双语并顺排语序（⌘T）")
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .foregroundColor(BilineTheme.textMuted.opacity(0.65))
 
                     workflowPill(
-                        title: compact ? "样式检视器" : "样式检视器 ⌘Y",
+                        title: compact ? "③ 样式" : "③ 样式 ⌘Y",
                         systemImage: "textformat.size",
-                        iconTint: state.showStyleInspector ? BilineTheme.warmGold : BilineTheme.paperWhite.opacity(0.85),
-                        isHighlighted: state.showStyleInspector,
+                        iconTint: state.showStyleInspector ? BilineTheme.warmGold : (step3Next ? BilineTheme.warmGold : BilineTheme.paperWhite.opacity(0.85)),
+                        isHighlighted: state.showStyleInspector || step3Next,
+                        isPrimaryNextStep: false,
                         isRunning: false,
-                        badge: state.showStyleInspector ? "开" : nil,
+                        badge: state.showStyleInspector ? "开" : (step3Next ? "调排版" : nil),
                         disabled: false
                     ) {
                         state.selectedSection = .studio
@@ -689,7 +763,7 @@ struct MainShellView: View {
                             state.showStyleInspector.toggle()
                         }
                     }
-                    .help("展开或收起右侧实时字幕样式与字号排版面板（⌘Y）")
+                    .help("第 3 步 · 样式与字号排版：展开右侧样式检视器，也可按 P 放大后直接调样式（⌘Y）")
                 }
                 .padding(3)
                 .background(BilineTheme.cardBg)
@@ -878,6 +952,7 @@ struct MainShellView: View {
         systemImage: String,
         iconTint: Color,
         isHighlighted: Bool,
+        isPrimaryNextStep: Bool = false,
         isRunning: Bool,
         badge: String?,
         disabled: Bool,
@@ -890,31 +965,48 @@ struct MainShellView: View {
                         .controlSize(.mini)
                 } else {
                     Image(systemName: systemImage)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 11, weight: isPrimaryNextStep ? .bold : .medium))
                         .foregroundColor(disabled ? BilineTheme.textMuted.opacity(0.5) : iconTint)
                 }
                 Text(title)
-                    .font(.system(size: 12, weight: isHighlighted ? .semibold : .medium))
-                    .foregroundColor(disabled ? BilineTheme.textMuted.opacity(0.5) : (isHighlighted ? BilineTheme.paperWhite : BilineTheme.textSecondary))
+                    .font(.system(size: 12, weight: (isPrimaryNextStep || isHighlighted) ? .semibold : .medium))
+                    .foregroundColor(
+                        disabled ? BilineTheme.textMuted.opacity(0.5)
+                        : (isPrimaryNextStep ? Color(hex: "#191510") : (isHighlighted ? BilineTheme.paperWhite : BilineTheme.textSecondary))
+                    )
                 if let badge {
                     Text(badge)
-                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                        .foregroundColor(BilineTheme.warmGold)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundColor(isPrimaryNextStep ? Color(hex: "#191510") : BilineTheme.warmGold)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
-                        .background(BilineTheme.warmGold.opacity(0.14))
+                        .background(isPrimaryNextStep ? Color.black.opacity(0.12) : BilineTheme.warmGold.opacity(0.14))
                         .clipShape(Capsule())
                 }
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 5)
-            .background(isHighlighted ? BilineTheme.panelBg : Color.clear)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4.5)
+            .background(
+                Group {
+                    if isPrimaryNextStep {
+                        LinearGradient(
+                            colors: [Color(hex: "#F6C95E"), Color(hex: "#DFAA3C")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else if isHighlighted {
+                        BilineTheme.panelBg
+                    } else {
+                        Color.clear
+                    }
+                }
+            )
             .overlay(
                 Capsule()
-                    .stroke(isHighlighted ? BilineTheme.warmGold.opacity(0.52) : Color.clear, lineWidth: 1)
+                    .stroke(isPrimaryNextStep ? Color.white.opacity(0.25) : (isHighlighted ? BilineTheme.warmGold.opacity(0.52) : Color.clear), lineWidth: 1)
             )
             .clipShape(Capsule())
-            .shadow(color: isHighlighted ? Color.black.opacity(0.06) : .clear, radius: 3, y: 1)
+            .shadow(color: isPrimaryNextStep ? BilineTheme.warmGold.opacity(0.28) : (isHighlighted ? Color.black.opacity(0.06) : .clear), radius: isPrimaryNextStep ? 4 : 3, y: 1)
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
@@ -982,14 +1074,15 @@ struct MainShellView: View {
             .frame(width: 452, height: 30)
             .padding(3)
             .background {
-                ZStack {
-                    trackShape.fill(.ultraThinMaterial)
-                    trackShape.fill(
-                        isDark
-                            ? Color.black.opacity(0.32)
-                            : Color(hex: "#E6E0D4").opacity(0.72)
+                trackShape.fill(
+                    LinearGradient(
+                        colors: isDark
+                            ? [Color(hex: "#211F27").opacity(0.94), Color(hex: "#18171E").opacity(0.96)]
+                            : [Color(hex: "#EAE4D8").opacity(0.95), Color(hex: "#E2DACB").opacity(0.95)],
+                        startPoint: .top,
+                        endPoint: .bottom
                     )
-                }
+                )
             }
             .overlay(
                 trackShape.strokeBorder(
@@ -1027,14 +1120,13 @@ struct MainShellView: View {
             .allowsHitTesting(false)
         }
         .background {
-            ZStack {
-                Rectangle().fill(.ultraThinMaterial)
-                Rectangle().fill(
-                    isDark
-                        ? Color(hex: "#17151B").opacity(0.72)
-                        : Color(hex: "#F6F3EC").opacity(0.78)
-                )
-            }
+            LinearGradient(
+                colors: isDark
+                    ? [Color(hex: "#1B1920"), Color(hex: "#15141A")]
+                    : [Color(hex: "#F7F4ED"), Color(hex: "#F1ECE2")],
+                startPoint: .top,
+                endPoint: .bottom
+            )
         }
         .overlay(alignment: .top) {
             Rectangle()

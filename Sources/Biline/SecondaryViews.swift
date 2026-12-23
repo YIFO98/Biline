@@ -130,8 +130,48 @@ struct ProjectLibraryView: View {
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
 
+                    Menu {
+                        ForEach(WorkspaceStorageMode.allCases) { mode in
+                            Button {
+                                state.setWorkspaceStorageMode(mode)
+                            } label: {
+                                HStack {
+                                    Text(mode.title)
+                                    if state.settings.workspaceStorageMode == mode {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button("选择自定义工作区文件夹…") {
+                            state.chooseCustomWorkspaceRoot()
+                        }
+                        Button("前往工作区与路径设置…") {
+                            state.openSettings(tab: .apiAndModels)
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder.badge.gearshape")
+                                .font(.system(size: 10))
+                            Text("工作区：\(state.settings.workspaceStorageMode.title)")
+                                .font(.system(size: 10.5, weight: .medium))
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 8.5, weight: .semibold))
+                        }
+                        .foregroundColor(BilineTheme.warmGold)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3.5)
+                        .background(BilineTheme.warmGold.opacity(0.12))
+                        .clipShape(Capsule())
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("设置运行工程时工作区缓存的存放位置（支持与原视频同目录，或指定固定文件夹）")
+
                     PillBadge(
-                        text: "Biline 内部工作缓存：\(AppState.formatBytes(totalCacheBytes))",
+                        text: "缓存 \(AppState.formatBytes(totalCacheBytes))",
                         color: totalCacheBytes > 0 ? BilineTheme.teal : BilineTheme.textMuted
                     )
 
@@ -197,7 +237,7 @@ struct ProjectLibraryView: View {
                         Text("同时将 Biline 本地工作缓存移入废纸篓（\(AppState.formatBytes(totalCacheBytes))）")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("仅清理 Application Support/Biline/Work 下的音频切片、临时提取轨道与下载副本，走废纸篓可恢复。")
+                        Text("仅清理各工程工作区（Biline_Work / 系统缓存目录）下的音频切片与临时轨道，走废纸篓可恢复，绝不碰原视频。")
                             .font(.system(size: 11))
                             .foregroundColor(BilineTheme.textMuted)
                     }
@@ -239,6 +279,17 @@ struct ProjectLibraryView: View {
                     Text("\(project.width)×\(project.height) · \(Int(project.fps.rounded()))fps · \(PacificTime.formatTimecode(ms: Int(project.durationSeconds * 1000)))")
                         .font(.system(size: 11, design: .monospaced))
                         .foregroundColor(BilineTheme.textMuted)
+                    if let folderLabel = state.activeProjectSourceDirectoryLabel(project) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "folder")
+                                .font(.system(size: 9.5))
+                            Text(folderLabel)
+                                .font(.system(size: 10.5))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .foregroundColor(BilineTheme.textSecondary)
+                    }
                 }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
@@ -265,11 +316,12 @@ struct ProjectLibraryView: View {
                 }
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: 7) {
                 Text("更新于 \(PacificTime.shortTimestamp(project.updatedAt))")
                     .font(.system(size: 10.5))
                     .foregroundColor(BilineTheme.textMuted)
                 Spacer()
+
                 Button(isActive ? "进入工作台" : "打开") {
                     guard state.openProject(project) else { return }
                     state.selectedSection = .studio
@@ -279,51 +331,58 @@ struct ProjectLibraryView: View {
                 .controlSize(.small)
 
                 Button {
-                    openWindow(id: "workspace", value: WorkspaceTarget(projectID: project.id))
+                    state.revealProjectFolderSmart(project)
                 } label: {
-                    Image(systemName: "macwindow.badge.plus")
+                    Label("打开文件夹", systemImage: "folder")
+                        .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("在新的独立窗口中打开该工程（可与当前窗口同时并行转写/翻译/烧录）")
-
-                if cacheBytes > 0 {
-                    Button {
-                        _ = state.trashProjectLocalFiles(for: project)
-                    } label: {
-                        Image(systemName: "sparkles.rectangle.stack")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .help("仅清理该工程的 Biline 本地缓存文件（移入废纸篓，保留工程记录与原视频）")
-                }
+                .help("一键在访达中打开该工程所在文件夹")
 
                 Menu {
-                    Button("移除记录并清理 Biline 缓存（推荐 · 不删原视频）", role: .destructive) {
-                        state.deleteProject(project, trashLocalFiles: true)
+                    Button {
+                        openWindow(id: "workspace", value: WorkspaceTarget(projectID: project.id))
+                    } label: {
+                        Label("在新窗口中打开（多片并行）", systemImage: "macwindow.badge.plus")
                     }
-                    Button("仅移除历史记录（保留工作缓存）") {
-                        state.deleteProject(project, trashLocalFiles: false)
-                    }
-                    if let videoPath = project.videoPath, FileManager.default.fileExists(atPath: videoPath) {
-                        Divider()
-                        Button("在访达中显示原视频…") {
-                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: videoPath)])
+                    Divider()
+                    if project.videoPath != nil || project.sourceSubtitlePath != nil {
+                        Button("在访达中定位原视频 / 字幕") {
+                            state.revealProjectSourceInFinder(project)
                         }
                     }
+                    Button("打开工程缓存工作区 (Biline_Work)") {
+                        state.revealProjectWorkspaceInFinder(project)
+                    }
+                    Button("复制原视频路径") {
+                        state.copyProjectSourcePath(project)
+                    }
+                    Divider()
+                    if cacheBytes > 0 {
+                        Button("仅清理临时缓存（\(AppState.formatBytes(cacheBytes)) · 不删记录与原片）") {
+                            _ = state.trashProjectLocalFiles(for: project)
+                        }
+                    }
+                    Button("移除记录并清理缓存（推荐 · 不删原视频）", role: .destructive) {
+                        state.deleteProject(project, trashLocalFiles: true)
+                    }
+                    Button("仅移除历史记录（保留本地缓存）") {
+                        state.deleteProject(project, trashLocalFiles: false)
+                    }
                 } label: {
-                    Image(systemName: "trash")
-                        .font(.system(size: 11.5))
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(BilineTheme.textSecondary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
+                        .frame(width: 26, height: 22)
                         .background(BilineTheme.cardBg)
                         .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 1))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
-                .help("移除工程记录或清理本地缓存")
+                .help("更多操作：在新窗口并行打开、清理缓存或移除记录")
             }
         }
         .padding(14)
@@ -1611,9 +1670,9 @@ struct TranslateAndPolishSheet: View {
                 Divider().opacity(0.5).padding(.leading, 13)
 
                 // Row 2: Scope Selector
-                VStack(alignment: .leading, spacing: 7) {
+                VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
-                        Text("处理范围")
+                        Text("翻译范围")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
                             .frame(width: 58, alignment: .leading)
@@ -1629,6 +1688,16 @@ struct TranslateAndPolishSheet: View {
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundColor(BilineTheme.textMuted)
                             .fixedSize()
+                    }
+
+                    if scope != .customRange && !(scope == .smartPrimary && mode == .polishExisting && state.translatedCueCount == 0) && !(scope == .selectedCues && state.selectedCueIds.isEmpty) {
+                        HStack(spacing: 8) {
+                            Spacer().frame(width: 58)
+                            Text("决定只翻还没译的句、左侧多选的几句、指定时间段，或整片重翻")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(BilineTheme.textMuted)
+                            Spacer()
+                        }
                     }
 
                     if scope == .customRange {
@@ -1790,12 +1859,12 @@ struct TranslateAndPolishSheet: View {
                     }
 
                     HStack(spacing: 10) {
-                        Text("片源语境")
+                        Text("视频背景")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(BilineTheme.textSecondary)
                             .frame(width: 58, alignment: .leading)
 
-                        TextField("选填：例如 AI 动画幕后教程，片头含日语台词，口语紧凑…", text: $videoSummaryDraft)
+                        TextField("选填：一句话说明片子主题（如：AI 工具评测、动漫幕后），帮 AI 拿准专名和口吻", text: $videoSummaryDraft)
                             .textFieldStyle(.plain)
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.paperWhite)
@@ -1850,9 +1919,14 @@ struct TranslateAndPolishSheet: View {
                     }
 
                     HStack(alignment: .center, spacing: 10) {
-                        Text("忽略本地缓存，强制重新运行")
-                            .font(.system(size: 11.5))
-                            .foregroundColor(forceBypassCache ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text("忽略旧缓存，重新问 AI")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(forceBypassCache ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                            Text("默认关：翻过的片段再点免费秒填（$0）；打开后会忽略旧结果重新调用 API 计费")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(BilineTheme.textMuted)
+                        }
                         Spacer()
                         Toggle("", isOn: $forceBypassCache)
                             .labelsHidden()
@@ -2093,7 +2167,6 @@ struct ExportBurnSheet: View {
     @State private var deliveryPreset: BurnDeliveryPreset = .universalMP4
     @State private var qualityTier: QualityTier = .transparent
     @State private var normalizeAudioForNLE: Bool = true
-    @State private var showAdvancedOptions: Bool = false
     @State private var revealInFinder: Bool = true
 
     private var burnOptions: BurnCustomOptions {
@@ -2121,13 +2194,36 @@ struct ExportBurnSheet: View {
     private var videoOutputFileName: String {
         let ext = deliveryPreset.fileExtension
         let core = sanitizedBase
+        let rawName: String
         if core.lowercased().hasSuffix(".\(ext)") {
-            return core
+            rawName = core
+        } else if core.lowercased().hasSuffix(".mp4") || core.lowercased().hasSuffix(".mov") {
+            rawName = String(core.dropLast(4)) + ".\(ext)"
+        } else {
+            rawName = "\(core).\(ext)"
         }
-        if core.lowercased().hasSuffix(".mp4") || core.lowercased().hasSuffix(".mov") {
-            return String(core.dropLast(4)) + ".\(ext)"
+        // Only auto-append `_硬字幕` if the output path would collide with the original source video
+        let candidateURL = outputDir.appendingPathComponent(rawName).standardizedFileURL
+        if let srcPath = state.activeProject?.videoPath,
+           URL(fileURLWithPath: srcPath).standardizedFileURL == candidateURL {
+            let stem = (rawName as NSString).deletingPathExtension
+            return "\(stem)_硬字幕.\(ext)"
         }
-        return "\(core)_硬字幕.\(ext)"
+        return rawName
+    }
+
+    private var videoNameWasDisambiguated: Bool {
+        let ext = deliveryPreset.fileExtension
+        let core = sanitizedBase
+        let rawName: String
+        if core.lowercased().hasSuffix(".\(ext)") {
+            rawName = core
+        } else if core.lowercased().hasSuffix(".mp4") || core.lowercased().hasSuffix(".mov") {
+            rawName = String(core.dropLast(4)) + ".\(ext)"
+        } else {
+            rawName = "\(core).\(ext)"
+        }
+        return videoOutputFileName != rawName
     }
 
     private var subtitleFileNames: [String] {
@@ -2158,6 +2254,20 @@ struct ExportBurnSheet: View {
         return full
     }
 
+    private var sourceFileBytes: Int64? {
+        guard let vPath = state.activeProject?.videoPath,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: vPath),
+              let sz = attrs[.size] as? NSNumber,
+              sz.int64Value > 0 else { return nil }
+        return sz.int64Value
+    }
+
+    private var sourceBitrateBps: Double? {
+        guard let bytes = sourceFileBytes, let p = state.activeProject else { return nil }
+        let dur = max(1.0, p.durationSeconds > 0 ? p.durationSeconds : Double(state.mediaDurationMs) / 1000.0)
+        return (Double(bytes) * 8.0) / dur
+    }
+
     private var burnEstimate: BurnTimeEstimate? {
         guard let p = state.activeProject else { return nil }
         let dur = max(1.0, p.durationSeconds > 0 ? p.durationSeconds : Double(state.mediaDurationMs) / 1000.0)
@@ -2166,6 +2276,7 @@ struct ExportBurnSheet: View {
             height: p.height,
             fps: p.fps,
             durationSeconds: dur,
+            sourceBitrateBps: sourceBitrateBps,
             preset: deliveryPreset,
             options: burnOptions
         )
@@ -2178,9 +2289,21 @@ struct ExportBurnSheet: View {
             height: p.height,
             fps: p.fps,
             codec: deliveryPreset.codec,
+            sourceBitrateBps: sourceBitrateBps,
             bitrateMultiplier: qualityTier.rawValue
         )
         return String(format: "~%.0f Mbps", bps / 1_000_000.0)
+    }
+
+    private var askLocationBinding: Binding<Bool> {
+        Binding(
+            get: { state.settings.askExportLocationOnSave },
+            set: { val in
+                var copy = state.settings
+                copy.askExportLocationOnSave = val
+                state.saveSettings(copy)
+            }
+        )
     }
 
     var body: some View {
@@ -2241,25 +2364,25 @@ struct ExportBurnSheet: View {
                         ExportSourceCheck(accepted:$acceptedSDR).environmentObject(state)
                     }
                     WidthCheckRow(review:widths)
-                    // 3. Prominent Output Destination & Naming Card (Impossible to Miss Folder!)
+                    // 3. Streamlined Output Destination & Naming Card (Remembers Default Path + Optional Save Dialog!)
                     VStack(spacing: 0) {
-                        // Row A: Output Folder Destination with Instant Chips
+                        // Row A: Output Folder Destination with Remembered Default Modes
                         HStack(spacing: 10) {
                             ZStack {
                                 RoundedRectangle(cornerRadius: 7)
                                     .fill(BilineTheme.warmGold.opacity(0.14))
-                                    .frame(width: 30, height: 30)
+                                    .frame(width: 28, height: 28)
                                 Image(systemName: "folder.fill")
-                                    .font(.system(size: 13.5))
+                                    .font(.system(size: 13))
                                     .foregroundColor(BilineTheme.warmGold)
                             }
 
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("保存目录")
+                                Text("默认保存目录")
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundColor(BilineTheme.textMuted)
                                 Text(abbreviatedOutputDirPath)
-                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(BilineTheme.paperWhite)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
@@ -2272,12 +2395,14 @@ struct ExportBurnSheet: View {
                                 if let srcDir = sourceVideoFolder {
                                     dirQuickChip("原片目录", isActive: outputDir.path == srcDir.path) {
                                         outputDir = srcDir
+                                        state.saveDefaultExportDirectory(mode: "source")
                                     }
                                 }
                                 dirQuickChip("桌面", isActive: outputDir.path == desktopFolder.path) {
                                     outputDir = desktopFolder
+                                    state.saveDefaultExportDirectory(mode: "desktop")
                                 }
-                                Button("选择目录…") { pickOutputDirectory() }
+                                Button("自选默认…") { pickOutputDirectory() }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
                                 Button {
@@ -2292,55 +2417,71 @@ struct ExportBurnSheet: View {
                             }
                         }
                         .padding(.horizontal, 13)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 9)
 
                         Divider().opacity(0.5).padding(.leading, 13)
 
-                        // Row B: Full-Width Unclipped File Naming + Suffix Chips
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack(spacing: 10) {
-                                Text("文件命名")
-                                    .font(.system(size: 12, weight: .medium))
-                                    .foregroundColor(BilineTheme.paperWhite)
-                                    .frame(width: 58, alignment: .leading)
+                        // Row B: Clean Single-Row File Naming + Compact Quick Suffix Menu
+                        HStack(spacing: 8) {
+                            Text("文件命名")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(BilineTheme.paperWhite)
+                                .frame(width: 58, alignment: .leading)
 
-                                TextField("输入导出文件基础名…", text: $baseFileName)
-                                    .textFieldStyle(.plain)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .foregroundColor(BilineTheme.paperWhite)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5.5)
-                                    .background(BilineTheme.canvasBg)
-                                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(BilineTheme.border, lineWidth: 0.7))
-                                    .clipShape(RoundedRectangle(cornerRadius: 7))
-                            }
+                            TextField("输入导出文件基础名…", text: $baseFileName)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(BilineTheme.paperWhite)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 5)
+                                .background(BilineTheme.canvasBg)
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(BilineTheme.border, lineWidth: 0.7))
+                                .clipShape(RoundedRectangle(cornerRadius: 7))
 
-                            HStack(spacing: 6) {
-                                Spacer().frame(width: 58)
-                                suffixChip("恢复原片名") {
+                            Menu {
+                                Button("恢复原片名") {
                                     baseFileName = (state.activeProject?.title ?? "Biline_Output")
                                         .replacingOccurrences(of: "/", with: "_")
                                         .replacingOccurrences(of: ":", with: "-")
                                 }
-                                suffixChip("+ _双语") {
+                                Divider()
+                                Button("+ _硬字幕") {
+                                    if !baseFileName.hasSuffix("_硬字幕") { baseFileName += "_硬字幕" }
+                                }
+                                Button("+ _双语") {
                                     if !baseFileName.hasSuffix("_双语") { baseFileName += "_双语" }
                                 }
-                                suffixChip("+ _中文字幕") {
+                                Button("+ _中文字幕") {
                                     if !baseFileName.hasSuffix("_中文字幕") { baseFileName += "_中文字幕" }
                                 }
-                                suffixChip("+ _\(pstDateTag())") {
+                                Button("+ _\(pstDateTag())") {
                                     let tag = "_\(pstDateTag())"
                                     if !baseFileName.hasSuffix(tag) { baseFileName += tag }
                                 }
-                                Spacer()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Text("加后缀")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
+                                }
+                                .foregroundColor(BilineTheme.textSecondary)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .background(BilineTheme.cardBg)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
                             }
+                            .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
+                            .fixedSize()
                         }
                         .padding(.horizontal, 13)
-                        .padding(.vertical, 10)
+                        .padding(.vertical, 8.5)
 
                         Divider().opacity(0.5).padding(.leading, 13)
 
-                        // Row C: Language Mode + Reveal in Finder Switch
+                        // Row C: Language Mode + Pop-up Save Dialog Toggle + Reveal in Finder
                         HStack(spacing: 10) {
                             Text("导出语言")
                                 .font(.system(size: 12, weight: .medium))
@@ -2354,13 +2495,25 @@ struct ExportBurnSheet: View {
                             }
                             .pickerStyle(.segmented)
                             .controlSize(.small)
-                            .frame(maxWidth: 330)
+                            .frame(maxWidth: 270)
 
                             Spacer()
 
-                            HStack(spacing: 6) {
-                                Text("完成后访达定位")
-                                    .font(.system(size: 11.5))
+                            HStack(spacing: 5) {
+                                Text("导出时弹窗选路径")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                                Toggle("", isOn: askLocationBinding)
+                                    .labelsHidden()
+                                    .toggleStyle(.switch)
+                                    .controlSize(.small)
+                                    .tint(BilineTheme.warmGoldDim)
+                            }
+                            .help("开启后，点右下角导出按钮会先弹出 macOS 保存窗口，方便随手指定位置和文件名")
+
+                            HStack(spacing: 5) {
+                                Text("完成后定位")
+                                    .font(.system(size: 11))
                                     .foregroundColor(BilineTheme.textSecondary)
                                 Toggle("", isOn: $revealInFinder)
                                     .labelsHidden()
@@ -2370,15 +2523,15 @@ struct ExportBurnSheet: View {
                             }
                         }
                         .padding(.horizontal, 13)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8.5)
                     }
                     .background(BilineTheme.panelBg)
                     .overlay(RoundedRectangle(cornerRadius: 11).stroke(BilineTheme.border, lineWidth: 0.7))
                     .clipShape(RoundedRectangle(cornerRadius: 11))
 
-                    // 4. Video Burn Delivery Presets + Quality/Time Telemetry + Collapsible Advanced
+                    // 4. Video Burn Delivery Presets + Clear Quality/Size Telemetry
                     if includesVideo {
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 9) {
                             // 3 Equal-Height Delivery Preset Cards
                             HStack(spacing: 9) {
                                 ForEach(BurnDeliveryPreset.allCases) { preset in
@@ -2386,128 +2539,93 @@ struct ExportBurnSheet: View {
                                 }
                             }
 
-                            // Live Estimate & Visual Quality Telemetry Strip
-                            HStack(spacing: 12) {
-                                if let est = burnEstimate {
-                                    telemetryCell(
-                                        icon: "clock.fill",
-                                        label: "预计烧录耗时",
-                                        value: est.formattedDurationRange,
-                                        accent: BilineTheme.warmGold
-                                    )
-                                    Divider().frame(height: 24).opacity(0.5)
-                                    telemetryCell(
-                                        icon: "internaldrive.fill",
-                                        label: "按目标码率估算",
-                                        value: est.formattedFileSize,
-                                        accent: BilineTheme.paperWhite
-                                    )
-                                    Divider().frame(height: 24).opacity(0.5)
-                                    telemetryCell(
-                                        icon: "sparkles.tv.fill",
-                                        label: "视频目标码率",
-                                        value: deliveryPreset == .resolveProResMOV ? "ProRes 422 LT" : "\(targetBitrateMbpsText) · Rec.709",
-                                        accent: BilineTheme.green
-                                    )
-                                }
-                                Spacer()
-                                Button {
-                                    dismiss()
-                                    state.selectedSection = .studio
-                                    state.showStyleInspector = true
-                                } label: {
-                                    HStack(spacing: 4) {
-                                        Circle()
-                                            .fill(Color(hex: style.chineseTop.colorHex))
-                                            .frame(width: 8, height: 8)
-                                        Text("调样式")
-                                            .font(.system(size: 11.5, weight: .medium))
+                            // Unified Telemetry + Direct Quality Tier Selector (Zero Hidden Accordions!)
+                            VStack(spacing: 0) {
+                                HStack(spacing: 12) {
+                                    if let est = burnEstimate {
+                                        telemetryCell(
+                                            icon: "clock.fill",
+                                            label: "预计烧录耗时",
+                                            value: est.formattedDurationRange,
+                                            accent: BilineTheme.warmGold
+                                        )
+                                        Divider().frame(height: 24).opacity(0.5)
+                                        telemetryCell(
+                                            icon: "internaldrive.fill",
+                                            label: sourceFileBytes.map { "预计成片（原片 \(AppState.formatBytes($0))）" } ?? "按目标码率估算",
+                                            value: est.formattedFileSize,
+                                            accent: BilineTheme.paperWhite
+                                        )
+                                        Divider().frame(height: 24).opacity(0.5)
+                                        telemetryCell(
+                                            icon: "sparkles.tv.fill",
+                                            label: "目标码率",
+                                            value: deliveryPreset == .resolveProResMOV ? "ProRes 422 LT" : "\(targetBitrateMbpsText) · Rec.709",
+                                            accent: BilineTheme.green
+                                        )
                                     }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .help("当前样式：\(style.name)（中文 \(style.chineseTop.colorHex) · 原文 \(style.originalBottom.colorHex)）")
-                            }
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 10)
-                            .background(BilineTheme.panelBg)
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
-
-                            // Collapsible Advanced Quality & NLE Compatibility Controls
-                            VStack(alignment: .leading, spacing: 0) {
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.16)) {
-                                        showAdvancedOptions.toggle()
-                                    }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        Image(systemName: showAdvancedOptions ? "chevron.down" : "chevron.right")
-                                            .font(.system(size: 10, weight: .semibold))
-                                            .foregroundColor(BilineTheme.textSecondary)
-                                        Text("高级画质与达芬奇兼容设置")
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .foregroundColor(BilineTheme.textSecondary)
-                                        Spacer()
-                                        Text(deliveryPreset == .resolveProResMOV
-                                             ? "ProRes 422 LT + 48kHz PCM"
-                                             : "\(qualityTier.title) · \(normalizeAudioForNLE ? "48kHz AAC 达芬奇兼容" : "原音轨直通")")
-                                            .font(.system(size: 10.5, design: .monospaced))
-                                            .foregroundColor(BilineTheme.textMuted)
-                                    }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 8)
-                                    .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .focusEffectDisabled()
-
-                                if showAdvancedOptions {
-                                    Divider().opacity(0.5)
-                                    VStack(alignment: .leading, spacing: 10) {
-                                        if deliveryPreset != .resolveProResMOV {
-                                            HStack(spacing: 10) {
-                                                VStack(alignment: .leading, spacing: 1.5) {
-                                                    Text("画质码率档位")
-                                                        .font(.system(size: 12, weight: .medium))
-                                                        .foregroundColor(BilineTheme.paperWhite)
-                                                    Text("自动按 4K/2K/1080p 分辨率抬高码率下限，杜绝 AV1 原片烧录变糊")
-                                                        .font(.system(size: 10.5))
-                                                        .foregroundColor(BilineTheme.textMuted)
-                                                }
-                                                Spacer()
-                                                Picker("", selection: $qualityTier) {
-                                                    ForEach(QualityTier.allCases) { tier in
-                                                        Text(tier.title).tag(tier)
-                                                    }
-                                                }
-                                                .pickerStyle(.segmented)
-                                                .controlSize(.small)
-                                                .frame(width: 240)
-                                            }
+                                    Spacer()
+                                    Button {
+                                        dismiss()
+                                        state.selectedSection = .studio
+                                        state.showStyleInspector = true
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Circle()
+                                                .fill(Color(hex: style.chineseTop.colorHex))
+                                                .frame(width: 8, height: 8)
+                                            Text("调样式")
+                                                .font(.system(size: 11, weight: .medium))
                                         }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .help("当前样式：\(style.name)")
+                                }
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 9)
 
-                                        HStack(spacing: 10) {
-                                            VStack(alignment: .leading, spacing: 1.5) {
-                                                Text("达芬奇音频标准化（48kHz 立体声）")
-                                                    .font(.system(size: 12, weight: .medium))
-                                                    .foregroundColor(BilineTheme.paperWhite)
-                                                Text("将 Opus 或非标准音轨统一重编码为 48kHz AAC/PCM + 固定帧间隔，解决拖不进达芬奇问题")
-                                                    .font(.system(size: 10.5))
-                                                    .foregroundColor(BilineTheme.textMuted)
+                                Divider().opacity(0.5).padding(.leading, 13)
+
+                                HStack(spacing: 12) {
+                                    if deliveryPreset != .resolveProResMOV {
+                                        HStack(spacing: 8) {
+                                            Text("画质与体积")
+                                                .font(.system(size: 11.5, weight: .medium))
+                                                .foregroundColor(BilineTheme.textSecondary)
+                                            Picker("", selection: $qualityTier) {
+                                                ForEach(QualityTier.allCases) { tier in
+                                                    Text(tier.title).tag(tier)
+                                                }
                                             }
-                                            Spacer()
+                                            .pickerStyle(.segmented)
+                                            .controlSize(.small)
+                                            .frame(width: 224)
+                                        }
+                                    } else {
+                                        Text("ProRes 422 LT + 48kHz PCM（剪辑中间片标准）")
+                                            .font(.system(size: 11))
+                                            .foregroundColor(BilineTheme.textSecondary)
+                                    }
+
+                                    Spacer()
+
+                                    if deliveryPreset != .resolveProResMOV {
+                                        HStack(spacing: 5) {
+                                            Text("达芬奇音频兼容 (48kHz)")
+                                                .font(.system(size: 11))
+                                                .foregroundColor(BilineTheme.textSecondary)
                                             Toggle("", isOn: $normalizeAudioForNLE)
                                                 .labelsHidden()
                                                 .toggleStyle(.switch)
                                                 .controlSize(.small)
                                                 .tint(BilineTheme.warmGoldDim)
-                                                .disabled(deliveryPreset == .resolveProResMOV)
                                         }
+                                        .help("将 Opus / 44.1kHz 等音轨统一为 48kHz AAC，确保能顺利导入达芬奇")
                                     }
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 10)
                                 }
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 8)
                             }
                             .background(BilineTheme.panelBg)
                             .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
@@ -2526,25 +2644,23 @@ struct ExportBurnSheet: View {
                         }
                     }
 
-                    // 5. Subtitle Format Picker (When Exporting Subtitles)
+                    // 5. Compact 1-Row Subtitle Format Picker (When Exporting Subtitles)
                     if includesSubs {
-                        HStack(spacing: 9) {
-                            subFormatToggleCard(
-                                title: "ASS 特效字幕",
-                                detail: "保留暖黄/白字/描边与位置",
-                                isOn: $includeASS
-                            )
-                            subFormatToggleCard(
-                                title: "SRT 通用字幕",
-                                detail: "达芬奇 / 剪映 / YouTube 通用",
-                                isOn: $includeSRT
-                            )
-                            subFormatToggleCard(
-                                title: "VTT 网页字幕",
-                                detail: "HTML5 网页与海外平台",
-                                isOn: $includeVTT
-                            )
+                        HStack(spacing: 10) {
+                            Text("字幕格式")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(BilineTheme.paperWhite)
+                                .frame(width: 58, alignment: .leading)
+                            subFormatPill(title: "ASS 特效（含样式）", isOn: $includeASS)
+                            subFormatPill(title: "SRT 通用（剪辑/YouTube）", isOn: $includeSRT)
+                            subFormatPill(title: "VTT 网页", isOn: $includeVTT)
+                            Spacer(minLength: 0)
                         }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 9)
+                        .background(BilineTheme.panelBg)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
                 }
@@ -2557,9 +2673,16 @@ struct ExportBurnSheet: View {
 
             HStack(alignment: .center, spacing: 10) {
                 VStack(alignment: .leading, spacing: 2.5) {
-                    Text("将生成文件")
-                        .font(.system(size: 10.5, weight: .semibold))
-                        .foregroundColor(BilineTheme.textMuted)
+                    HStack(spacing: 6) {
+                        Text("将生成文件")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(BilineTheme.textMuted)
+                        if includesVideo && videoNameWasDisambiguated {
+                            Text("（与原片同名，自动加 _硬字幕 防覆盖）")
+                                .font(.system(size: 10))
+                                .foregroundColor(BilineTheme.warmGold)
+                        }
+                    }
                     let outputs: [String] = (includesSubs ? subtitleFileNames : []) + (includesVideo ? [videoOutputFileName] : [])
                     Text(outputs.isEmpty ? "请至少选择一项输出" : outputs.joined(separator: "  ·  "))
                         .font(.system(size: 11, design: .monospaced))
@@ -2569,7 +2692,7 @@ struct ExportBurnSheet: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-                if includesVideo {
+                if includesVideo && !state.settings.askExportLocationOnSave {
                     Button("另存为…") {
                         tryExport(.saveAs)
                     }
@@ -2581,7 +2704,7 @@ struct ExportBurnSheet: View {
                     .buttonStyle(.bordered)
 
                 Button {
-                    tryExport(.export)
+                    tryExport(state.settings.askExportLocationOnSave ? .saveAs : .export)
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: includesVideo ? "flame.fill" : "arrow.down.doc.fill")
@@ -2625,11 +2748,7 @@ struct ExportBurnSheet: View {
                 .replacingOccurrences(of: "/", with: "_")
                 .replacingOccurrences(of: ":", with: "-")
             baseFileName = base + ((state.prefersCaptionExport || state.saveProblem != nil) ? "_字幕副本" : "")
-            if let srcDir = sourceVideoFolder {
-                outputDir = srcDir
-            } else {
-                outputDir = desktopFolder
-            }
+            outputDir = state.defaultExportDirectory(for: state.activeProject)
             deliveryPreset = BurnDeliveryPreset.fromLegacyCodecString(state.settings.defaultBurnCodec)
             if state.activeProject?.videoPath == nil || state.prefersCaptionExport || state.saveProblem != nil {
                 activeTab = .subtitlesOnly
@@ -2696,34 +2815,26 @@ struct ExportBurnSheet: View {
         .focusEffectDisabled()
     }
 
-    private func subFormatToggleCard(title: String, detail: String, isOn: Binding<Bool>) -> some View {
+    private func subFormatPill(title: String, isOn: Binding<Bool>) -> some View {
         Button {
             isOn.wrappedValue.toggle()
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: 5) {
                 Image(systemName: isOn.wrappedValue ? "checkmark.circle.fill" : "circle")
-                    .font(.system(size: 14))
+                    .font(.system(size: 12))
                     .foregroundColor(isOn.wrappedValue ? BilineTheme.warmGold : BilineTheme.textMuted)
-                VStack(alignment: .leading, spacing: 1.5) {
-                    Text(title)
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(BilineTheme.paperWhite)
-                    Text(detail)
-                        .font(.system(size: 10))
-                        .foregroundColor(BilineTheme.textMuted)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
+                Text(title)
+                    .font(.system(size: 11.5, weight: isOn.wrappedValue ? .semibold : .regular))
+                    .foregroundColor(isOn.wrappedValue ? BilineTheme.paperWhite : BilineTheme.textSecondary)
             }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isOn.wrappedValue ? BilineTheme.warmGold.opacity(0.09) : BilineTheme.panelBg)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(isOn.wrappedValue ? BilineTheme.warmGold.opacity(0.11) : BilineTheme.cardBg)
             .overlay(
-                RoundedRectangle(cornerRadius: 9)
-                    .stroke(isOn.wrappedValue ? BilineTheme.warmGold.opacity(0.7) : BilineTheme.borderSubtle, lineWidth: isOn.wrappedValue ? 1.2 : 0.7)
+                Capsule()
+                    .stroke(isOn.wrappedValue ? BilineTheme.warmGold.opacity(0.7) : BilineTheme.borderSubtle, lineWidth: isOn.wrappedValue ? 1.1 : 0.7)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 9))
+            .clipShape(Capsule())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
@@ -2754,21 +2865,6 @@ struct ExportBurnSheet: View {
                 .padding(.vertical, 4)
                 .background(isActive ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
                 .overlay(Capsule().stroke(isActive ? BilineTheme.warmGold.opacity(0.6) : BilineTheme.borderSubtle, lineWidth: 0.8))
-                .clipShape(Capsule())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-    }
-
-    private func suffixChip(_ title: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundColor(BilineTheme.textSecondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(BilineTheme.cardBg)
-                .overlay(Capsule().stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)
@@ -2828,22 +2924,69 @@ struct ExportBurnSheet: View {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.directoryURL = outputDir
-        panel.prompt = "选择输出目录"
+        panel.prompt = "设为默认输出目录"
         if panel.runModal() == .OK, let dir = panel.url {
             outputDir = dir
+            state.saveDefaultExportDirectory(mode: "custom", customPath: dir.path)
         }
     }
 
     private func pickSavePanelAndBurn() {
+        guard let delivery else { return }
+        if activeTab == .subtitlesOnly {
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.canCreateDirectories = true
+            panel.directoryURL = outputDir
+            panel.prompt = "导出字幕到此文件夹"
+            if panel.runModal() == .OK, let dir = panel.url {
+                outputDir = dir
+                do {
+                    _ = try state.exportSubtitles(
+                        to: dir,
+                        baseName: sanitizedBase,
+                        includeASS: includeASS,
+                        includeSRT: includeSRT,
+                        includeVTT: includeVTT,
+                        mode: exportMode,
+                        reviewedCues: delivery.cues,
+                        revealInFinder: revealInFinder
+                    )
+                    dismiss()
+                } catch {
+                    exportError = error.localizedDescription
+                }
+            }
+            return
+        }
+
         let panel = NSSavePanel()
         panel.allowedContentTypes = (deliveryPreset == .resolveProResMOV) ? [.quickTimeMovie] : [.mpeg4Movie]
         panel.directoryURL = outputDir
         panel.nameFieldStringValue = videoOutputFileName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.prompt = activeTab == .both ? "导出字幕并烧录" : "开始烧录保存"
         if panel.runModal() == .OK, let outURL = panel.url {
-            guard let delivery else { return }
             do {
                 try checkSource()
-                _ = try ExportDestination(url:outURL, protecting:state.protectedSourceURLs)
+                _ = try ExportDestination(url: outURL, protecting: state.protectedSourceURLs)
+                if activeTab == .both {
+                    let chosenDir = outURL.deletingLastPathComponent()
+                    let chosenStem = outURL.deletingPathExtension().lastPathComponent
+                        .replacingOccurrences(of: "_硬字幕", with: "")
+                    _ = try state.exportSubtitles(
+                        to: chosenDir,
+                        baseName: chosenStem.isEmpty ? sanitizedBase : chosenStem,
+                        includeASS: includeASS,
+                        includeSRT: includeSRT,
+                        includeVTT: includeVTT,
+                        mode: exportMode,
+                        reviewedCues: delivery.cues,
+                        revealInFinder: false
+                    )
+                }
             } catch {
                 exportError = error.localizedDescription
                 return
@@ -3624,8 +3767,7 @@ struct TranscribeSheet: View {
                                 Button("片头 00:00→\(formatMMSS(gap))") {
                                     rangeStartText = "00:00"
                                     rangeEndText = formatMMSS(gap)
-                                    selectedEngine = .geminiAPI
-                                    selectedModelId = state.settings.geminiASRModel
+                                    selectPreferredCloudIntroEngine()
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
@@ -3653,8 +3795,7 @@ struct TranscribeSheet: View {
                                 isRangeMode = true
                                 rangeStartText = "00:00"
                                 rangeEndText = formatMMSS(gap)
-                                selectedEngine = .geminiAPI
-                                selectedModelId = state.settings.geminiASRModel
+                                selectPreferredCloudIntroEngine()
                             }
                             .buttonStyle(.plain)
                             .font(.system(size: 11, weight: .semibold))
@@ -3788,6 +3929,29 @@ struct TranscribeSheet: View {
                 rangeStartText = formatMMSS(s)
                 rangeEndText = formatMMSS(e)
             }
+        }
+    }
+
+    private func selectPreferredCloudIntroEngine() {
+        // Respect the user's currently chosen cloud engine if its key is configured (never hijack OpenAI -> Gemini when Gemini quota is exhausted).
+        if selectedEngine == .openAIWhisper && state.keyStore.hasKey(for: .openAI) {
+            if selectedModelId.isEmpty {
+                selectedModelId = state.settings.openAIASRModel.isEmpty ? "gpt-transcribe" : state.settings.openAIASRModel
+            }
+            return
+        }
+        if selectedEngine == .geminiAPI && state.keyStore.hasKey(for: .gemini) {
+            if selectedModelId.isEmpty {
+                selectedModelId = state.settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : state.settings.geminiASRModel
+            }
+            return
+        }
+        if state.keyStore.hasKey(for: .gemini) {
+            selectedEngine = .geminiAPI
+            selectedModelId = state.settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : state.settings.geminiASRModel
+        } else if state.keyStore.hasKey(for: .openAI) {
+            selectedEngine = .openAIWhisper
+            selectedModelId = state.settings.openAIASRModel.isEmpty ? "gpt-transcribe" : state.settings.openAIASRModel
         }
     }
 }

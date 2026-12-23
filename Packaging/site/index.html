@@ -89,36 +89,75 @@
     a:hover { color: #ffe094; }
 
     /* ==========================================================================
-       1. LIVING FLUID COLOR MESH CANVAS + @2X FILM-GRAIN (LYRIS-INSPIRED)
+       1. ZERO-FLICKER PURE-GPU AMBIENT CINEMA BACKDROP (120HZ PROMOTION SAFE)
        ========================================================================== */
     .ambient-stage {
       position: fixed;
       inset: 0;
       z-index: 0;
       pointer-events: none;
-      isolation: isolate;
       overflow: hidden;
-      background: #0f0c0a;
-    }
-
-    #fluidMesh {
-      position: absolute;
-      inset: -4%;
-      width: 108%;
-      height: 108%;
-      display: block;
+      background: #0e0c0a;
       transform: translateZ(0);
     }
 
-      .backdrop-grain {
+    .ambient-layer {
+      position: absolute;
+      inset: -12%;
+      opacity: 0;
+      transition: opacity 0.42s ease;
+      will-change: transform, opacity;
+      transform: translate3d(0, 0, 0);
+      animation: ambientDrift 22s ease-in-out infinite alternate;
+    }
+
+    html[data-skin="gold"] .ambient-layer.skin-gold,
+    html[data-skin="cinema"] .ambient-layer.skin-cinema,
+    html[data-skin="warm"] .ambient-layer.skin-warm {
+      opacity: 1;
+    }
+
+    .ambient-layer.skin-gold {
+      background:
+        radial-gradient(56% 52% at 20% 18%, rgba(214, 150, 46, 0.34), transparent 68%),
+        radial-gradient(52% 48% at 82% 24%, rgba(154, 72, 32, 0.30), transparent 68%),
+        radial-gradient(58% 54% at 30% 72%, rgba(30, 118, 116, 0.28), transparent 70%),
+        radial-gradient(50% 48% at 78% 76%, rgba(102, 38, 56, 0.28), transparent 70%),
+        #0e0c0a;
+    }
+
+    .ambient-layer.skin-cinema {
+      background:
+        radial-gradient(56% 52% at 22% 20%, rgba(38, 174, 164, 0.36), transparent 68%),
+        radial-gradient(54% 50% at 80% 24%, rgba(36, 94, 188, 0.38), transparent 68%),
+        radial-gradient(56% 52% at 34% 74%, rgba(224, 166, 68, 0.24), transparent 70%),
+        radial-gradient(50% 48% at 78% 76%, rgba(78, 52, 158, 0.30), transparent 70%),
+        #0a0e14;
+    }
+
+    .ambient-layer.skin-warm {
+      background:
+        radial-gradient(56% 52% at 20% 18%, rgba(230, 116, 64, 0.36), transparent 68%),
+        radial-gradient(52% 48% at 82% 26%, rgba(158, 44, 68, 0.34), transparent 68%),
+        radial-gradient(56% 52% at 32% 72%, rgba(214, 154, 60, 0.28), transparent 70%),
+        radial-gradient(50% 48% at 78% 78%, rgba(86, 42, 74, 0.32), transparent 70%),
+        #120b0c;
+    }
+
+    @keyframes ambientDrift {
+      0% { transform: translate3d(-1.8%, -1.4%, 0) scale(1.0); }
+      50% { transform: translate3d(1.6%, 1.2%, 0) scale(1.04); }
+      100% { transform: translate3d(-1.0%, 1.8%, 0) scale(1.02); }
+    }
+
+    .backdrop-grain {
       position: absolute;
       inset: 0;
       background-image: var(--grain-url);
       background-repeat: repeat;
       background-size: 128px 128px;
       image-rendering: pixelated;
-      mix-blend-mode: overlay;
-      opacity: 0.115;
+      opacity: 0.045;
     }
 
     .page-shell {
@@ -135,22 +174,31 @@
 
     main, section, .frosted-card, .hud-window, .tbl-wrap, .codebox { min-width: 0; max-width: 100%; }
 
-    /* Translucent Frosted Glass Surface with Specular Rim + Pointer Spotlight */
-    .frosted-card,
-    .hud-window {
+    /* Translucent Frosted Glass Surface (Zero contain:paint / backdrop-filter conflict) */
+    .frosted-card {
       position: relative;
-      isolation: isolate;
-      background: var(--glass-surface);
-      backdrop-filter: blur(16px) saturate(145%);
-      -webkit-backdrop-filter: blur(16px) saturate(145%);
+      background: rgba(22, 19, 16, 0.62);
+      backdrop-filter: blur(18px) saturate(145%);
+      -webkit-backdrop-filter: blur(18px) saturate(145%);
       border: 1px solid var(--ring-outer);
       box-shadow:
         inset 0 1px 0 var(--rim-top),
         inset 0 0 0 0.5px var(--rim-inner),
-        0 24px 60px rgba(0, 0, 0, 0.42),
-        0 4px 16px rgba(0, 0, 0, 0.22);
+        0 24px 60px rgba(0, 0, 0, 0.40),
+        0 4px 16px rgba(0, 0, 0, 0.20);
       overflow: hidden;
-      contain: layout style paint;
+    }
+
+    .hud-window {
+      position: relative;
+      background: rgba(18, 15, 13, 0.88);
+      border: 1px solid var(--ring-outer);
+      box-shadow:
+        inset 0 1px 0 var(--rim-top),
+        inset 0 0 0 0.5px var(--rim-inner),
+        0 30px 76px rgba(0, 0, 0, 0.50),
+        0 6px 20px rgba(0, 0, 0, 0.28);
+      overflow: hidden;
     }
 
     .frosted-card::before {
@@ -734,11 +782,12 @@
       position: absolute;
       top: 0;
       bottom: 0;
+      left: 0;
       width: 1.5px;
       background: var(--gold);
       box-shadow: 0 0 10px rgba(246, 206, 105, 0.85);
       pointer-events: none;
-      left: 0%;
+      will-change: transform;
     }
     .pg-playhead::before {
       content: "";
@@ -1127,9 +1176,11 @@
   </style>
 </head>
 <body>
-  <!-- 1. Living Fluid Cinema Color Mesh + Film Grain -->
+  <!-- 1. Zero-Flicker Pure-GPU Ambient Cinema Backdrop -->
   <div class="ambient-stage" aria-hidden="true">
-    <canvas id="fluidMesh" width="180" height="112"></canvas>
+    <div class="ambient-layer skin-gold"></div>
+    <div class="ambient-layer skin-cinema"></div>
+    <div class="ambient-layer skin-warm"></div>
     <div class="backdrop-grain"></div>
   </div>
 
@@ -1141,7 +1192,7 @@
           <a class="brand" href="#">
             <img src="./assets/app-icon.png" alt="Biline icon" />
             <span>Biline · 字轨</span>
-            <span class="brand-ver" id="nav-ver">v0.1.1</span>
+            <span class="brand-ver" id="nav-ver">v0.1.2</span>
           </a>
 
           <button type="button" class="live-tc-pill" id="top-tc-pill" title="点击跳转并控制实时双语监视器">
@@ -1197,8 +1248,8 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            <span class="zh-only">官网直连下载（<span data-ver>v0.1.1</span>）</span>
-            <span class="en-only">Direct Download (<span data-ver>v0.1.1</span>)</span>
+            <span class="zh-only">官网直连下载（<span data-ver>v0.1.2</span>）</span>
+            <span class="en-only">Direct Download (<span data-ver>v0.1.2</span>)</span>
           </a>
           <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">
             <span>GitHub Releases</span>
@@ -1508,115 +1559,17 @@
       var prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
       /* ======================================================================
-         1. FAST 24FPS PRE-SOFTENED FLUID CINEMA MESH (ZERO CSS BLUR LAG)
+         1. INSTANT PURE-CSS GPU AMBIENT PALETTE SWITCHER (ZERO CANVAS FLICKER)
          ====================================================================== */
-      var fluidCanvas = document.getElementById('fluidMesh');
-      var fctx = fluidCanvas ? fluidCanvas.getContext('2d', { alpha: false }) : null;
-      var lastFluidDraw = 0;
-
-      var PALETTES = {
-        gold: {
-          base: [13, 11, 10],
-          blobs: [
-            { rgb: [212, 146, 42], a: 0.42 },
-            { rgb: [148, 68, 28],  a: 0.38 },
-            { rgb: [28, 112, 112], a: 0.38 },
-            { rgb: [98, 36, 54],   a: 0.40 },
-            { rgb: [232, 182, 78], a: 0.28 }
-          ]
-        },
-        cinema: {
-          base: [10, 14, 19],
-          blobs: [
-            { rgb: [38, 174, 164], a: 0.50 },
-            { rgb: [36, 94, 188],  a: 0.52 },
-            { rgb: [224, 166, 68], a: 0.36 },
-            { rgb: [78, 52, 158],  a: 0.44 },
-            { rgb: [24, 130, 152], a: 0.46 }
-          ]
-        },
-        warm: {
-          base: [18, 11, 12],
-          blobs: [
-            { rgb: [232, 116, 64], a: 0.50 },
-            { rgb: [158, 44, 68],  a: 0.50 },
-            { rgb: [216, 154, 60], a: 0.42 },
-            { rgb: [86, 42, 74],   a: 0.48 },
-            { rgb: [190, 82, 52],  a: 0.40 }
-          ]
-        }
-      };
-
-      var ORBITS = [
-        { cx: 0.18, cy: 0.16, ax: 0.24, ay: 0.18, fx: 0.44, fy: 0.34, px: 0.3, py: 0.4, r: 0.56, fr: 0.30, pr: 0.0, par: 0.07 },
-        { cx: 0.80, cy: 0.22, ax: 0.22, ay: 0.20, fx: 0.38, fy: 0.46, px: 1.9, py: 0.8, r: 0.58, fr: 0.28, pr: 1.5, par: -0.06 },
-        { cx: 0.32, cy: 0.58, ax: 0.26, ay: 0.20, fx: 0.34, fy: 0.42, px: 3.1, py: 2.1, r: 0.60, fr: 0.30, pr: 2.7, par: 0.05 },
-        { cx: 0.78, cy: 0.72, ax: 0.24, ay: 0.18, fx: 0.42, fy: 0.34, px: 4.6, py: 3.0, r: 0.56, fr: 0.34, pr: 3.9, par: -0.07 },
-        { cx: 0.24, cy: 0.86, ax: 0.22, ay: 0.16, fx: 0.48, fy: 0.38, px: 2.3, py: 4.2, r: 0.52, fr: 0.32, pr: 5.1, par: 0.05 }
-      ];
-
-      var activePalette = 'gold';
-      var curBase = PALETTES.gold.base.slice();
-      var curBlobs = PALETTES.gold.blobs.map(function (b) { return { rgb: b.rgb.slice(), a: b.a }; });
-      var targetPtrX = 0, targetPtrY = 0, curPtrX = 0, curPtrY = 0;
-      var startTs = performance.now();
-
-      window.addEventListener('pointermove', function (e) {
-        if (prefersReducedMotion) return;
-        targetPtrX = (e.clientX / Math.max(window.innerWidth, 1)) * 2 - 1;
-        targetPtrY = (e.clientY / Math.max(window.innerHeight, 1)) * 2 - 1;
-      }, { passive: true });
-
       document.querySelectorAll('[data-skin-pick]').forEach(function (btn) {
         btn.addEventListener('click', function () {
-          activePalette = btn.getAttribute('data-skin-pick') || 'gold';
-          root.setAttribute('data-skin', activePalette);
+          var nextSkin = btn.getAttribute('data-skin-pick') || 'gold';
+          root.setAttribute('data-skin', nextSkin);
           document.querySelectorAll('[data-skin-pick]').forEach(function (b) {
             b.classList.toggle('active', b === btn);
           });
-          lastFluidDraw = 0;
-          drawFluid(performance.now(), true);
         });
       });
-
-      function drawFluid(now, snapBoost) {
-        if (!fctx) return;
-        if (!snapBoost && now - lastFluidDraw < 42) return;
-        lastFluidDraw = now;
-        var W = fluidCanvas.width, H = fluidCanvas.height;
-        var diag = Math.sqrt(W * W + H * H);
-        var t = prefersReducedMotion ? 0 : ((now - startTs) * 0.001);
-        var pal = PALETTES[activePalette] || PALETTES.gold;
-        var lerp = (prefersReducedMotion || snapBoost) ? 0.48 : 0.22;
-
-        for (var c = 0; c < 3; c++) curBase[c] += (pal.base[c] - curBase[c]) * lerp;
-        for (var i = 0; i < curBlobs.length; i++) {
-          for (var k = 0; k < 3; k++) curBlobs[i].rgb[k] += (pal.blobs[i].rgb[k] - curBlobs[i].rgb[k]) * lerp;
-          curBlobs[i].a += (pal.blobs[i].a - curBlobs[i].a) * lerp;
-        }
-        curPtrX += (targetPtrX - curPtrX) * 0.08;
-        curPtrY += (targetPtrY - curPtrY) * 0.08;
-
-        fctx.globalCompositeOperation = 'source-over';
-        fctx.fillStyle = 'rgb(' + Math.round(curBase[0]) + ',' + Math.round(curBase[1]) + ',' + Math.round(curBase[2]) + ')';
-        fctx.fillRect(0, 0, W, H);
-
-        fctx.globalCompositeOperation = 'screen';
-        for (var b = 0; b < ORBITS.length; b++) {
-          var o = ORBITS[b], cb = curBlobs[b];
-          var x = (o.cx + o.ax * Math.sin(t * o.fx + o.px) + curPtrX * o.par) * W;
-          var y = (o.cy + o.ay * Math.cos(t * o.fy + o.py) + curPtrY * o.par) * H;
-          var rad = o.r * diag * (1 + 0.12 * Math.sin(t * o.fr + o.pr));
-          var g = fctx.createRadialGradient(x, y, 0, x, y, rad);
-          var r = Math.round(cb.rgb[0]), gr = Math.round(cb.rgb[1]), bl = Math.round(cb.rgb[2]);
-          g.addColorStop(0,    'rgba(' + r + ',' + gr + ',' + bl + ',' + cb.a.toFixed(3) + ')');
-          g.addColorStop(0.36, 'rgba(' + r + ',' + gr + ',' + bl + ',' + (cb.a * 0.58).toFixed(3) + ')');
-          g.addColorStop(0.72, 'rgba(' + r + ',' + gr + ',' + bl + ',' + (cb.a * 0.16).toFixed(3) + ')');
-          g.addColorStop(1,    'rgba(' + r + ',' + gr + ',' + bl + ',0)');
-          fctx.fillStyle = g;
-          fctx.fillRect(0, 0, W, H);
-        }
-      }
 
       /* ======================================================================
          2. LIVE INTERACTIVE BILINE SUBTITLE MONITOR & WAVEFORM ENGINE
@@ -1705,30 +1658,54 @@
         hudPos.textContent = alignLabel + ' · X ' + sign + offsetX + ' px · 0 px 误差';
       }
 
-      function renderPlayground() {
+      var timelineEl = document.getElementById('pg-timeline');
+      var lastPassedIdx = -2;
+      var lastActiveId = -999;
+      var lastFifthSec = -1;
+
+      function renderPlayground(force) {
         var ratio = Math.max(0, Math.min(1, playSec / TOTAL_SEC));
-        playheadEl.style.left = (ratio * 100).toFixed(2) + '%';
+        var trackW = timelineEl ? timelineEl.clientWidth : 900;
+        playheadEl.style.transform = 'translate3d(' + (ratio * trackW).toFixed(1) + 'px, 0, 0)';
+
         var passedIdx = Math.floor(ratio * BAR_COUNT);
-        for (var i = 0; i < waveBars.length; i++) {
-          waveBars[i].classList.toggle('passed', i <= passedIdx);
+        if (force || passedIdx !== lastPassedIdx) {
+          lastPassedIdx = passedIdx;
+          for (var i = 0; i < waveBars.length; i++) {
+            waveBars[i].classList.toggle('passed', i <= passedIdx);
+          }
         }
+
         var active = null;
         for (var j = 0; j < CUES.length; j++) {
-          var isHit = playSec >= CUES[j].start && playSec <= CUES[j].end;
-          cueBtns[j].classList.toggle('active', isHit);
-          if (isHit) active = CUES[j];
+          if (playSec >= CUES[j].start && playSec <= CUES[j].end) {
+            active = CUES[j];
+            break;
+          }
         }
-        var tcStr = fmtSec(playSec);
-        hudTc.textContent = tcStr + ' / 00:18.00';
-        topTcTime.textContent = tcStr;
-        if (active) {
-          subBox.style.opacity = '1';
-          subZh.textContent = active.zh;
-          subEn.textContent = active.en;
-          topTcCue.textContent = active.zh;
-        } else {
-          subBox.style.opacity = '0';
-          topTcCue.textContent = '空隙自动清空 · 无残留';
+        var activeId = active ? active.id : -1;
+        if (force || activeId !== lastActiveId) {
+          lastActiveId = activeId;
+          for (var k = 0; k < CUES.length; k++) {
+            cueBtns[k].classList.toggle('active', CUES[k].id === activeId);
+          }
+          if (active) {
+            subBox.style.opacity = '1';
+            subZh.textContent = active.zh;
+            subEn.textContent = active.en;
+            topTcCue.textContent = active.zh;
+          } else {
+            subBox.style.opacity = '0';
+            topTcCue.textContent = '空隙自动清空 · 无残留';
+          }
+        }
+
+        var fifthSec = Math.floor(playSec * 5);
+        if (force || fifthSec !== lastFifthSec) {
+          lastFifthSec = fifthSec;
+          var tcStr = fmtSec(playSec);
+          hudTc.textContent = tcStr + ' / 00:18.00';
+          topTcTime.textContent = tcStr;
         }
       }
 
@@ -1809,6 +1786,7 @@
       window.addEventListener('resize', function () {
         var cur = hudTabs.find(function (b) { return b.classList.contains('active'); });
         if (cur) positionHudLens(cur);
+        renderPlayground(true);
       });
       requestAnimationFrame(function () { positionHudLens(hudTabs[0]); });
 
@@ -1940,30 +1918,25 @@
       }
 
       /* ======================================================================
-         6. MAIN LOOP (AUTO-PAUSES WHEN TAB HIDDEN)
+         6. LIGHTWEIGHT PLAYHEAD LOOP (ONLY RUNS WHEN LIVE MONITOR VISIBLE)
          ====================================================================== */
       updateSubtitleStyle();
-      renderPlayground();
+      renderPlayground(true);
       syncPlayBtn();
 
       function tick(now) {
-        if (!document.hidden) {
+        if (!document.hidden && isPlaying && activeMode === 'live') {
           var dt = Math.min(0.08, Math.max(0, (now - lastTick) * 0.001));
           lastTick = now;
-          drawFluid(now, false);
-          if (isPlaying) {
-            playSec += dt;
-            if (playSec >= TOTAL_SEC) playSec = 0;
-            renderPlayground();
-          }
+          playSec += dt;
+          if (playSec >= TOTAL_SEC) playSec = 0;
+          renderPlayground(false);
         } else {
           lastTick = now;
         }
         if (!prefersReducedMotion) requestAnimationFrame(tick);
       }
-      if (prefersReducedMotion) {
-        drawFluid(performance.now(), true);
-      } else {
+      if (!prefersReducedMotion) {
         requestAnimationFrame(tick);
       }
     })();
