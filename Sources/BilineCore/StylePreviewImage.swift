@@ -22,21 +22,21 @@ public struct StylePreviewImage: Sendable {
         let scale = min(canvas.width, canvas.height) / 1080
         guard !tracks.isEmpty, canvas.width <= 65_536, canvas.height <= 65_536 else { return nil }
 
-        let bottom = CGFloat(preset.bottomMarginAt1080p) * scale
-        let lineGap = tracks.count > 1 ? CGFloat(preset.lineSpacing) * scale : 0
-        let textHeight = tracks.reduce(lineGap) { $0 + $1.lineHeight }
-        let bleed = [preset.chineseTop, preset.originalBottom].reduce(CGFloat(10)) {
-            max($0, CGFloat(2 * $1.outlineWidth + 5 * $1.shadowDepth + 12))
-        } * scale + 6
+        let bottom: CGFloat = CGFloat(preset.bottomMarginAt1080p) * scale
+        let lineGap: CGFloat = tracks.count > 1 ? CGFloat(preset.lineSpacing) * scale : 0
+        let textHeight: CGFloat = tracks.reduce(lineGap) { $0 + $1.lineHeight }
+        let topPad: CGFloat = CGFloat(2 * preset.chineseTop.outlineWidth + 5 * preset.chineseTop.shadowDepth + 12)
+        let bottomPad: CGFloat = CGFloat(2 * preset.originalBottom.outlineWidth + 5 * preset.originalBottom.shadowDepth + 12)
+        let bleed: CGFloat = max(CGFloat(10), max(topPad, bottomPad)) * scale + 6
         // Preserve the burner's origin. Translating the context even by an
         // integer can change antialiasing at the edges of a CoreText stroke.
-        let height = min(canvas.height, ceil(bottom + textHeight + bleed))
+        let height: CGFloat = min(canvas.height, ceil(bottom + textHeight + bleed))
         guard height.isFinite, height > 0 else { return nil }
 
         // Keep full resolution for normal sources. Bound allocations even for
         // unusually large media. Display and font metrics stay in output pixels.
-        let factor = min(1, 8192 / canvas.width, 4096 / height,
-                         sqrt(6_000_000 / (canvas.width * height)))
+        let areaFactor: CGFloat = sqrt(6_000_000 / (canvas.width * height))
+        let factor: CGFloat = min(1, 8192 / canvas.width, 4096 / height, areaFactor)
         let w = max(1, Int((canvas.width * factor).rounded()))
         let h = max(1, Int((height * factor).rounded()))
         let color = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
