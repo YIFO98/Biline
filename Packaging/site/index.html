@@ -103,12 +103,9 @@
 
     .ambient-layer {
       position: absolute;
-      inset: -12%;
+      inset: 0;
       opacity: 0;
       transition: opacity 0.42s ease;
-      will-change: transform, opacity;
-      transform: translate3d(0, 0, 0);
-      animation: ambientDrift 22s ease-in-out infinite alternate;
     }
 
     html[data-skin="gold"] .ambient-layer.skin-gold,
@@ -144,12 +141,6 @@
         #120b0c;
     }
 
-    @keyframes ambientDrift {
-      0% { transform: translate3d(-1.8%, -1.4%, 0) scale(1.0); }
-      50% { transform: translate3d(1.6%, 1.2%, 0) scale(1.04); }
-      100% { transform: translate3d(-1.0%, 1.8%, 0) scale(1.02); }
-    }
-
     .backdrop-grain {
       position: absolute;
       inset: 0;
@@ -174,12 +165,10 @@
 
     main, section, .frosted-card, .hud-window, .tbl-wrap, .codebox { min-width: 0; max-width: 100%; }
 
-    /* Translucent Frosted Glass Surface (Zero contain:paint / backdrop-filter conflict) */
+    /* Pure CSS Gradient Glass Surface (Zero backdrop-filter / macOS multi-display compositor flicker) */
     .frosted-card {
       position: relative;
-      background: rgba(22, 19, 16, 0.62);
-      backdrop-filter: blur(18px) saturate(145%);
-      -webkit-backdrop-filter: blur(18px) saturate(145%);
+      background: linear-gradient(155deg, rgba(32, 27, 23, 0.90), rgba(20, 17, 15, 0.94));
       border: 1px solid var(--ring-outer);
       box-shadow:
         inset 0 1px 0 var(--rim-top),
@@ -249,10 +238,9 @@
       top: 0;
       z-index: 60;
       height: 52px;
-      background: rgba(14, 11, 9, 0.54);
-      backdrop-filter: blur(26px) saturate(160%);
-      -webkit-backdrop-filter: blur(26px) saturate(160%);
-      border-bottom: 1px solid rgba(255, 240, 212, 0.09);
+      background: linear-gradient(180deg, rgba(20, 17, 15, 0.96), rgba(15, 12, 10, 0.94));
+      border-bottom: 1px solid rgba(255, 240, 212, 0.11);
+      box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.04);
     }
 
     .top-bar-in {
@@ -327,11 +315,6 @@
       background: var(--teal);
       box-shadow: 0 0 8px rgba(94, 196, 184, 0.8);
       flex-shrink: 0;
-      animation: pulseDot 2s ease-in-out infinite;
-    }
-    @keyframes pulseDot {
-      0%, 100% { opacity: 1; transform: scale(1); }
-      50% { opacity: 0.45; transform: scale(0.84); }
     }
     .tc-readout {
       font-family: var(--font-mono);
@@ -418,10 +401,9 @@
     }
     .btn-primary:hover { color: #140e08; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 14px 36px rgba(246, 206, 105, 0.42); }
     .btn-secondary {
-      background: rgba(255, 255, 255, 0.07);
+      background: linear-gradient(180deg, rgba(255, 255, 255, 0.11), rgba(255, 255, 255, 0.06));
       color: var(--text-primary);
-      border-color: rgba(255, 255, 255, 0.14);
-      backdrop-filter: blur(12px);
+      border-color: rgba(255, 255, 255, 0.16);
     }
     .btn-secondary:hover { color: #fff; border-color: rgba(246, 206, 105, 0.42); background: rgba(255, 255, 255, 0.12); }
     .btn-sm { padding: 6px 14px; font-size: 12.5px; }
@@ -600,17 +582,12 @@
       margin-bottom: 12px;
     }
 
-    /* Subtle animated cinema light sweep inside monitor */
+    /* Static cinema light atmosphere inside monitor (zero continuous repaint) */
     .pg-cinema-glow {
       position: absolute;
-      inset: -20%;
-      background: radial-gradient(circle at 60% 42%, rgba(246, 201, 94, 0.22), transparent 52%);
-      animation: cinemaBreathe 8s ease-in-out infinite alternate;
+      inset: 0;
+      background: radial-gradient(circle at 60% 42%, rgba(246, 201, 94, 0.20), transparent 56%);
       pointer-events: none;
-    }
-    @keyframes cinemaBreathe {
-      0% { transform: translate(-4%, -2%) scale(1); opacity: 0.72; }
-      100% { transform: translate(5%, 3%) scale(1.12); opacity: 1; }
     }
 
     .pg-safe-zone {
@@ -677,9 +654,8 @@
       transition: transform 0.22s var(--spring), background 0.22s ease, text-align 0.2s ease;
     }
     .pg-subtitle-box.has-plate {
-      background: rgba(10, 9, 12, 0.66);
-      backdrop-filter: blur(8px);
-      border: 0.5px solid rgba(255, 255, 255, 0.10);
+      background: rgba(10, 9, 12, 0.80);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
     }
     .pg-sub-zh {
       font-size: clamp(16px, 2.35vw, 26px);
@@ -849,13 +825,13 @@
     }
     .studio-playground.hidden { display: none; }
 
-    /* Signature Deep Espresso + Liquid-Gold Bottom Dock Mirror inside HUD */
+    /* Signature Deep Espresso + Liquid-Gold Interactive Bottom Dock inside HUD */
     .hud-dock-bar {
       display: flex;
       align-items: center;
       justify-content: center;
-      height: 44px;
-      background: rgba(20, 18, 22, 0.78);
+      height: 46px;
+      background: linear-gradient(180deg, rgba(24, 21, 26, 0.96), rgba(18, 16, 20, 0.98));
       border-top: 1px solid rgba(246, 206, 105, 0.22);
       font-size: 11.5px;
       color: rgba(247, 243, 236, 0.70);
@@ -866,23 +842,159 @@
       gap: 4px;
       padding: 3px;
       border-radius: 999px;
-      background: rgba(0, 0, 0, 0.34);
+      background: rgba(0, 0, 0, 0.38);
       border: 0.8px solid rgba(255, 255, 255, 0.14);
     }
     .hud-dock-pill {
-      padding: 4px 13px;
+      appearance: none;
+      background: transparent;
+      border: 0.8px solid transparent;
+      color: rgba(247, 243, 236, 0.72);
+      font-family: inherit;
+      font-size: 11.5px;
+      cursor: pointer;
+      padding: 5px 14px;
       border-radius: 999px;
       display: inline-flex;
       align-items: center;
       gap: 5px;
+      transition: color 0.16s ease, background 0.16s ease, border-color 0.16s ease;
     }
+    .hud-dock-pill:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
     .hud-dock-pill.active {
       background: linear-gradient(135deg, rgba(246, 206, 105, 0.32), rgba(215, 152, 54, 0.22), rgba(255, 255, 255, 0.08));
-      border: 0.8px solid rgba(246, 206, 105, 0.62);
+      border-color: rgba(246, 206, 105, 0.62);
       color: #fff;
       font-weight: 640;
       box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 3px 10px rgba(246, 206, 105, 0.24);
     }
+    .hud-dock-badge {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(246, 206, 105, 0.18);
+      color: var(--gold);
+    }
+
+    /* Interactive Sub-Panes for Glossary / History / Settings Dock Tabs */
+    .hud-dock-pane {
+      display: none;
+      text-align: left;
+      padding: 18px 20px;
+      min-height: 390px;
+      background: linear-gradient(180deg, rgba(20, 18, 22, 0.96), rgba(16, 14, 18, 0.98));
+    }
+    .hud-dock-pane.active { display: block; }
+    .dock-pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .dock-pane-title { font-size: 14.5px; font-weight: 700; color: #fff; }
+    .dock-pane-sub { font-size: 11.5px; color: var(--text-secondary); margin-top: 2px; }
+    .dock-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+    .dock-chip {
+      appearance: none;
+      cursor: pointer;
+      font-family: inherit;
+      font-size: 11.5px;
+      padding: 5px 11px;
+      border-radius: 999px;
+      color: var(--text-secondary);
+      background: rgba(255, 255, 255, 0.05);
+      border: 0.8px solid rgba(255, 255, 255, 0.13);
+      transition: all 0.16s ease;
+    }
+    .dock-chip:hover { color: #fff; border-color: rgba(246, 206, 105, 0.45); }
+    .dock-chip.active {
+      color: #16110a;
+      font-weight: 640;
+      background: linear-gradient(135deg, #f6ce69, #d9a03b);
+      border-color: rgba(246, 206, 105, 0.85);
+    }
+    .dock-search {
+      background: rgba(0, 0, 0, 0.34);
+      border: 0.8px solid rgba(255, 255, 255, 0.16);
+      border-radius: 8px;
+      color: #fff;
+      font-family: inherit;
+      font-size: 12px;
+      padding: 6px 11px;
+      width: 210px;
+      outline: none;
+    }
+    .dock-search:focus { border-color: rgba(246, 206, 105, 0.7); }
+    .gloss-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 9px;
+    }
+    @media (max-width: 720px) { .gloss-grid { grid-template-columns: 1fr; } }
+    .gloss-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 10px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 0.8px solid rgba(255, 255, 255, 0.10);
+    }
+    .gloss-src { font-family: var(--font-mono); font-size: 12px; color: #fff; font-weight: 600; }
+    .gloss-tgt { font-size: 12.5px; color: var(--gold); font-weight: 600; margin-top: 2px; }
+    .gloss-pack {
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(94, 196, 184, 0.14);
+      color: var(--teal);
+      white-space: nowrap;
+    }
+    .hist-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+    @media (max-width: 760px) { .hist-grid { grid-template-columns: 1fr; } }
+    .hist-card {
+      padding: 14px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 0.8px solid rgba(255, 255, 255, 0.11);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .hist-card.featured { border-color: rgba(246, 206, 105, 0.45); background: rgba(246, 206, 105, 0.06); }
+    .hist-stages { display: flex; flex-wrap: wrap; gap: 5px; }
+    .hist-stage {
+      font-size: 10px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(94, 196, 184, 0.15);
+      color: var(--teal);
+    }
+    .hist-actions { display: flex; align-items: center; gap: 7px; margin-top: auto; }
+    .dock-toast {
+      margin-top: 10px;
+      padding: 8px 12px;
+      border-radius: 8px;
+      font-size: 11.5px;
+      color: var(--gold);
+      background: rgba(246, 206, 105, 0.10);
+      border: 0.8px solid rgba(246, 206, 105, 0.32);
+      display: none;
+    }
+    .dock-toast.show { display: block; }
+    .settings-shot-wrap {
+      border-radius: 11px;
+      overflow: hidden;
+      border: 0.8px solid rgba(255, 255, 255, 0.14);
+      cursor: zoom-in;
+      background: #141216;
+    }
+    .settings-shot-wrap img { width: 100%; height: auto; display: block; }
+    .hud-tabs.dimmed { opacity: 0.55; }
 
     .stage-caption {
       margin-top: 14px;
@@ -1129,9 +1241,7 @@
       align-items: center;
       justify-content: center;
       padding: 28px;
-      background: rgba(8, 7, 7, 0.86);
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
+      background: rgba(8, 7, 7, 0.92);
       cursor: zoom-out;
     }
     .lightbox.open { display: flex; }
@@ -1349,20 +1459,120 @@
               <img src="./assets/hero-light.webp" alt="Biline Warm Paper Workspace" />
             </div>
 
-            <!-- Unified Frosted Optical Glass Bottom Dock Mirror -->
-            <div class="hud-dock-bar" aria-hidden="true">
+            <!-- Dock Tab 2: Interactive Multi-Glossary Studio -->
+            <div class="hud-dock-pane" id="dock-pane-glossary">
+              <div class="dock-pane-head">
+                <div>
+                  <div class="dock-pane-title"><span class="zh-only">多词库联合参考（默认调用全部词库）</span><span class="en-only">Multi-Glossary Mixing (All Packs Enabled by Default)</span></div>
+                  <div class="dock-pane-sub"><span class="zh-only">内置 122 条影视与 AI 开源基础术语，点下方标签可筛选词库，支持 CSV / TSV / JSON 批量导入。</span><span class="en-only">Ships with 122 film &amp; AI terms; filter packs below or import CSV / TSV / JSON.</span></div>
+                </div>
+                <input type="search" class="dock-search" id="gloss-search" placeholder="搜索术语 / Search terms…" />
+              </div>
+              <div class="dock-chips" id="gloss-packs" style="margin-bottom:13px;">
+                <button type="button" class="dock-chip active" data-pack="all"><span class="zh-only">全部词库 (122)</span><span class="en-only">All Packs (122)</span></button>
+                <button type="button" class="dock-chip" data-pack="film"><span class="zh-only">影视与导演 (48)</span><span class="en-only">Film &amp; Directing (48)</span></button>
+                <button type="button" class="dock-chip" data-pack="ai"><span class="zh-only">AI 视频与模型 (46)</span><span class="en-only">AI Video &amp; Models (46)</span></button>
+                <button type="button" class="dock-chip" data-pack="color"><span class="zh-only">剪辑与色彩交付 (28)</span><span class="en-only">Editing &amp; Delivery (28)</span></button>
+              </div>
+              <div class="gloss-grid" id="gloss-list"></div>
+            </div>
+
+            <!-- Dock Tab 3: Interactive Project History & Workspace Path Switcher -->
+            <div class="hud-dock-pane" id="dock-pane-history">
+              <div class="dock-pane-head">
+                <div>
+                  <div class="dock-pane-title"><span class="zh-only">历史工程与工作区路径管理</span><span class="en-only">Project History &amp; Workspace Storage</span></div>
+                  <div class="dock-pane-sub"><span class="zh-only">支持把工作区放在原视频同目录（Biline_Work），切换目录后自动检出旧缓存并一键移入废纸篓。</span><span class="en-only">Keep Biline_Work right alongside your source footage, with one-click Trash cleanup for old caches.</span></div>
+                </div>
+                <div class="dock-chips">
+                  <button type="button" class="dock-chip active" id="hist-mode-btn"><span class="zh-only">工作区：与原视频同目录</span><span class="en-only">Workspace: Alongside Video</span></button>
+                  <button type="button" class="dock-chip" id="hist-clean-btn"><span class="zh-only">清理旧缓存 (48 MB)</span><span class="en-only">Clean Old Cache (48 MB)</span></button>
+                </div>
+              </div>
+              <div class="hist-grid">
+                <div class="hist-card featured">
+                  <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">
+                    <div>
+                      <div style="font-size:13.5px;font-weight:700;color:#fff;">AI Anime Short Breakdown (4K Master)</div>
+                      <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-tertiary);margin-top:3px;">3840×2160 · 24fps · 20:43 · 456 句</div>
+                    </div>
+                    <span class="gloss-pack">HEVC 2.2 GB</span>
+                  </div>
+                  <div class="hist-stages">
+                    <span class="hist-stage">导入提取</span>
+                    <span class="hist-stage">语音转写</span>
+                    <span class="hist-stage">对齐断句</span>
+                    <span class="hist-stage">双语翻译</span>
+                    <span class="hist-stage">校对烧录</span>
+                  </div>
+                  <div class="hist-actions">
+                    <button type="button" class="dock-chip active js-open-studio"><span class="zh-only">进入工作台</span><span class="en-only">Open Studio</span></button>
+                    <button type="button" class="dock-chip js-hist-folder"><span class="zh-only">打开文件夹</span><span class="en-only">Open Folder</span></button>
+                  </div>
+                </div>
+                <div class="hist-card">
+                  <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">
+                    <div>
+                      <div style="font-size:13.5px;font-weight:700;color:#fff;">DaVinci Resolve 调色实战 Vlog</div>
+                      <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-tertiary);margin-top:3px;">1920×1080 · 30fps · 12:15 · 248 句</div>
+                    </div>
+                    <span class="gloss-pack">ProRes 422 LT</span>
+                  </div>
+                  <div class="hist-stages">
+                    <span class="hist-stage">导入提取</span>
+                    <span class="hist-stage">语音转写</span>
+                    <span class="hist-stage">对齐断句</span>
+                    <span class="hist-stage">双语翻译</span>
+                  </div>
+                  <div class="hist-actions">
+                    <button type="button" class="dock-chip js-open-studio"><span class="zh-only">进入工作台</span><span class="en-only">Open Studio</span></button>
+                    <button type="button" class="dock-chip js-hist-folder"><span class="zh-only">打开文件夹</span><span class="en-only">Open Folder</span></button>
+                  </div>
+                </div>
+              </div>
+              <div class="dock-toast" id="hist-toast"></div>
+            </div>
+
+            <!-- Dock Tab 4: Interactive Settings Center Showcase -->
+            <div class="hud-dock-pane" id="dock-pane-settings">
+              <div class="dock-pane-head">
+                <div>
+                  <div class="dock-pane-title"><span class="zh-only">「快速开始」独立整页设置中心</span><span class="en-only">Quick-Start Standalone Settings Center</span></div>
+                  <div class="dock-pane-sub"><span class="zh-only">30 秒依次填好 ① API 密钥 → ② 工作区与默认导出路径 → ③ 默认模型，并开放第三方兼容接口。</span><span class="en-only">3-step onboarding: ① API Keys → ② Workspace &amp; Export Paths → ③ Default Models.</span></div>
+                </div>
+                <div class="dock-chips" id="settings-subtabs">
+                  <button type="button" class="dock-chip active" data-sshot="./assets/settings-api.webp"><span class="zh-only">快速开始（API + 路径）</span><span class="en-only">Quick Start (API &amp; Paths)</span></button>
+                  <button type="button" class="dock-chip" data-sshot="./assets/settings-tools.webp"><span class="zh-only">外观与本机工具链</span><span class="en-only">Theme &amp; Toolchain</span></button>
+                </div>
+              </div>
+              <div class="settings-shot-wrap" id="settings-shot-box">
+                <img src="./assets/settings-api.webp" id="settings-shot-img" alt="Biline Settings Center Screenshot" />
+              </div>
+            </div>
+
+            <!-- Unified Interactive Bottom Dock Bar -->
+            <div class="hud-dock-bar" role="tablist" aria-label="Biline App Sections">
               <div class="hud-dock-track">
-                <span class="hud-dock-pill active">工作台</span>
-                <span class="hud-dock-pill">术语词库 189</span>
-                <span class="hud-dock-pill">历史记录</span>
-                <span class="hud-dock-pill">设置</span>
+                <button type="button" class="hud-dock-pill active" data-dock="studio" role="tab" aria-selected="true">
+                  <span class="zh-only">工作台</span><span class="en-only">Studio</span>
+                </button>
+                <button type="button" class="hud-dock-pill" data-dock="glossary" role="tab" aria-selected="false">
+                  <span class="zh-only">术语词库</span><span class="en-only">Glossary</span>
+                  <span class="hud-dock-badge">122</span>
+                </button>
+                <button type="button" class="hud-dock-pill" data-dock="history" role="tab" aria-selected="false">
+                  <span class="zh-only">历史记录</span><span class="en-only">History</span>
+                </button>
+                <button type="button" class="hud-dock-pill" data-dock="settings" role="tab" aria-selected="false">
+                  <span class="zh-only">设置</span><span class="en-only">Settings</span>
+                </button>
               </div>
             </div>
           </div>
 
           <p class="stage-caption" id="stage-caption">
-            <span class="zh-only">直接拖动上方「X 偏移」滑杆或点击时间轴字幕块，实时感受 Biline 主监视器、独立浮窗与硬件烧录 0 px 像素同步。</span>
-            <span class="en-only">Drag the X Offset slider or click any cue block on the waveform timeline to try Biline's real-time alignment engine.</span>
+            <span class="zh-only">可直接拖动「X 偏移」滑杆体验实时对轴，也可点击底部「工作台 / 术语词库 / 历史记录 / 设置」真实切换四大模块。</span>
+            <span class="en-only">Drag X Offset to test live alignment, or click Studio / Glossary / History / Settings in the bottom dock to explore every module.</span>
           </p>
         </div>
       </section>
@@ -1717,7 +1927,11 @@
           ? '❚❚ <span class="zh-only">暂停</span><span class="en-only">Pause</span>'
           : '▶ <span class="zh-only">播放</span><span class="en-only">Play</span>';
       }
-      playBtn.addEventListener('click', function () { isPlaying = !isPlaying; syncPlayBtn(); });
+      playBtn.addEventListener('click', function () {
+        isPlaying = !isPlaying;
+        syncPlayBtn();
+        if (isPlaying) startTick();
+      });
       document.getElementById('top-tc-pill').addEventListener('click', function () {
         document.getElementById('interactive-stage').scrollIntoView({ behavior: 'smooth', block: 'center' });
       });
@@ -1754,12 +1968,19 @@
       /* ======================================================================
          3. SLIDING OPTICAL LENS HUD TABS & 2K LIGHTBOX
          ====================================================================== */
+      var hudTabsWrap = document.getElementById('hud-tabs');
       var hudTabs = Array.prototype.slice.call(document.querySelectorAll('.hud-tab'));
       var hudLens = document.getElementById('hud-tab-lens');
       var paneLive = document.getElementById('pane-live');
       var paneDark = document.getElementById('pane-dark');
       var paneLight = document.getElementById('pane-light');
+      var dockPills = Array.prototype.slice.call(document.querySelectorAll('.hud-dock-pill'));
+      var dockPaneGlossary = document.getElementById('dock-pane-glossary');
+      var dockPaneHistory = document.getElementById('dock-pane-history');
+      var dockPaneSettings = document.getElementById('dock-pane-settings');
       var activeMode = 'live';
+      var activeDock = 'studio';
+      var rafId = 0;
 
       function positionHudLens(btn) {
         if (!btn || !hudLens) return;
@@ -1767,22 +1988,125 @@
         hudLens.style.transform = 'translateX(' + (btn.offsetLeft - 3) + 'px)';
       }
 
+      function renderHudVisibility() {
+        var inStudio = activeDock === 'studio';
+        hudTabsWrap.classList.toggle('dimmed', !inStudio);
+        paneLive.classList.toggle('hidden', !inStudio || activeMode !== 'live');
+        paneDark.classList.toggle('active', inStudio && activeMode === 'dark');
+        paneLight.classList.toggle('active', inStudio && activeMode === 'light');
+        dockPaneGlossary.classList.toggle('active', activeDock === 'glossary');
+        dockPaneHistory.classList.toggle('active', activeDock === 'history');
+        dockPaneSettings.classList.toggle('active', activeDock === 'settings');
+        dockPills.forEach(function (p) {
+          var on = p.getAttribute('data-dock') === activeDock;
+          p.classList.toggle('active', on);
+          p.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        if (inStudio && activeMode === 'live' && isPlaying) {
+          startTick();
+        } else {
+          stopTick();
+        }
+      }
+
       function setHudMode(mode) {
         activeMode = mode;
+        activeDock = 'studio';
         hudTabs.forEach(function (b) {
           var on = b.getAttribute('data-mode') === mode;
           b.classList.toggle('active', on);
           b.setAttribute('aria-selected', on ? 'true' : 'false');
           if (on) positionHudLens(b);
         });
-        paneLive.classList.toggle('hidden', mode !== 'live');
-        paneDark.classList.toggle('active', mode === 'dark');
-        paneLight.classList.toggle('active', mode === 'light');
+        renderHudVisibility();
+      }
+
+      function setDockTab(dock) {
+        activeDock = dock;
+        renderHudVisibility();
       }
 
       hudTabs.forEach(function (b) {
         b.addEventListener('click', function () { setHudMode(b.getAttribute('data-mode')); });
       });
+      dockPills.forEach(function (p) {
+        p.addEventListener('click', function () { setDockTab(p.getAttribute('data-dock')); });
+      });
+
+      // Interactive Glossary Dock Filter & Search
+      var GLOSS_TERMS = [
+        { src: 'DaVinci Resolve', tgt: '达芬奇', pack: 'color', label: '剪辑色彩' },
+        { src: 'Kling 4.5', tgt: '可灵 4.5', pack: 'ai', label: 'AI 模型' },
+        { src: 'Blocking', tgt: '走位调度', pack: 'film', label: '影视导演' },
+        { src: 'Anamorphic', tgt: '变形宽银幕', pack: 'film', label: '影视导演' },
+        { src: 'Seedance 2.5', tgt: 'Seedance 2.5', pack: 'ai', label: 'AI 模型' },
+        { src: 'ProRes 422 LT', tgt: 'ProRes 422 LT 母带', pack: 'color', label: '剪辑色彩' },
+        { src: 'Tone Mapping', tgt: '色调映射', pack: 'color', label: '剪辑色彩' },
+        { src: 'Keyframing', tgt: '关键帧动画', pack: 'film', label: '影视导演' }
+      ];
+      var activeGlossPack = 'all';
+      var glossSearch = document.getElementById('gloss-search');
+      var glossList = document.getElementById('gloss-list');
+      function renderGlossary() {
+        var q = (glossSearch.value || '').trim().toLowerCase();
+        var items = GLOSS_TERMS.filter(function (t) {
+          var okPack = activeGlossPack === 'all' || t.pack === activeGlossPack;
+          var okQ = !q || t.src.toLowerCase().indexOf(q) >= 0 || t.tgt.toLowerCase().indexOf(q) >= 0;
+          return okPack && okQ;
+        });
+        glossList.innerHTML = items.length ? items.map(function (t) {
+          return '<div class="gloss-item"><div><div class="gloss-src">' + t.src + '</div><div class="gloss-tgt">' + t.tgt + '</div></div><span class="gloss-pack">' + t.label + '</span></div>';
+        }).join('') : '<div style="font-size:12px;color:var(--text-tertiary);padding:12px 0;">未匹配到术语 · 可在软件内一键新增或导入 CSV/JSON</div>';
+      }
+      document.querySelectorAll('#gloss-packs .dock-chip').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          activeGlossPack = btn.getAttribute('data-pack') || 'all';
+          document.querySelectorAll('#gloss-packs .dock-chip').forEach(function (b) { b.classList.toggle('active', b === btn); });
+          renderGlossary();
+        });
+      });
+      glossSearch.addEventListener('input', renderGlossary);
+      renderGlossary();
+
+      // Interactive History Dock Controls
+      var histModes = ['工作区：与原视频同目录', '工作区：自定义统一目录', '工作区：系统默认缓存'];
+      var histModeIdx = 0;
+      var histToast = document.getElementById('hist-toast');
+      function showHistToast(msg) {
+        histToast.textContent = msg;
+        histToast.classList.add('show');
+      }
+      document.getElementById('hist-mode-btn').addEventListener('click', function (e) {
+        histModeIdx = (histModeIdx + 1) % histModes.length;
+        e.currentTarget.textContent = histModes[histModeIdx];
+        showHistToast('✓ 已切换为「' + histModes[histModeIdx] + '」，旧目录残留缓存可一键安全移入废纸篓。');
+      });
+      document.getElementById('hist-clean-btn').addEventListener('click', function (e) {
+        e.currentTarget.textContent = '✓ 已清理 (0 B)';
+        showHistToast('✓ 已将旧目录 48 MB 临时音频缓存移入废纸篓并移除空 Biline_Work 目录，原视频与字幕完全保留。');
+      });
+      document.querySelectorAll('.js-open-studio').forEach(function (btn) {
+        btn.addEventListener('click', function () { setHudMode('live'); });
+      });
+      document.querySelectorAll('.js-hist-folder').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          showHistToast('📁 软件内点击可直接用访达定位原片与 Biline_Work 工作区目录。');
+        });
+      });
+
+      // Interactive Settings Dock Sub-Tabs
+      var settingsImg = document.getElementById('settings-shot-img');
+      document.querySelectorAll('#settings-subtabs .dock-chip').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var src = btn.getAttribute('data-sshot');
+          if (src) settingsImg.src = src;
+          document.querySelectorAll('#settings-subtabs .dock-chip').forEach(function (b) { b.classList.toggle('active', b === btn); });
+        });
+      });
+      document.getElementById('settings-shot-box').addEventListener('click', function () {
+        openLightbox(settingsImg.src);
+      });
+
       window.addEventListener('resize', function () {
         var cur = hudTabs.find(function (b) { return b.classList.contains('active'); });
         if (cur) positionHudLens(cur);
@@ -1802,7 +2126,11 @@
         if (e.key === 'Escape') lightbox.classList.remove('open');
       });
       document.getElementById('hud-zoom-btn').addEventListener('click', function () {
-        openLightbox(activeMode === 'light' ? './assets/hero-light.webp' : './assets/hero-dark.webp');
+        if (activeDock === 'settings') {
+          openLightbox(settingsImg.src);
+        } else {
+          openLightbox(activeMode === 'light' ? './assets/hero-light.webp' : './assets/hero-dark.webp');
+        }
       });
       paneDark.addEventListener('click', function () { openLightbox('./assets/hero-dark.webp'); });
       paneLight.addEventListener('click', function () { openLightbox('./assets/hero-light.webp'); });
@@ -1918,26 +2246,41 @@
       }
 
       /* ======================================================================
-         6. LIGHTWEIGHT PLAYHEAD LOOP (ONLY RUNS WHEN LIVE MONITOR VISIBLE)
+         6. ON-DEMAND PLAYHEAD LOOP (0 IDLE rAF WHEN PAUSED OR OFF LIVE MONITOR)
          ====================================================================== */
       updateSubtitleStyle();
       renderPlayground(true);
       syncPlayBtn();
 
-      function tick(now) {
-        if (!document.hidden && isPlaying && activeMode === 'live') {
-          var dt = Math.min(0.08, Math.max(0, (now - lastTick) * 0.001));
-          lastTick = now;
-          playSec += dt;
-          if (playSec >= TOTAL_SEC) playSec = 0;
-          renderPlayground(false);
-        } else {
-          lastTick = now;
+      function stopTick() {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
         }
-        if (!prefersReducedMotion) requestAnimationFrame(tick);
       }
-      if (!prefersReducedMotion) {
-        requestAnimationFrame(tick);
+      function startTick() {
+        if (rafId || prefersReducedMotion) return;
+        lastTick = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+      function tick(now) {
+        rafId = 0;
+        if (document.hidden || !isPlaying || activeDock !== 'studio' || activeMode !== 'live') {
+          return;
+        }
+        var dt = Math.min(0.08, Math.max(0, (now - lastTick) * 0.001));
+        lastTick = now;
+        playSec += dt;
+        if (playSec >= TOTAL_SEC) playSec = 0;
+        renderPlayground(false);
+        rafId = requestAnimationFrame(tick);
+      }
+      document.addEventListener('visibilitychange', function () {
+        if (document.hidden) stopTick();
+        else if (isPlaying && activeDock === 'studio' && activeMode === 'live') startTick();
+      });
+      if (!prefersReducedMotion && isPlaying) {
+        startTick();
       }
     })();
   </script>
