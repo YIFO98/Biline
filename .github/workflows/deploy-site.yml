@@ -1,0 +1,72 @@
+name: Deploy showcase site
+
+# Hot-updates only the Cloudflare Pages showcase site (`Packaging/site/`) while
+# preserving the exact signed `latest.json` and release zip from the latest
+# GitHub Release. Manual trigger only so normal pushes never auto-deploy.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-site
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: Deploy Packaging/site to Cloudflare Pages
+    runs-on: ubuntu-latest
+    env:
+      CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+      BASE_URL: ${{ vars.BILINE_UPDATE_BASE_URL }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Assemble Pages bundle preserving signed latest.json & release archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf .build/pages-dist
+          mkdir -p .build/pages-dist
+          cp Packaging/site/index.html .build/pages-dist/index.html
+          if [[ -d Packaging/site/assets ]]; then
+            cp -R Packaging/site/assets .build/pages-dist/assets
+          fi
+
+          # Fetch authoritative signed latest.json from GitHub Releases (latest)
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern "latest.json" --dir .build/pages-dist
+          python3 - <<'PY'
+          import json
+          with open(".build/pages-dist/latest.json") as f:
+              d = json.load(f)
+          entry = d.get("stable") or d
+          ver = entry["version"]
+          sha = entry["sha256"]
+          size = entry["size"]
+          print(f"Preserving release v{ver} (size={size}, sha256={sha[:16]}...)")
+          with open(".build/release_meta.env", "w") as out:
+              out.write(f"REL_VER={ver}\nREL_SHA={sha}\nREL_SIZE={size}\n")
+          PY
+          source .build/release_meta.env
+          ZIP_NAME="Biline-${REL_VER}.zip"
+          gh release download "v${REL_VER}" --repo "$GITHUB_REPOSITORY" --pattern "${ZIP_NAME}" --dir .build/pages-dist
+          ACTUAL_SHA="$(sha256sum ".build/pages-dist/${ZIP_NAME}" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA" != "$REL_SHA" ]]; then
+            echo "SHA-256 mismatch: expected $REL_SHA got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          cp ".build/pages-dist/${ZIP_NAME}" .build/pages-dist/Biline-latest.zip
+          ls -lh .build/pages-dist/
+
+      - name: Deploy to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [[ -z "${CF_PROJECT:-}" || -z "${CLOUDFLARE_API_TOKEN:-}" || -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+            echo "Cloudflare secrets/project var missing" >&2
+            exit 1
+          fi
+          npx --yes wrangler@4.173.1 pages deploy .build/pages-dist --project-name="$CF_PROJECT" --branch=main
