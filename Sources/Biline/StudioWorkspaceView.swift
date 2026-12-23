@@ -1411,19 +1411,24 @@ struct InlineStyleDrawer: View {
                             }
 
                             if showSavePresetRow {
-                                HStack(spacing: 6) {
-                                    TextField("输入新预设名称…", text: $newPresetName)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 11.5))
-                                    Button("保存") {
-                                        state.saveCurrentStyleAsPreset(name: newPresetName)
-                                        newPresetName = ""
-                                        showSavePresetRow = false
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        TextField("输入新预设名称（如：B站横屏 / 小红书竖屏）", text: $newPresetName)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(size: 11.5))
+                                        Button("保存") {
+                                            state.saveCurrentStyleAsPreset(name: newPresetName)
+                                            newPresetName = ""
+                                            showSavePresetRow = false
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(BilineTheme.warmGoldDim)
+                                        .controlSize(.small)
+                                        .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                                     }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(BilineTheme.warmGoldDim)
-                                    .controlSize(.small)
-                                    .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    Text("保存在本机 SQLite 预设库，所有工程均可一键复用；右键自建预设可更新覆盖或删除。")
+                                        .font(.system(size: 10))
+                                        .foregroundColor(BilineTheme.textMuted)
                                 }
                                 .padding(.top, 2)
                             }
@@ -1530,7 +1535,18 @@ struct InlineStyleDrawer: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
-        .help(preset.name)
+        .contextMenu {
+            if !preset.isBuiltIn {
+                Button("用当前样式更新「\(preset.name)」") {
+                    state.overwriteCustomStylePreset(preset)
+                }
+                Divider()
+                Button("删除自建预设「\(preset.name)」", role: .destructive) {
+                    state.deleteCustomStylePreset(preset)
+                }
+            }
+        }
+        .help(preset.isBuiltIn ? preset.name : "\(preset.name)（自建预设 · 右键可更新或删除）")
     }
 
     private func trackInspectorCard(
@@ -1557,27 +1573,73 @@ struct InlineStyleDrawer: View {
 
             compactSlider("字号", value: style.fontSizeAt1080p, range: 24...84, unit: "pt")
 
-            // Font Family & Weight
+            // Font Family (Curated + All Installed macOS Fonts via NSFontManager) & Weight
             VStack(alignment: .leading, spacing: 6) {
-                Text("字体与字重")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(BilineTheme.textSecondary)
+                HStack {
+                    Text("字体与字重")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    Text("已识别本机 \(StyleTypeface.installedMacFamilies.count) 种字体")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
                 HStack(spacing: 6) {
                     let track = style.wrappedValue
                     let family = fonts.first { $0.contains(track.fontName) }
                     let weight = family?.weight(for: track) ?? track.fontWeight
-                    Picker("字体", selection: Binding(
-                        get: { family?.id ?? track.fontName },
-                        set: { choice in
-                            guard let face = fonts.first(where: { $0.id == choice }) else { return }
-                            style.wrappedValue = face.applying(to: style.wrappedValue, weight: weight)
+                    Menu {
+                        Section("常用字幕推荐") {
+                            ForEach(fonts) { face in
+                                Button {
+                                    style.wrappedValue = face.applying(to: style.wrappedValue, weight: weight)
+                                } label: {
+                                    if family?.id == face.id {
+                                        Label(face.id, systemImage: "checkmark")
+                                    } else {
+                                        Text(face.id)
+                                    }
+                                }
+                            }
                         }
-                    )) {
-                        ForEach(fonts) { face in Text(face.id).tag(face.id) }
-                        if family == nil { Text(track.fontName).tag(track.fontName) }
+                        Divider()
+                        Menu("更多本机已安装字体（\(StyleTypeface.installedMacFamilies.count) 种）") {
+                            ForEach(StyleTypeface.installedMacFamilies, id: \.self) { macFamily in
+                                Button {
+                                    var next = style.wrappedValue
+                                    next.fontName = macFamily
+                                    next.fontWeight = weight
+                                    style.wrappedValue = next
+                                } label: {
+                                    if family == nil && track.fontName == macFamily {
+                                        Label(macFamily, systemImage: "checkmark")
+                                    } else {
+                                        Text(macFamily)
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(StyleTypeface.displayName(for: track.fontName, curated: fonts))
+                                .font(.system(size: 11.5))
+                                .foregroundColor(BilineTheme.paperWhite)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                            Spacer(minLength: 2)
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(BilineTheme.textMuted)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(BilineTheme.cardBg)
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
-                    .labelsHidden()
-                    .controlSize(.small)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .focusEffectDisabled()
 
                     Picker("字重", selection: Binding(
                         get: { weight },
@@ -1589,7 +1651,7 @@ struct InlineStyleDrawer: View {
                             }
                         }
                     )) {
-                        ForEach(family?.availableWeights ?? [400,500,600,700], id: \.self) { value in
+                        ForEach(family?.availableWeights ?? [400, 500, 600, 700], id: \.self) { value in
                             Text(StyleTypeface.weightLabel(value)).tag(value)
                         }
                     }

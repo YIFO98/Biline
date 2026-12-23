@@ -87,13 +87,13 @@ struct BilineMenuCommands: Commands {
         }
         CommandGroup(after: .appSettings) {
             Button("Biline 设置与钥匙串…") {
-                focusedState?.showSettingsSheet = true
+                focusedState?.openSettings()
             }
             .keyboardShortcut(",", modifiers: .command)
 
             Button("检查更新…") {
                 UpdateController.shared.checkNow()
-                focusedState?.showSettingsSheet = true
+                focusedState?.openSettings(tab: .updatesAndAbout)
             }
         }
         CommandMenu("视图与外观") {
@@ -371,6 +371,7 @@ struct DaVinciHotkeyHost: NSViewRepresentable {
 struct MainShellView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.colorScheme) private var colorScheme
     @State private var isGlobalDropTargeted = false
 
     var body: some View {
@@ -503,10 +504,10 @@ struct MainShellView: View {
                 .environmentObject(state)
                 .preferredColorScheme(state.preferredSwiftUIScheme)
         }
-        .sheet(isPresented: $state.showSettingsSheet) {
-            SettingsSheet()
-                .environmentObject(state)
-                .preferredColorScheme(state.preferredSwiftUIScheme)
+        .onChange(of: state.showSettingsSheet) { _, shouldOpen in
+            if shouldOpen {
+                state.openSettings()
+            }
         }
         .sheet(item: $state.pendingCostGate) { gate in
             CostGateSheet(gate: gate) {
@@ -698,29 +699,33 @@ struct MainShellView: View {
 
             Spacer(minLength: 8)
 
-            // Right: Compact Glossary Menu + New Window + Theme + Import + Prominent Primary Export CTA
+            // Right: Compact Multi-Pack Glossary Menu + New Window + Theme + Import + Prominent Primary Export CTA
             if let project = state.activeProject {
+                let allIds = state.glossaryPacks.map(\.id)
+                let chosenSet = GlossaryPack.selectedPackIds(from: project.selectedGlossaryPackId, allPackIds: allIds)
                 Menu {
                     Button {
                         state.setActiveProjectGlossaryPack(GlossaryPack.allPacksId)
                     } label: {
                         HStack {
-                            Text("全部词库（\(state.glossary.count) 条）")
+                            Text("全部词库（默认 · 共 \(state.glossary.count) 条）")
                             if project.selectedGlossaryPackId == GlossaryPack.allPacksId {
                                 Image(systemName: "checkmark")
                             }
                         }
                     }
                     Divider()
-                    ForEach(state.glossaryPacks) { pack in
-                        let cnt = state.glossary.filter { $0.packId == pack.id }.count
-                        Button {
-                            state.setActiveProjectGlossaryPack(pack.id)
-                        } label: {
-                            HStack {
-                                Text("\(pack.name)（\(cnt) 条）")
-                                if project.selectedGlossaryPackId == pack.id {
-                                    Image(systemName: "checkmark")
+                    Section("多选联合参考（点击勾选/取消）") {
+                        ForEach(state.glossaryPacks) { pack in
+                            let cnt = state.glossary.filter { $0.packId == pack.id }.count
+                            Button {
+                                state.toggleActiveProjectGlossaryPack(pack.id)
+                            } label: {
+                                HStack {
+                                    Text("\(pack.name)（\(cnt) 条）")
+                                    if chosenSet.contains(pack.id) {
+                                        Image(systemName: "checkmark")
+                                    }
                                 }
                             }
                         }
@@ -749,7 +754,7 @@ struct MainShellView: View {
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(BilineTheme.textSecondary)
                             .lineLimit(1)
-                            .frame(maxWidth: 88, alignment: .leading)
+                            .frame(maxWidth: 96, alignment: .leading)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
@@ -759,7 +764,7 @@ struct MainShellView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
-                .help("当前术语词库：\(state.glossaryPackName(for: project.selectedGlossaryPackId))")
+                .help("当前术语词库（支持多选联合参考）：\(state.glossaryPackName(for: project.selectedGlossaryPackId))")
             }
 
             // New Concurrent Window Button (⇧⌘N)
@@ -919,54 +924,89 @@ struct MainShellView: View {
     private func compactGlossaryLabel(for packId: String) -> String {
         if packId == GlossaryPack.noPackId { return "无词库" }
         if packId == GlossaryPack.allPacksId { return "全部词库" }
+        if packId.hasPrefix(GlossaryPack.multiPrefix) {
+            let count = GlossaryPack.selectedPackIds(from: packId, allPackIds: state.glossaryPacks.map(\.id)).count
+            return count > 0 ? "已选 \(count) 个词库" : "全部词库"
+        }
         return state.glossaryPacks.first(where: { $0.id == packId })?.name ?? "词库"
     }
 
-    // MARK: Centered page bar
+    // MARK: Centered page bar (Unified Frosted Optical Glass Dock + Draggable Sliding Lens)
 
     private var workspacePages: some View {
-        ZStack {
-            HStack(spacing: 18) {
-                ForEach(SidebarSection.allCases) { section in
-                    let selected = state.selectedSection == section && !state.showSettingsSheet
-                    Button {
-                        if let owner = state.workspaceHost?.window { state.studioFocus.resign(in: owner) }
-                        state.selectedSection = section
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: section.systemImage)
-                            Text(section.title)
-                            if section == .glossary {
-                                Text("\(state.glossary.count)").font(.caption.monospacedDigit())
-                                    .foregroundStyle(BilineTheme.textMuted)
-                            }
-                            if section == .studio, let task = state.liveTask, task.phase != .completed {
-                                Circle().fill(task.phase == .failed ? BilineTheme.red : BilineTheme.warmGold)
-                                    .frame(width: 6, height: 6)
-                            }
-                        }
-                        .foregroundStyle(selected ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .contentShape(Rectangle())
-                        .overlay(alignment: .top) {
-                            if selected { Capsule().fill(BilineTheme.warmGoldDim).frame(height: 2) }
-                        }
+        let isDark = colorScheme == .dark
+        let trackShape = Capsule(style: .continuous)
+
+        return ZStack {
+            BilineOpticalSlidingLensBar(
+                options: SidebarSection.allCases,
+                selection: $state.selectedSection,
+                cornerRadius: 15,
+                spacing: 4,
+                accent: BilineTheme.warmGold,
+                commitsLiveWhileDragging: true,
+                onBeforeSwitch: {
+                    if let owner = state.workspaceHost?.window { state.studioFocus.resign(in: owner) }
+                }
+            ) { section, isSelected, isHovering in
+                HStack(spacing: 5.5) {
+                    Image(systemName: section.systemImage)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                    Text(section.title)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .lineLimit(1)
+                    if section == .glossary {
+                        Text("\(state.glossary.count)")
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(
+                                isSelected
+                                    ? BilineTheme.warmGold.opacity(isDark ? 0.24 : 0.18)
+                                    : BilineTheme.textMuted.opacity(0.16)
+                            )
+                            .clipShape(Capsule())
+                    }
+                    if section == .studio, let task = state.liveTask, task.phase != .completed {
+                        Circle()
+                            .fill(task.phase == .failed ? BilineTheme.red : BilineTheme.warmGold)
+                            .frame(width: 6, height: 6)
                     }
                 }
-                Button { state.showSettingsSheet = true } label: {
-                    Label("设置", systemImage: "gearshape")
-                        .foregroundStyle(state.showSettingsSheet ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                        .frame(height: 32)
-                        .padding(.horizontal, 10)
+                .foregroundStyle(
+                    isSelected
+                        ? (isDark ? Color.white : Color(hex: "#1C1610"))
+                        : (isHovering ? BilineTheme.paperWhite : BilineTheme.textSecondary)
+                )
+            }
+            .frame(width: 452, height: 30)
+            .padding(3)
+            .background {
+                ZStack {
+                    trackShape.fill(.ultraThinMaterial)
+                    trackShape.fill(
+                        isDark
+                            ? Color.black.opacity(0.32)
+                            : Color(hex: "#E6E0D4").opacity(0.72)
+                    )
                 }
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 12, weight: .medium))
-            .focusEffectDisabled()
+            .overlay(
+                trackShape.strokeBorder(
+                    LinearGradient(
+                        colors: isDark
+                            ? [Color.white.opacity(0.18), BilineTheme.warmGold.opacity(0.24), Color.white.opacity(0.08)]
+                            : [Color.white.opacity(0.95), BilineTheme.border.opacity(0.92), BilineTheme.warmGold.opacity(0.22)],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            )
+            .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.07), radius: 10, y: 2)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 32)
+        .frame(height: 46)
         .overlay(alignment: .trailing) {
             HStack(spacing: 8) {
                 if let project = state.activeProject {
@@ -981,12 +1021,37 @@ struct MainShellView: View {
                 }
             }
             .font(.system(size: 10.5))
-            .foregroundStyle(BilineTheme.textSecondary)
+            .foregroundStyle(BilineTheme.textMuted)
             .frame(maxWidth: 216, alignment: .trailing)
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 16)
             .allowsHitTesting(false)
         }
-        .background(BilineTheme.panelBg)
+        .background {
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                Rectangle().fill(
+                    isDark
+                        ? Color(hex: "#17151B").opacity(0.72)
+                        : Color(hex: "#F6F3EC").opacity(0.78)
+                )
+            }
+        }
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color.clear,
+                            BilineTheme.warmGold.opacity(isDark ? 0.26 : 0.22),
+                            BilineTheme.teal.opacity(isDark ? 0.18 : 0.14),
+                            Color.clear,
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
+                    )
+                )
+                .frame(height: 0.8)
+        }
     }
 
     @ViewBuilder
@@ -998,6 +1063,8 @@ struct MainShellView: View {
             GlossaryStudioView()
         case .records:
             RecordsHubView()
+        case .settings:
+            SettingsPageView()
         }
     }
 }

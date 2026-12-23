@@ -594,6 +594,17 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
+    public func deleteStylePreset(id: String) throws {
+        try serialized {
+            let sql = "DELETE FROM style_presets WHERE id = ?"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, id)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
     public func loadCustomStylePresets() -> [SubtitleStylePreset] {
         queue.sync {
             let sql = "SELECT json FROM style_presets"

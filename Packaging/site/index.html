@@ -1,197 +1,429 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-lang="zh">
+<html lang="zh-CN" data-lang="zh" data-skin="gold">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Biline · 字轨 — 给 Mac 创作者的原生双语字幕工作台</title>
-  <meta name="description" content="Biline · 字轨：Apple Silicon 原生 macOS 双语字幕工作台。达芬奇 Edit 剪辑页布局、四引擎语音转写、AI 智能审校重排、水平对齐五处像素同步、VideoToolbox 硬件烧录与 Ed25519 安全远端更新。免费开源（MIT）。" />
+  <title>Biline · 字轨 — 给 Mac 创作者的达芬奇式原生双语字幕工作台</title>
+  <meta name="description" content="Biline · 字轨：Apple Silicon 原生 macOS 双语字幕工作台。达芬奇 Edit 剪辑页布局、四引擎语音转写、AI 智能审校重排、开放 API 接口、水平对齐五处像素同步、VideoToolbox 硬件烧录与 Ed25519 安全远端更新。免费开源（MIT）。" />
+  <meta name="color-scheme" content="dark" />
   <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <script>
+    /* Deterministic @2x Monochrome Pixel Film-Grain (256x256 rendered at 128x128 over the living fluid color mesh) */
+    (function () {
+      try {
+        var side = 256;
+        var canvas = document.createElement('canvas');
+        canvas.width = side;
+        canvas.height = side;
+        var ctx = canvas.getContext('2d');
+        if (!ctx) return;
+        var img = ctx.createImageData(side, side);
+        var data = img.data;
+        var seed = 0x42494c4e;
+        for (var i = 0; i < data.length; i += 4) {
+          seed |= 0;
+          seed = (seed + 0x6d2b79f5) | 0;
+          var t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          var v = ((t ^ (t >>> 14)) >>> 24) & 255;
+          data[i] = v;
+          data[i + 1] = v;
+          data[i + 2] = v;
+          data[i + 3] = 255;
+        }
+        ctx.putImageData(img, 0, 0);
+        document.documentElement.style.setProperty('--grain-url', 'url("' + canvas.toDataURL('image/png') + '")');
+      } catch (_) {}
+    })();
+  </script>
   <style>
     :root {
-      --bg-deep: #15120f;
-      --bg-elev: #1e1915;
-      --bg-card: rgba(34, 28, 23, 0.78);
-      --bg-card-hover: rgba(44, 36, 29, 0.92);
-      --border: rgba(240, 214, 174, 0.12);
-      --border-strong: rgba(240, 194, 122, 0.28);
-      --text: #f3ece2;
-      --text-dim: #b9aa96;
-      --text-mute: #887968;
-      --gold: #f6c95e;
-      --gold-deep: #c98a2c;
-      --gold-soft: rgba(246, 201, 94, 0.13);
-      --teal: #5cb5ad;
-      --teal-soft: rgba(92, 181, 173, 0.14);
-      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      --grain-url: none;
+      --glass-surface: rgba(20, 17, 15, 0.50);
+      --glass-window: rgba(18, 15, 13, 0.64);
+      --rim-top: rgba(255, 240, 212, 0.19);
+      --rim-inner: rgba(255, 255, 255, 0.07);
+      --ring-outer: rgba(0, 0, 0, 0.50);
+
+      --text-primary: #f7f3ec;
+      --text-secondary: rgba(247, 243, 236, 0.80);
+      --text-tertiary: rgba(247, 243, 236, 0.62);
+
+      --gold: #f6ce69;
+      --gold-warm: #e4a13b;
+      --gold-deep: #c47e1c;
+      --gold-soft: rgba(246, 206, 105, 0.14);
+      --teal: #5ec4b8;
+      --teal-soft: rgba(94, 196, 184, 0.14);
+
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
       --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-      --radius: 18px;
+      --spring: cubic-bezier(0.22, 1, 0.36, 1);
+      --radius: 20px;
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
 
     html {
       scroll-behavior: smooth;
-      background: var(--bg-deep);
-      color: var(--text);
+      background-color: #100d0b;
+      color: var(--text-primary);
       font-family: var(--font-sans);
       -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      text-rendering: optimizeLegibility;
     }
 
     body {
       min-height: 100vh;
+      position: relative;
       overflow-x: hidden;
       line-height: 1.65;
-      background:
-        radial-gradient(900px 540px at 14% -8%, rgba(201, 138, 44, 0.18), transparent 60%),
-        radial-gradient(760px 480px at 88% 6%, rgba(92, 181, 173, 0.11), transparent 58%),
-        var(--bg-deep);
+      background-color: #100d0b;
     }
 
     [data-lang="en"] .zh-only { display: none !important; }
     [data-lang="zh"] .en-only { display: none !important; }
 
-    a { color: var(--gold); text-decoration: none; }
-    a:hover { opacity: 0.88; }
+    a { color: var(--gold); text-decoration: none; transition: color 0.18s ease, opacity 0.18s ease; }
+    a:hover { color: #ffe094; }
+
+    /* ==========================================================================
+       1. LIVING FLUID COLOR MESH CANVAS + @2X FILM-GRAIN (LYRIS-INSPIRED)
+       ========================================================================== */
+    .ambient-stage {
+      position: fixed;
+      inset: 0;
+      z-index: 0;
+      pointer-events: none;
+      isolation: isolate;
+      overflow: hidden;
+      background: #0f0c0a;
+    }
+
+    #fluidMesh {
+      position: absolute;
+      inset: -4%;
+      width: 108%;
+      height: 108%;
+      display: block;
+      transform: translateZ(0);
+    }
+
+      .backdrop-grain {
+      position: absolute;
+      inset: 0;
+      background-image: var(--grain-url);
+      background-repeat: repeat;
+      background-size: 128px 128px;
+      image-rendering: pixelated;
+      mix-blend-mode: overlay;
+      opacity: 0.115;
+    }
+
+    .page-shell {
+      position: relative;
+      z-index: 2;
+    }
 
     .wrap {
-      max-width: 1160px;
       width: 100%;
+      max-width: 1140px;
       margin: 0 auto;
-      padding: 0 24px;
+      padding: 0 28px;
     }
-    main, section, .card, .strip-card, .tbl-wrap, .codebox { min-width: 0; max-width: 100%; }
 
-    /* Nav */
-    .nav {
+    main, section, .frosted-card, .hud-window, .tbl-wrap, .codebox { min-width: 0; max-width: 100%; }
+
+    /* Translucent Frosted Glass Surface with Specular Rim + Pointer Spotlight */
+    .frosted-card,
+    .hud-window {
+      position: relative;
+      isolation: isolate;
+      background: var(--glass-surface);
+      backdrop-filter: blur(16px) saturate(145%);
+      -webkit-backdrop-filter: blur(16px) saturate(145%);
+      border: 1px solid var(--ring-outer);
+      box-shadow:
+        inset 0 1px 0 var(--rim-top),
+        inset 0 0 0 0.5px var(--rim-inner),
+        0 24px 60px rgba(0, 0, 0, 0.42),
+        0 4px 16px rgba(0, 0, 0, 0.22);
+      overflow: hidden;
+      contain: layout style paint;
+    }
+
+    .frosted-card::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 1;
+      opacity: 0;
+      transition: opacity 0.28s ease;
+      background: radial-gradient(
+        340px circle at var(--mx, 50%) var(--my, 50%),
+        rgba(246, 206, 105, 0.15),
+        rgba(94, 196, 184, 0.05) 45%,
+        transparent 72%
+      );
+    }
+
+    .frosted-card:hover::before { opacity: 1; }
+
+    .frosted-card::after,
+    .hud-window::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border-radius: inherit;
+      pointer-events: none;
+      z-index: 1;
+      background-image: var(--grain-url);
+      background-repeat: repeat;
+      background-size: 128px 128px;
+      image-rendering: pixelated;
+      opacity: 0.04;
+    }
+
+    .frosted-card > *,
+    .hud-window > * {
+      position: relative;
+      z-index: 2;
+    }
+
+    /* ==========================================================================
+       2. TOP MACOS TRANSLUCENT BAR + LIVE TIMECODE CAPSULE + PALETTE SWITCHER
+       ========================================================================== */
+    .top-bar {
       position: sticky;
       top: 0;
-      z-index: 40;
-      backdrop-filter: blur(18px);
-      -webkit-backdrop-filter: blur(18px);
-      background: rgba(21, 18, 15, 0.76);
-      border-bottom: 1px solid var(--border);
+      z-index: 60;
+      height: 52px;
+      background: rgba(14, 11, 9, 0.54);
+      backdrop-filter: blur(26px) saturate(160%);
+      -webkit-backdrop-filter: blur(26px) saturate(160%);
+      border-bottom: 1px solid rgba(255, 240, 212, 0.09);
     }
-    .nav-in {
-      height: 62px;
+
+    .top-bar-in {
+      height: 52px;
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 16px;
+      gap: 12px;
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 20px;
     }
+
+    .bar-left, .bar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+
     .brand {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
-      color: var(--text);
-      font-weight: 600;
-      font-size: 15px;
+      gap: 9px;
+      color: var(--text-primary);
+      font-weight: 680;
+      font-size: 14.5px;
       letter-spacing: -0.01em;
+      padding: 4px 8px 4px 4px;
+      border-radius: 9px;
+      flex-shrink: 0;
     }
+    .brand:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
     .brand img {
-      width: 28px;
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      box-shadow: 0 0 0 0.5px rgba(255, 255, 255, 0.24), 0 3px 10px rgba(0, 0, 0, 0.35);
+    }
+    .brand-ver {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 560;
+      color: var(--gold);
+      padding: 1.5px 7px;
+      border-radius: 999px;
+      background: var(--gold-soft);
+      border: 0.5px solid rgba(246, 206, 105, 0.28);
+    }
+
+    /* Live Timecode & Active Cue Capsule */
+    .live-tc-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
       height: 28px;
-      border-radius: 7px;
-      box-shadow: 0 2px 10px rgba(0,0,0,0.4);
+      padding: 0 11px 0 9px;
+      border-radius: 999px;
+      background: rgba(24, 19, 15, 0.78);
+      border: 1px solid rgba(246, 206, 105, 0.28);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 4px 14px rgba(0, 0, 0, 0.28);
+      cursor: pointer;
+      max-width: 340px;
+      overflow: hidden;
+      transition: border-color 0.2s ease, transform 0.2s var(--spring);
     }
-    .brand small {
-      color: var(--text-mute);
-      font-weight: 400;
-      font-size: 12px;
-      margin-left: 2px;
+    .live-tc-pill:hover { border-color: rgba(246, 206, 105, 0.55); transform: translateY(-0.5px); }
+    .rec-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--teal);
+      box-shadow: 0 0 8px rgba(94, 196, 184, 0.8);
+      flex-shrink: 0;
+      animation: pulseDot 2s ease-in-out infinite;
     }
-    .nav-links {
-      display: flex;
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.84); }
+    }
+    .tc-readout {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--gold);
+      flex-shrink: 0;
+    }
+    .tc-cue-text {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    /* Flowing Ambient Palette Switcher (Lyris-Inspired) */
+    .skin-pill-group {
+      display: inline-flex;
       align-items: center;
-      gap: 22px;
-      font-size: 13.5px;
+      gap: 2px;
+      padding: 2.5px 3px 2.5px 8px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.13);
     }
-    .nav-links a { color: var(--text-dim); transition: color .18s; }
-    .nav-links a:hover { color: var(--text); }
-    .nav-actions {
-      display: flex;
+    .skin-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-tertiary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 560;
+      padding: 3.5px 9px;
+      border-radius: 999px;
+      cursor: pointer;
+      display: inline-flex;
       align-items: center;
-      gap: 10px;
+      gap: 5px;
+      transition: all 0.22s var(--spring);
+      white-space: nowrap;
     }
+    .skin-btn:hover { color: var(--text-primary); }
+    .skin-btn.active {
+      background: linear-gradient(180deg, rgba(246, 206, 105, 0.25), rgba(215, 152, 54, 0.18));
+      color: #fff;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.26);
+    }
+    .skin-dot { width: 7px; height: 7px; border-radius: 50%; }
+
     .lang-btn {
-      background: rgba(243, 236, 226, 0.06);
-      border: 1px solid var(--border);
-      color: var(--text-dim);
+      appearance: none;
+      background: rgba(255, 255, 255, 0.07);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      color: var(--text-secondary);
       padding: 5px 10px;
       border-radius: 999px;
-      font-size: 12px;
+      font-size: 11.5px;
+      font-weight: 560;
       cursor: pointer;
+      transition: all 0.18s ease;
     }
-    .lang-btn:hover { color: var(--text); border-color: var(--border-strong); }
+    .lang-btn:hover { color: #fff; border-color: rgba(246, 206, 105, 0.45); }
 
     .btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 8px;
-      padding: 11px 20px;
+      padding: 11px 22px;
       border-radius: 999px;
       font-size: 14px;
-      font-weight: 500;
+      font-weight: 600;
       border: 1px solid transparent;
       cursor: pointer;
-      transition: transform .16s ease, box-shadow .16s ease, background .16s ease;
+      transition: transform 0.2s var(--spring), box-shadow 0.2s ease, background 0.2s ease;
     }
-    .btn:hover { transform: translateY(-1px); opacity: 1; }
+    .btn:hover { transform: translateY(-1.5px); }
     .btn-primary {
-      background: linear-gradient(180deg, #f2c057 0%, #c98a2c 100%);
-      color: #1c1610;
-      box-shadow: 0 8px 26px rgba(201, 138, 44, 0.28);
+      background: linear-gradient(180deg, #f8d274 0%, #d3902d 100%);
+      color: #1a130b;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.48), 0 10px 28px rgba(211, 144, 45, 0.34);
     }
+    .btn-primary:hover { color: #140e08; box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.55), 0 14px 36px rgba(246, 206, 105, 0.42); }
     .btn-secondary {
-      background: rgba(243, 236, 226, 0.07);
-      color: var(--text);
-      border-color: var(--border);
+      background: rgba(255, 255, 255, 0.07);
+      color: var(--text-primary);
+      border-color: rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(12px);
     }
-    .btn-secondary:hover { border-color: var(--border-strong); background: rgba(243, 236, 226, 0.11); }
-    .btn-sm { padding: 7px 14px; font-size: 13px; }
+    .btn-secondary:hover { color: #fff; border-color: rgba(246, 206, 105, 0.42); background: rgba(255, 255, 255, 0.12); }
+    .btn-sm { padding: 6px 14px; font-size: 12.5px; }
 
-    /* Hero */
+    /* ==========================================================================
+       3. HERO SECTION + INTERACTIVE MACOS HUD STAGE
+       ========================================================================== */
     .hero {
-      padding: 68px 0 48px;
+      padding: 66px 0 42px;
       text-align: center;
     }
-    .pill-tag {
+
+    .hero-eyebrow {
       display: inline-flex;
       align-items: center;
       gap: 8px;
-      padding: 5px 13px;
+      padding: 5px 14px;
       border-radius: 999px;
-      font-size: 12.5px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.06em;
       color: var(--gold);
-      background: var(--gold-soft);
-      border: 1px solid rgba(246, 201, 94, 0.25);
+      background: rgba(246, 206, 105, 0.11);
+      border: 0.5px solid rgba(246, 206, 105, 0.30);
       margin-bottom: 20px;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
     }
-    .pill-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--teal);
-    }
+
     h1 {
-      font-size: clamp(32px, 5vw, 54px);
-      line-height: 1.16;
-      letter-spacing: -0.025em;
-      font-weight: 700;
-      max-width: 820px;
+      font-size: clamp(34px, 5.2vw, 56px);
+      line-height: 1.14;
+      letter-spacing: -0.028em;
+      font-weight: 760;
+      max-width: 860px;
       margin: 0 auto 18px;
     }
-    .accent {
-      background: linear-gradient(95deg, #f8d47b 0%, #e49c3d 100%);
+
+    .gold-gradient {
+      background: linear-gradient(96deg, #ffe59e 0%, #f6c95e 42%, #e39632 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
+
     .hero-sub {
-      color: var(--text-dim);
-      font-size: clamp(15px, 1.8vw, 18px);
-      max-width: 680px;
+      color: var(--text-secondary);
+      font-size: clamp(15.5px, 1.85vw, 18.5px);
+      max-width: 760px;
       margin: 0 auto 28px;
     }
+
     .hero-cta {
       display: flex;
       flex-wrap: wrap;
@@ -199,81 +431,455 @@
       gap: 12px;
       margin-bottom: 14px;
     }
+
     .hero-meta {
-      font-size: 12.5px;
-      color: var(--text-mute);
+      font-size: 12px;
+      color: var(--text-tertiary);
       font-family: var(--font-mono);
       margin-bottom: 36px;
     }
 
-    /* Interactive Dark/Light Studio Preview */
-    .stage-wrap {
-      position: relative;
-      max-width: 1080px;
+    /* macOS HUD Window Showcase */
+    .hud-stage-wrap {
+      max-width: 1060px;
       margin: 0 auto;
     }
-    .stage-switch {
-      display: inline-flex;
-      gap: 4px;
-      padding: 4px;
-      border-radius: 999px;
-      background: rgba(34, 28, 23, 0.85);
-      border: 1px solid var(--border);
-      margin-bottom: 16px;
+
+    .hud-window {
+      border-radius: 18px;
+      background: var(--glass-window);
     }
-    .stage-switch button {
+
+    .hud-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 11px 16px;
+      background: rgba(12, 10, 9, 0.56);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    .traffic-lights {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      flex-shrink: 0;
+    }
+    .tl-dot { width: 11px; height: 11px; border-radius: 50%; }
+    .tl-close { background: #ff5f57; }
+    .tl-min { background: #febc2e; }
+    .tl-max { background: #28c840; }
+
+    /* Sliding Optical Lens HUD Tabs */
+    .hud-tabs {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.11);
+    }
+    .hud-tab-lens {
+      position: absolute;
+      top: 3px;
+      left: 3px;
+      height: calc(100% - 6px);
+      border-radius: 8px;
+      background: linear-gradient(180deg, rgba(246, 206, 105, 0.28), rgba(215, 152, 54, 0.18));
+      border: 0.8px solid rgba(246, 206, 105, 0.48);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.30), 0 4px 12px rgba(246, 206, 105, 0.22);
+      transition: transform 0.36s var(--spring), width 0.36s var(--spring);
+      pointer-events: none;
+      z-index: 0;
+    }
+    .hud-tab {
+      position: relative;
+      z-index: 1;
+      appearance: none;
+      border: 0;
       background: transparent;
-      border: none;
-      color: var(--text-dim);
-      padding: 6px 14px;
-      border-radius: 999px;
+      color: var(--text-secondary);
+      font-family: inherit;
       font-size: 12.5px;
+      font-weight: 560;
+      padding: 6px 13px;
+      border-radius: 8px;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.2s ease;
+    }
+    .hud-tab.active { color: #fff; font-weight: 640; }
+
+    .hud-zoom-btn {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(255, 255, 255, 0.07);
+      border: 0.5px solid rgba(255, 255, 255, 0.15);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 560;
+      padding: 5px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+      transition: all 0.18s ease;
+    }
+    .hud-zoom-btn:hover { color: #fff; border-color: rgba(246, 206, 105, 0.5); }
+
+    /* Live Interactive Studio Playground inside HUD */
+    .studio-playground {
+      padding: 16px;
+      text-align: left;
+      background: linear-gradient(180deg, rgba(20, 18, 17, 0.92), rgba(14, 12, 11, 0.96));
+    }
+
+    .pg-monitor {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 7.8;
+      border-radius: 12px;
+      overflow: hidden;
+      background:
+        radial-gradient(62% 72% at 68% 36%, rgba(232, 154, 62, 0.34), transparent 64%),
+        radial-gradient(50% 65% at 24% 68%, rgba(62, 152, 146, 0.24), transparent 62%),
+        linear-gradient(145deg, #1b1714 0%, #0e0d11 60%, #17141a 100%);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      margin-bottom: 12px;
+    }
+
+    /* Subtle animated cinema light sweep inside monitor */
+    .pg-cinema-glow {
+      position: absolute;
+      inset: -20%;
+      background: radial-gradient(circle at 60% 42%, rgba(246, 201, 94, 0.22), transparent 52%);
+      animation: cinemaBreathe 8s ease-in-out infinite alternate;
+      pointer-events: none;
+    }
+    @keyframes cinemaBreathe {
+      0% { transform: translate(-4%, -2%) scale(1); opacity: 0.72; }
+      100% { transform: translate(5%, 3%) scale(1.12); opacity: 1; }
+    }
+
+    .pg-safe-zone {
+      position: absolute;
+      inset: 8% 6%;
+      border: 1px dashed rgba(94, 196, 184, 0.55);
+      border-radius: 4px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.22s ease;
+    }
+    .pg-safe-zone.show { opacity: 1; }
+    .pg-safe-zone::after {
+      content: "TITLE SAFE 90%";
+      position: absolute;
+      top: 6px;
+      right: 8px;
+      font-family: var(--font-mono);
+      font-size: 9.5px;
+      color: var(--teal);
+    }
+
+    .pg-monitor-hud {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      right: 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: rgba(246, 241, 233, 0.72);
+      pointer-events: none;
+    }
+    .pg-badge-live {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      background: rgba(12, 11, 14, 0.65);
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+    }
+
+    .pg-subtitle-stage {
+      position: absolute;
+      left: 7%;
+      right: 7%;
+      bottom: 11%;
+      display: flex;
+      flex-direction: column;
+      pointer-events: none;
+      transition: align-items 0.2s ease;
+    }
+    .pg-subtitle-box {
+      display: inline-flex;
+      flex-direction: column;
+      gap: 4px;
+      max-width: 92%;
+      padding: 7px 14px;
+      border-radius: 8px;
+      background: transparent;
+      transition: transform 0.22s var(--spring), background 0.22s ease, text-align 0.2s ease;
+    }
+    .pg-subtitle-box.has-plate {
+      background: rgba(10, 9, 12, 0.66);
+      backdrop-filter: blur(8px);
+      border: 0.5px solid rgba(255, 255, 255, 0.10);
+    }
+    .pg-sub-zh {
+      font-size: clamp(16px, 2.35vw, 26px);
+      font-weight: 700;
+      color: #f6ce69;
+      text-shadow: 0 2px 12px rgba(0, 0, 0, 0.85), 0 1px 2px rgba(0, 0, 0, 0.95);
+      letter-spacing: 0.01em;
+      line-height: 1.25;
+    }
+    .pg-sub-en {
+      font-size: clamp(11.5px, 1.35vw, 15px);
+      font-weight: 500;
+      color: #f5f2eb;
+      text-shadow: 0 1.5px 8px rgba(0, 0, 0, 0.85);
+      line-height: 1.3;
+    }
+
+    /* Interactive Controls Strip (Alignment + X Offset + Backdrop + Safe Zone + Play) */
+    .pg-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      background: rgba(255, 255, 255, 0.04);
+      border: 0.5px solid rgba(255, 255, 255, 0.09);
+      margin-bottom: 12px;
+    }
+    .pg-ctrl-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .pg-ctrl-label {
+      font-size: 11.5px;
+      color: var(--text-tertiary);
+      margin-right: 2px;
+    }
+    .pg-btn {
+      appearance: none;
+      border: 0.5px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 560;
+      padding: 4.5px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      transition: all 0.16s ease;
+    }
+    .pg-btn:hover { color: #fff; border-color: rgba(246, 206, 105, 0.45); }
+    .pg-btn.active {
+      background: linear-gradient(180deg, rgba(246, 206, 105, 0.28), rgba(215, 152, 54, 0.20));
+      border-color: rgba(246, 206, 105, 0.65);
+      color: #ffe8ad;
+    }
+    .pg-slider {
+      accent-color: var(--gold);
+      width: 118px;
       cursor: pointer;
     }
-    .stage-switch button.active {
-      background: var(--gold-soft);
+    .pg-px-val {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
       color: var(--gold);
+      min-width: 58px;
     }
-    .stage-frame {
-      border-radius: 16px;
+
+    /* Animated Waveform + Interactive Cue Timeline */
+    .pg-timeline {
+      position: relative;
+      border-radius: 11px;
+      padding: 10px 10px 12px;
+      background: rgba(10, 9, 8, 0.72);
+      border: 0.5px solid rgba(255, 255, 255, 0.08);
       overflow: hidden;
-      border: 1px solid var(--border-strong);
-      background: #1b1713;
-      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
     }
-    .stage-frame img {
+    .pg-wave-row {
+      display: flex;
+      align-items: flex-end;
+      gap: 2.5px;
+      height: 36px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .pg-wave-bar {
+      flex: 1;
+      border-radius: 2px;
+      background: rgba(246, 241, 233, 0.20);
+      transition: background 0.15s ease;
+    }
+    .pg-wave-bar.passed {
+      background: linear-gradient(180deg, #f8d274, #c98a2c);
+    }
+    .pg-playhead {
+      position: absolute;
+      top: 0;
+      bottom: 0;
+      width: 1.5px;
+      background: var(--gold);
+      box-shadow: 0 0 10px rgba(246, 206, 105, 0.85);
+      pointer-events: none;
+      left: 0%;
+    }
+    .pg-playhead::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: -4.5px;
+      border-left: 5px solid transparent;
+      border-right: 5px solid transparent;
+      border-top: 7px solid var(--gold);
+    }
+    .pg-cue-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 7px;
+    }
+    .pg-cue-chip {
+      appearance: none;
+      text-align: left;
+      padding: 7px 9px;
+      border-radius: 8px;
+      background: rgba(255, 255, 255, 0.045);
+      border: 0.8px solid rgba(255, 255, 255, 0.09);
+      cursor: pointer;
+      transition: all 0.2s var(--spring);
+    }
+    .pg-cue-chip:hover { border-color: rgba(246, 206, 105, 0.45); background: rgba(255, 255, 255, 0.075); }
+    .pg-cue-chip.active {
+      background: rgba(246, 206, 105, 0.14);
+      border-color: rgba(246, 206, 105, 0.72);
+      box-shadow: 0 4px 14px rgba(246, 206, 105, 0.14);
+    }
+    .pg-cue-chip .c-num {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      color: var(--gold);
+      display: block;
+      margin-bottom: 2px;
+    }
+    .pg-cue-chip .c-txt {
+      font-size: 11.5px;
+      color: var(--text-primary);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      display: block;
+    }
+
+    /* Static Screenshot View inside HUD */
+    .hud-shot-pane {
+      display: none;
+      cursor: zoom-in;
+      background: #141210;
+    }
+    .hud-shot-pane.active { display: block; }
+    .hud-shot-pane img {
       width: 100%;
       height: auto;
       display: block;
     }
-    .stage-frame img.hidden { display: none; }
+    .studio-playground.hidden { display: none; }
 
-    /* Sections */
-    section.block {
-      padding: 64px 0;
+    /* Signature Deep Espresso + Liquid-Gold Bottom Dock Mirror inside HUD */
+    .hud-dock-bar {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 44px;
+      background: rgba(20, 18, 22, 0.78);
+      border-top: 1px solid rgba(246, 206, 105, 0.22);
+      font-size: 11.5px;
+      color: rgba(247, 243, 236, 0.70);
     }
-    .sec-head {
-      margin-bottom: 32px;
+    .hud-dock-track {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.34);
+      border: 0.8px solid rgba(255, 255, 255, 0.14);
     }
+    .hud-dock-pill {
+      padding: 4px 13px;
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .hud-dock-pill.active {
+      background: linear-gradient(135deg, rgba(246, 206, 105, 0.32), rgba(215, 152, 54, 0.22), rgba(255, 255, 255, 0.08));
+      border: 0.8px solid rgba(246, 206, 105, 0.62);
+      color: #fff;
+      font-weight: 640;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.36), 0 3px 10px rgba(246, 206, 105, 0.24);
+    }
+
+    .stage-caption {
+      margin-top: 14px;
+      font-size: 13px;
+      color: var(--text-tertiary);
+    }
+
+    /* ==========================================================================
+       4. SCROLL REVEAL + SECTIONS + INTERACTIVE POLISH COMPARE
+       ========================================================================== */
+    .reveal {
+      opacity: 0;
+      transform: translateY(20px);
+      transition: opacity 0.65s var(--spring), transform 0.65s var(--spring);
+    }
+    .reveal.is-visible {
+      opacity: 1;
+      transform: translateY(0);
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .reveal { opacity: 1; transform: none; transition: none; }
+      .pg-cinema-glow, .rec-dot { animation: none; }
+    }
+
+    section.block { padding: 72px 0; }
+    .sec-head { margin-bottom: 34px; }
     .sec-eyebrow {
-      font-size: 12px;
-      letter-spacing: 0.08em;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      letter-spacing: 0.1em;
       text-transform: uppercase;
       color: var(--gold);
       margin-bottom: 8px;
     }
     h2 {
-      font-size: clamp(24px, 3vw, 34px);
-      letter-spacing: -0.02em;
+      font-size: clamp(25px, 3.2vw, 36px);
+      letter-spacing: -0.024em;
+      font-weight: 720;
       margin-bottom: 10px;
     }
     .sec-desc {
-      color: var(--text-dim);
-      max-width: 640px;
-      font-size: 15px;
+      color: var(--text-secondary);
+      max-width: 660px;
+      font-size: 15.5px;
     }
 
-    /* Feature Grid */
     .grid-3 {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -284,37 +890,123 @@
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 18px;
     }
-    .card {
-      background: var(--bg-card);
-      border: 1px solid var(--border);
+
+    .feature-card {
       border-radius: var(--radius);
-      padding: 22px;
-      transition: border-color .18s, transform .18s;
+      padding: 24px;
+      transition: transform 0.25s var(--spring), border-color 0.25s ease;
     }
-    .card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
-    .card-kicker {
+    .feature-card:hover { transform: translateY(-3px); }
+    .card-num {
       display: inline-block;
-      font-size: 11.5px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
       color: var(--gold);
       background: var(--gold-soft);
+      border: 0.5px solid rgba(246, 206, 105, 0.28);
       padding: 3px 9px;
       border-radius: 999px;
-      margin-bottom: 12px;
+      margin-bottom: 14px;
     }
-    .card h3 {
-      font-size: 17px;
-      margin-bottom: 8px;
-      letter-spacing: -0.01em;
+    .feature-card h3 {
+      font-size: 17.5px;
+      font-weight: 660;
+      margin-bottom: 9px;
+      letter-spacing: -0.012em;
     }
-    .card p {
+    .feature-card p {
       font-size: 14px;
-      color: var(--text-dim);
+      color: var(--text-secondary);
+      line-height: 1.68;
     }
 
-    /* Burn-in alignment strip */
+    /* Interactive AI Contextual Polish Before / After Showcase */
+    .polish-card {
+      border-radius: var(--radius);
+      padding: 24px;
+      margin-top: 22px;
+    }
+    .polish-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .polish-toggle {
+      display: inline-flex;
+      gap: 4px;
+      padding: 3.5px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 0.5px solid rgba(255, 255, 255, 0.12);
+    }
+    .polish-toggle button {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 560;
+      padding: 5.5px 14px;
+      border-radius: 999px;
+      cursor: pointer;
+      transition: all 0.22s var(--spring);
+    }
+    .polish-toggle button.active {
+      background: linear-gradient(180deg, #f6ce69, #d79836);
+      color: #1b140c;
+      font-weight: 660;
+    }
+    .polish-rows {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }
+    .polish-cue {
+      padding: 14px 16px;
+      border-radius: 13px;
+      background: rgba(12, 10, 9, 0.58);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      transition: border-color 0.28s ease, background 0.28s ease;
+    }
+    .polish-cue.is-polished {
+      border-color: rgba(94, 196, 184, 0.36);
+      background: rgba(20, 28, 27, 0.45);
+    }
+    .polish-tc {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-tertiary);
+      margin-bottom: 6px;
+    }
+    .polish-tag {
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 10.5px;
+      font-family: var(--font-sans);
+    }
+    .polish-tag.warn { background: rgba(242, 140, 133, 0.16); color: #f59c96; }
+    .polish-tag.ok { background: rgba(94, 196, 184, 0.16); color: #7ce0d5; }
+    .polish-zh {
+      font-size: 15.5px;
+      font-weight: 650;
+      color: var(--gold);
+      margin-bottom: 4px;
+    }
+    .polish-en {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+    }
+
+    /* Strip & Table */
     .strip-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 20px;
       margin-bottom: 20px;
@@ -322,84 +1014,89 @@
     .strip-card img {
       width: 100%;
       height: auto;
-      border-radius: 10px;
+      border-radius: 12px;
       display: block;
       margin-bottom: 12px;
+      cursor: zoom-in;
     }
-    .strip-cap {
-      font-size: 13px;
-      color: var(--text-dim);
-    }
+    .strip-cap { font-size: 13.5px; color: var(--text-secondary); }
 
-    /* Table */
     .tbl-wrap {
       overflow-x: auto;
-      background: var(--bg-card);
-      border: 1px solid var(--border);
       border-radius: var(--radius);
     }
-    table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 14px;
-    }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
     th, td {
       text-align: left;
-      padding: 14px 18px;
-      border-bottom: 1px solid var(--border);
+      padding: 15px 20px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
-    th {
-      color: var(--text-mute);
-      font-weight: 500;
-      font-size: 12.5px;
-    }
+    th { color: var(--text-tertiary); font-weight: 560; font-size: 12.5px; }
     tr:last-child td { border-bottom: none; }
 
-    /* Code box */
     .codebox {
       position: relative;
-      background: #120f0c;
-      border: 1px solid var(--border);
+      background: rgba(10, 9, 8, 0.72);
+      border: 1px solid rgba(255, 255, 255, 0.10);
       border-radius: 12px;
       padding: 14px 16px;
       font-family: var(--font-mono);
       font-size: 12.5px;
-      color: #e8dcc8;
+      color: #f0e4d0;
       overflow-x: auto;
-      margin-top: 10px;
+      margin-top: 12px;
     }
     .copy-btn {
       position: absolute;
       top: 10px;
       right: 10px;
-      background: rgba(246, 201, 94, 0.14);
-      border: 1px solid rgba(246, 201, 94, 0.25);
+      background: rgba(246, 206, 105, 0.16);
+      border: 0.5px solid rgba(246, 206, 105, 0.34);
       color: var(--gold);
       font-size: 11.5px;
       padding: 4px 10px;
       border-radius: 8px;
       cursor: pointer;
     }
+    .copy-btn:hover { background: rgba(246, 206, 105, 0.28); }
 
-    .badge-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 12px;
-    }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
     .badge {
-      font-size: 12px;
+      font-size: 11.5px;
       color: var(--teal);
       background: var(--teal-soft);
+      border: 0.5px solid rgba(94, 196, 184, 0.28);
       padding: 4px 10px;
       border-radius: 999px;
       font-family: var(--font-mono);
     }
 
+    /* 2K Lightbox */
+    .lightbox {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 28px;
+      background: rgba(8, 7, 7, 0.86);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      cursor: zoom-out;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox img {
+      max-width: min(1400px, 94vw);
+      max-height: 88vh;
+      border-radius: 14px;
+      box-shadow: 0 32px 96px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(255, 255, 255, 0.14);
+    }
+
     footer {
-      border-top: 1px solid var(--border);
-      padding: 36px 0 48px;
-      color: var(--text-mute);
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      padding: 36px 0 52px;
+      color: var(--text-tertiary);
       font-size: 13px;
     }
     .foot-in {
@@ -409,244 +1106,792 @@
       align-items: center;
       gap: 14px;
     }
-    .foot-links {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 18px;
-    }
-    .foot-links a { color: var(--text-dim); }
+    .foot-links { display: flex; flex-wrap: wrap; gap: 18px; }
+    .foot-links a { color: var(--text-secondary); }
 
-    @media (max-width: 900px) {
+    @media (max-width: 960px) {
       .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .nav-links { display: none; }
+      .live-tc-pill, .skin-pill-group { display: none; }
+      .pg-cue-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
-    @media (max-width: 640px) {
+    @media (max-width: 680px) {
       .wrap { padding: 0 16px; }
-      .grid-3, .grid-2 { grid-template-columns: 1fr; }
-      .hero { padding: 40px 0 32px; }
-      h1 { font-size: 28px; }
-      .pill-tag { font-size: 11.5px; }
-      .nav-actions .btn-sm { padding: 6px 11px; font-size: 12px; }
-      .brand small { display: none; }
-      section.block { padding: 44px 0; }
+      .grid-3, .grid-2, .polish-rows { grid-template-columns: 1fr; }
+      .hero { padding: 44px 0 32px; }
+      .hud-header { flex-wrap: wrap; justify-content: center; }
+      .traffic-lights { display: none; }
+      .pg-monitor { aspect-ratio: 16 / 10; }
+      section.block { padding: 48px 0; }
       .codebox code { word-break: break-all; }
     }
   </style>
 </head>
 <body>
-  <header class="nav">
-    <div class="wrap nav-in">
-      <a class="brand" href="#">
-        <img src="./assets/app-icon.png" alt="Biline icon" />
-        <span>Biline · 字轨</span>
-        <small id="nav-ver">v0.1.0</small>
-      </a>
-      <nav class="nav-links">
-        <a href="#features"><span class="zh-only">核心特性</span><span class="en-only">Features</span></a>
-        <a href="#burn"><span class="zh-only">对齐与烧录</span><span class="en-only">Sync &amp; Burn-in</span></a>
-        <a href="#updater"><span class="zh-only">安全更新</span><span class="en-only">Auto-Update</span></a>
-        <a href="#install"><span class="zh-only">安装说明</span><span class="en-only">Install</span></a>
-      </nav>
-      <div class="nav-actions">
-        <button class="lang-btn" id="lang-toggle" type="button">EN / 中文</button>
-        <a class="btn btn-primary btn-sm" id="nav-dl" href="./Biline-latest.zip">
-          <span class="zh-only">直连下载</span><span class="en-only">Download</span>
-        </a>
-      </div>
-    </div>
-  </header>
+  <!-- 1. Living Fluid Cinema Color Mesh + Film Grain -->
+  <div class="ambient-stage" aria-hidden="true">
+    <canvas id="fluidMesh" width="180" height="112"></canvas>
+    <div class="backdrop-grain"></div>
+  </div>
 
-  <main>
-    <section class="hero wrap">
-      <div class="pill-tag">
-        <span class="pill-dot"></span>
-        <span class="zh-only">Apple Silicon 原生 · macOS 14+ · MIT 免费开源</span>
-        <span class="en-only">Native Apple Silicon · macOS 14+ · MIT Open Source</span>
-      </div>
-      <h1>
-        <span class="zh-only">给 Mac 创作者的<span class="accent">达芬奇式</span>双语字幕工作台</span>
-        <span class="en-only">A <span class="accent">DaVinci-Style</span> Native Bilingual Subtitle Workbench for Mac</span>
-      </h1>
-      <p class="hero-sub">
-        <span class="zh-only">语音转写、词库双语翻译、AI 上下文审校、水平位置五处像素同步与 Apple Silicon 硬件烧录一条龙。无订阅捆绑，自带 API Key 即开即用。</span>
-        <span class="en-only">Transcribe, translate with custom glossaries, polish context with AI, align with pixel-exact preview/burn-in parity, and export VideoToolbox masters—all native on Apple Silicon.</span>
-      </p>
-      <div class="hero-cta">
-        <a class="btn btn-primary" id="hero-dl" href="./Biline-latest.zip">
-          <span class="zh-only">官网直连下载（<span data-ver>v0.1.0</span>）</span>
-          <span class="en-only">Direct Download (<span data-ver>v0.1.0</span>)</span>
-        </a>
-        <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">
-          <span class="zh-only">GitHub Releases</span>
-          <span class="en-only">GitHub Releases</span>
-        </a>
-        <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline" target="_blank" rel="noopener">
-          <span class="zh-only">查看源码</span>
-          <span class="en-only">Source Code</span>
-        </a>
-      </div>
-      <div class="hero-meta" id="hero-meta">
-        macOS 14+ · arm64 · <span id="meta-size">Apple Silicon</span> · Ed25519 + SHA-256
-      </div>
+  <div class="page-shell">
+    <!-- 2. Translucent Top Bar with Live Timecode Capsule & Ambient Palette Switcher -->
+    <header class="top-bar">
+      <div class="top-bar-in">
+        <div class="bar-left">
+          <a class="brand" href="#">
+            <img src="./assets/app-icon.png" alt="Biline icon" />
+            <span>Biline · 字轨</span>
+            <span class="brand-ver" id="nav-ver">v0.1.1</span>
+          </a>
 
-      <div class="stage-wrap">
-        <div class="stage-switch" role="tablist" aria-label="Theme preview">
-          <button type="button" class="active" data-shot="dark"><span class="zh-only">深色剪辑室</span><span class="en-only">Dark Studio</span></button>
-          <button type="button" data-shot="light"><span class="zh-only">暖纸浅色</span><span class="en-only">Warm Paper</span></button>
+          <button type="button" class="live-tc-pill" id="top-tc-pill" title="点击跳转并控制实时双语监视器">
+            <span class="rec-dot"></span>
+            <span class="tc-readout" id="top-tc-time">00:04.10</span>
+            <span class="tc-cue-text" id="top-tc-cue">注意暗部边缘的暖色回光，它最像实拍。</span>
+          </button>
         </div>
-        <div class="stage-frame">
-          <img id="shot-dark" src="./assets/hero-dark.webp" alt="Biline Plan A Dark Studio Workspace" />
-          <img id="shot-light" class="hidden" src="./assets/hero-light.webp" alt="Biline Plan A Light Studio Workspace" />
+
+        <div class="bar-right">
+          <div class="skin-pill-group" role="group" aria-label="Ambient Palette">
+            <button type="button" class="skin-btn active" data-skin-pick="gold">
+              <span class="skin-dot" style="background:#f6ce69"></span>
+              <span class="zh-only">流金暗房</span><span class="en-only">Gold</span>
+            </button>
+            <button type="button" class="skin-btn" data-skin-pick="cinema">
+              <span class="skin-dot" style="background:#5ec4b8"></span>
+              <span class="zh-only">青金影棚</span><span class="en-only">Studio</span>
+            </button>
+            <button type="button" class="skin-btn" data-skin-pick="warm">
+              <span class="skin-dot" style="background:#e5855b"></span>
+              <span class="zh-only">暖胶片</span><span class="en-only">Film</span>
+            </button>
+          </div>
+
+          <button class="lang-btn" id="lang-toggle" type="button">EN / 中文</button>
+          <a class="btn btn-primary btn-sm" id="nav-dl" href="./Biline-latest.zip">
+            <span class="zh-only">直连下载</span><span class="en-only">Download</span>
+          </a>
         </div>
       </div>
-    </section>
+    </header>
 
-    <section class="block wrap" id="features">
-      <div class="sec-head">
-        <div class="sec-eyebrow">WORKBENCH</div>
-        <h2><span class="zh-only">为高频剪辑与双语审校打磨的六件事</span><span class="en-only">Six Details Built for Real Video Workflows</span></h2>
-        <p class="sec-desc"><span class="zh-only">零第三方 SwiftPM 依赖，基于 SwiftUI、AVFoundation、CoreText 与 VideoToolbox 原生编写。</span><span class="en-only">Zero third-party SwiftPM dependencies—built natively with SwiftUI, AVFoundation, CoreText, and VideoToolbox.</span></p>
-      </div>
-      <div class="grid-3">
-        <article class="card">
-          <span class="card-kicker">DaVinci Edit</span>
-          <h3><span class="zh-only">3.86× 大监视器与全宽声纹时间轴</span><span class="en-only">Unified Monitor &amp; Full-Width Timeline</span></h3>
-          <p><span class="zh-only">底部四页导航、可调 66%/34% 上下舞台、适应/特写/100%/200%/独立浮窗/影院放大（P），支持达芬奇常用键位与深浅外观同步。</span><span class="en-only">Resizable 66/34 stage, Fit/Close-up/100%/200%/detached floating preview/cinema zoom (P), and Resolve-friendly shortcuts.</span></p>
-        </article>
-        <article class="card">
-          <span class="card-kicker">4-Engine ASR</span>
-          <h3><span class="zh-only">云端与离线四引擎语音转写</span><span class="en-only">Four-Engine Speech Transcription</span></h3>
-          <p><span class="zh-only">支持 Gemini API、OpenAI API（词级对齐 + 片头缺口先本机试听再确认补听）、本机 Whisper Metal 与 Apple Speech 离线兜底。</span><span class="en-only">Gemini API, OpenAI API with word-level alignment &amp; intro-gap audition guard, local Whisper Metal, and Apple Speech.</span></p>
-        </article>
-        <article class="card">
-          <span class="card-kicker">AI Polish</span>
-          <h3><span class="zh-only">智能上下文审校与严格单行护航</span><span class="en-only">Contextual Polish &amp; Single-Line Guard</span></h3>
-          <p><span class="zh-only">边译边审 / 快速直译 / 仅审校已译三模式合一，锁定原始时间轴不漂移，按真实画幅像素测量防折行，内置 122 条基础影视/AI 术语。</span><span class="en-only">Reorders awkward literal translations across multi-cue context without shifting timecodes, backed by 122 built-in film/AI terms.</span></p>
-        </article>
-        <article class="card">
-          <span class="card-kicker">0 px Parity</span>
-          <h3><span class="zh-only">水平对齐与 X 偏移五处像素同步</span><span class="en-only">Five-Way Horizontal Alignment Sync</span></h3>
-          <p><span class="zh-only">左/中/右对齐与 −300 ~ +300 X 偏移在主监视器、独立浮窗、实际烧录 MP4、ASS 渲染与整片宽度预检五处保持一致，锚点越界精准拦截。</span><span class="en-only">Left/Center/Right + X offset stay pixel-synced across monitor, floating window, burned video, ASS, and preflight checks.</span></p>
-        </article>
-        <article class="card">
-          <span class="card-kicker">VideoToolbox</span>
-          <h3><span class="zh-only">达芬奇全兼容 Apple Silicon 硬烧</span><span class="en-only">DaVinci-Ready Hardware Burn-in</span></h3>
-          <p><span class="zh-only">支持 H.264、HEVC 与 ProRes 422 LT MOV 直进达芬奇；内建首帧与音轨试读、HDR/P3/10 位源片 SDR 确认门禁与无损音频直通选项。</span><span class="en-only">Hardware H.264, HEVC, and ProRes 422 LT MOV with first-frame probe and explicit HDR/P3/10-bit SDR confirmation gates.</span></p>
-        </article>
-        <article class="card">
-          <span class="card-kicker">Zero Telemetry</span>
-          <h3><span class="zh-only">本地优先、钥匙串与多窗防覆盖</span><span class="en-only">Local-First, Keychain &amp; Multi-Window</span></h3>
-          <p><span class="zh-only">API Key 仅存本机 macOS Keychain，工程与块缓存存本地 SQLite WAL（防重计费），多窗口并行编辑冲突时自动拦截不静默覆盖。</span><span class="en-only">Keys stay in macOS Keychain; chunk cache in local SQLite WAL prevents duplicate billing; cross-window edit conflicts never overwrite silently.</span></p>
-        </article>
-      </div>
-    </section>
+    <main>
+      <!-- 3. Hero + Live Interactive DaVinci-Style HUD Stage -->
+      <section class="hero wrap">
+        <div class="hero-eyebrow">
+          <span>NATIVE MACOS · APPLE SILICON · SWIFTUI + VIDEOTOOLBOX</span>
+        </div>
 
-    <section class="block wrap" id="burn">
-      <div class="sec-head">
-        <div class="sec-eyebrow">PIXEL PARITY &amp; DELIVERY</div>
-        <h2><span class="zh-only">所见即所得：实烧像素一致与三档交付预设</span><span class="en-only">What You Preview Is What You Burn</span></h2>
-        <p class="sec-desc"><span class="zh-only">主监视器、独立浮窗与 VideoToolbox 硬件烧录共用同一套 CoreText 渲染引擎。</span><span class="en-only">Main monitor, floating preview, and VideoToolbox burn-in share one CoreText renderer.</span></p>
-      </div>
-      <div class="strip-card">
-        <img src="./assets/align-sync.webp" alt="540x960 burned alignment sync comparison" loading="lazy" />
-        <p class="strip-cap">
-          <span class="zh-only">实际硬件烧录 540×960 成片抽帧对照：居中 X=0 · 居中 X=+48（精确右移 +24 px）· 左对齐 X=-48 含底板 · 右对齐 X=+48 含底板（横竖双画幅误差 0 px）。</span>
-          <span class="en-only">Real hardware-burned 540×960 frames: Center X=0 · Center X=+48 (+24 px exact) · Left X=-48 with backdrop · Right X=+48 with backdrop (0 px error).</span>
+        <h1>
+          <span class="zh-only">给 Mac 创作者的<span class="gold-gradient">达芬奇式</span><br />原生双语字幕工作台</span>
+          <span class="en-only">A <span class="gold-gradient">DaVinci-Style</span> Native<br />Bilingual Subtitle Workbench for Mac</span>
+        </h1>
+
+        <p class="hero-sub">
+          <span class="zh-only">告别繁琐臃肿的传统工具与手工强制对齐——从视频语音转写、多词库双语翻译、锁轴智能审校、全本机字体与自建样式预设，到多格式硬件烧录，一条工作流小白也能直接上手。<strong>强烈推荐接入你自己的 OpenAI / Gemini API</strong>，把已有额度物尽其用，MIT 开源免费。</span>
+          <span class="en-only">Skip bloated editors and manual forced-alignment hassles — one intuitive macOS workflow from speech-to-text, multi-glossary translation, timecode-locked AI polish, and full Mac font &amp; preset styling to hardware burn-in. <strong>Built to shine with your own OpenAI / Gemini API keys</strong>, MIT open source.</span>
         </p>
-      </div>
-      <div class="tbl-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th><span class="zh-only">预设</span><span class="en-only">Preset</span></th>
-              <th><span class="zh-only">视频与音频编码</span><span class="en-only">Video &amp; Audio</span></th>
-              <th><span class="zh-only">适用场景</span><span class="en-only">Best For</span></th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr>
-              <td><strong>通用成片 · MP4</strong></td>
-              <td>H.264 (Rec.709) + 48 kHz AAC</td>
-              <td><span class="zh-only">YouTube / B 站 / 小红书 / 抖音常规 SDR 交付</span><span class="en-only">Standard SDR delivery for YouTube, Shorts, social platforms</span></td>
-            </tr>
-            <tr>
-              <td><strong>4K 省空间 · MP4</strong></td>
-              <td>HEVC (hvc1, Rec.709) + 48 kHz AAC</td>
-              <td><span class="zh-only">4K 高清晰度与小体积归档、Apple 设备直接播放</span><span class="en-only">Compact 4K archives &amp; native Apple playback</span></td>
-            </tr>
-            <tr>
-              <td><strong>达芬奇母带 · MOV</strong></td>
-              <td>ProRes 422 LT (apcs) + 48 kHz LPCM</td>
-              <td><span class="zh-only">直进 DaVinci Resolve / Final Cut Pro 丝滑二次剪辑</span><span class="en-only">Editing-ready intermediate straight into DaVinci Resolve / FCP</span></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
 
-    <section class="block wrap" id="updater">
-      <div class="sec-head">
-        <div class="sec-eyebrow">VERIFIED AUTO-UPDATE</div>
-        <h2><span class="zh-only">与 Lyris 同源的 Ed25519 安全远端更新</span><span class="en-only">Ed25519-Signed Remote Updates</span></h2>
-        <p class="sec-desc"><span class="zh-only">无需第三方更新框架。每次发版由 GitHub Actions 自动生成并签署 <code>latest.json</code>，同步至 <code>biline.duyifo.com</code> 直连镜像与 GitHub Releases。</span><span class="en-only">No third-party updater daemon. Every release signs <code>latest.json</code> in CI and mirrors it to <code>biline.duyifo.com</code> and GitHub Releases.</span></p>
-      </div>
-      <div class="grid-2">
-        <div class="card">
-          <h3><span class="zh-only">应用内一键检查与平滑升级</span><span class="en-only">One-Click In-App Check &amp; Upgrade</span></h3>
-          <p><span class="zh-only">点击菜单栏 <code>Biline &gt; 检查更新…</code> 或「设置 → 软件更新」，自动优先从官网直连拉取清单（失败自动回退 GitHub Releases 与镜像），校验 Ed25519 签名、字节大小、SHA-256、Bundle ID 与代码签名全部通过后，将旧版安全移入废纸篓并替换重启。</span><span class="en-only">Choose <code>Biline &gt; Check for Updates…</code> or Settings. Verifies Ed25519 signature, exact size, SHA-256, Bundle ID, and codesign before moving the previous app to Trash and relaunching.</span></p>
-          <div class="badge-row">
-            <span class="badge">Ed25519</span>
-            <span class="badge">SHA-256</span>
-            <span class="badge">HTTPS Only</span>
-            <span class="badge">Trash Rollback</span>
+        <div class="hero-cta">
+          <a class="btn btn-primary" id="hero-dl" href="./Biline-latest.zip">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="zh-only">官网直连下载（<span data-ver>v0.1.1</span>）</span>
+            <span class="en-only">Direct Download (<span data-ver>v0.1.1</span>)</span>
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">
+            <span>GitHub Releases</span>
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline" target="_blank" rel="noopener">
+            <span class="zh-only">查看开源代码</span>
+            <span class="en-only">Source Code</span>
+          </a>
+        </div>
+
+        <div class="hero-meta" id="hero-meta">
+          macOS 14+ · arm64 · <span id="meta-size">Apple Silicon</span> · Ed25519 + SHA-256 · Zero Telemetry
+        </div>
+
+        <!-- Interactive Floating macOS HUD Stage -->
+        <div class="hud-stage-wrap" id="interactive-stage">
+          <div class="hud-window">
+            <div class="hud-header">
+              <div class="traffic-lights" aria-hidden="true">
+                <span class="tl-dot tl-close"></span>
+                <span class="tl-dot tl-min"></span>
+                <span class="tl-dot tl-max"></span>
+              </div>
+
+              <div class="hud-tabs" id="hud-tabs" role="tablist" aria-label="Workspace Showcase Mode">
+                <span class="hud-tab-lens" id="hud-tab-lens" aria-hidden="true"></span>
+                <button type="button" class="hud-tab active" data-mode="live" role="tab" aria-selected="true">
+                  <span class="zh-only">实时交互监视器</span><span class="en-only">Live Monitor</span>
+                </button>
+                <button type="button" class="hud-tab" data-mode="dark" role="tab" aria-selected="false">
+                  <span class="zh-only">深色剪辑室实拍</span><span class="en-only">Dark Studio</span>
+                </button>
+                <button type="button" class="hud-tab" data-mode="light" role="tab" aria-selected="false">
+                  <span class="zh-only">暖纸浅色实拍</span><span class="en-only">Warm Paper</span>
+                </button>
+              </div>
+
+              <button type="button" class="hud-zoom-btn" id="hud-zoom-btn">
+                <span class="zh-only">2K 原图放大</span><span class="en-only">2K Zoom</span>
+              </button>
+            </div>
+
+            <!-- Mode A: Live Interactive Bilingual Subtitle Monitor + Animated Waveform Timeline -->
+            <div class="studio-playground" id="pane-live">
+              <div class="pg-monitor">
+                <div class="pg-cinema-glow"></div>
+                <div class="pg-safe-zone" id="pg-safe-zone"></div>
+                <div class="pg-monitor-hud">
+                  <span class="pg-badge-live">
+                    <span class="rec-dot"></span>
+                    <span>1920×1080 · 24 fps · <span id="pg-hud-tc">00:04.10 / 00:18.00</span></span>
+                  </span>
+                  <span class="pg-badge-live" id="pg-hud-pos">居中 · X 0 px · 0 px 误差</span>
+                </div>
+
+                <div class="pg-subtitle-stage" id="pg-subtitle-stage" style="align-items: center;">
+                  <div class="pg-subtitle-box" id="pg-subtitle-box" style="text-align: center;">
+                    <div class="pg-sub-zh" id="pg-sub-zh">注意暗部边缘的暖色回光，它最像实拍。</div>
+                    <div class="pg-sub-en" id="pg-sub-en">Watch the warm bounce along the shadow edge.</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Live Alignment, X Offset, Plate & Safe Zone Controls -->
+              <div class="pg-controls">
+                <div class="pg-ctrl-group">
+                  <button type="button" class="pg-btn active" id="pg-play-btn">❚❚ <span class="zh-only">暂停</span><span class="en-only">Pause</span></button>
+                  <span class="pg-ctrl-label"><span class="zh-only">水平对齐</span><span class="en-only">Align</span></span>
+                  <button type="button" class="pg-btn" data-align="left"><span class="zh-only">左对齐</span><span class="en-only">Left</span></button>
+                  <button type="button" class="pg-btn active" data-align="center"><span class="zh-only">居中</span><span class="en-only">Center</span></button>
+                  <button type="button" class="pg-btn" data-align="right"><span class="zh-only">右对齐</span><span class="en-only">Right</span></button>
+                </div>
+
+                <div class="pg-ctrl-group">
+                  <span class="pg-ctrl-label"><span class="zh-only">X 偏移</span><span class="en-only">X Offset</span></span>
+                  <input type="range" class="pg-slider" id="pg-x-slider" min="-160" max="160" step="2" value="0" />
+                  <span class="pg-px-val" id="pg-x-val">0 px</span>
+                  <button type="button" class="pg-btn" id="pg-x-reset"><span class="zh-only">归零</span><span class="en-only">Reset</span></button>
+                  <button type="button" class="pg-btn" id="pg-plate-btn"><span class="zh-only">背景底板</span><span class="en-only">Plate</span></button>
+                  <button type="button" class="pg-btn" id="pg-safe-btn"><span class="zh-only">安全线</span><span class="en-only">Safe</span></button>
+                </div>
+              </div>
+
+              <!-- Animated Audio Waveform + Clickable Cue Timeline -->
+              <div class="pg-timeline" id="pg-timeline">
+                <div class="pg-playhead" id="pg-playhead"></div>
+                <div class="pg-wave-row" id="pg-wave-row" title="点击波形任意位置跳转播放头"></div>
+                <div class="pg-cue-strip" id="pg-cue-strip"></div>
+              </div>
+            </div>
+
+            <!-- Mode B & C: Real Retina Screenshots -->
+            <div class="hud-shot-pane" id="pane-dark">
+              <img src="./assets/hero-dark.webp" alt="Biline Dark Studio Workspace" />
+            </div>
+            <div class="hud-shot-pane" id="pane-light">
+              <img src="./assets/hero-light.webp" alt="Biline Warm Paper Workspace" />
+            </div>
+
+            <!-- Unified Frosted Optical Glass Bottom Dock Mirror -->
+            <div class="hud-dock-bar" aria-hidden="true">
+              <div class="hud-dock-track">
+                <span class="hud-dock-pill active">工作台</span>
+                <span class="hud-dock-pill">术语词库 189</span>
+                <span class="hud-dock-pill">历史记录</span>
+                <span class="hud-dock-pill">设置</span>
+              </div>
+            </div>
+          </div>
+
+          <p class="stage-caption" id="stage-caption">
+            <span class="zh-only">直接拖动上方「X 偏移」滑杆或点击时间轴字幕块，实时感受 Biline 主监视器、独立浮窗与硬件烧录 0 px 像素同步。</span>
+            <span class="en-only">Drag the X Offset slider or click any cue block on the waveform timeline to try Biline's real-time alignment engine.</span>
+          </p>
+        </div>
+      </section>
+
+      <!-- 4. Core Advantages (Frosted Translucent Cards with Pointer Spotlight) -->
+      <section class="block wrap" id="features">
+        <div class="sec-head reveal">
+          <div class="sec-eyebrow">WHY BILINE · CORE ADVANTAGES</div>
+          <h2><span class="zh-only">少即是多：为什么专门做一套一体化双语字轨</span><span class="en-only">Why Biline: Built to Replace Clunky Multi-Tool Chains</span></h2>
+          <p class="sec-desc"><span class="zh-only">其他平台功能堆成山、转完文字还要折腾强制对齐；Biline 把创作者真正每天要用的 6 件事收进一个原生 Mac 工作台——不碰时间轴、不加价抽成、新手小白装好填 Key 就能直接出片。</span><span class="en-only">No bloated menus or tedious forced-alignment gymnastics — just one native Apple Silicon workbench that takes your video cleanly from speech to burned master.</span></p>
+        </div>
+
+        <div class="grid-3">
+          <article class="frosted-card feature-card reveal">
+            <span class="card-num">01 · ONE WORKFLOW</span>
+            <h3><span class="zh-only">一条工作流打通，告别繁琐强制对齐</span><span class="en-only">One Seamless Flow, Zero Forced-Align Hassle</span></h3>
+            <p><span class="zh-only">拖入视频后，语音转写自动按停顿切块与本机声纹对轴，紧接着直通翻译与可选智能审校——全程<strong>不破坏原始时间轴</strong>，小白不用在三四个软件之间来回导 SRT。</span><span class="en-only">Drop a video and go straight from word-timed transcription to translation and optional polish — keeping every original timecode locked without juggling multiple apps.</span></p>
+          </article>
+
+          <article class="frosted-card feature-card reveal">
+            <span class="card-num">02 · API FIRST</span>
+            <h3><span class="zh-only">强烈推荐自带 API，盘活 OpenAI / Gemini 额度</span><span class="en-only">API-First BYOK: Use Your Own Credits Directly</span></h3>
+            <p><span class="zh-only">天生为手头已有 OpenAI 或 Gemini API 额度的创作者打造：直连官方按量实付、零订阅抽成、自动免费探测最新模型（$0.00）；同时开放 Base URL，无缝接入 DeepSeek、OpenRouter 或本机 Ollama。</span><span class="en-only">Designed for creators who already hold OpenAI or Gemini API credits: zero markup, $0.00 model auto-discovery, plus an open Base URL for DeepSeek, OpenRouter, or local Ollama.</span></p>
+          </article>
+
+          <article class="frosted-card feature-card reveal">
+            <span class="card-num">03 · HUMAN POLISH</span>
+            <h3><span class="zh-only">边译边审更人性化，严格单行锁时间轴</span><span class="en-only">Contextual Polish &amp; Single-Line Guard</span></h3>
+            <p><span class="zh-only">翻译过程中可自由勾选「边译边审 / 快速直译 / 仅审校已译」：结合上下文把生硬倒装理顺成地道中文，按真实画幅压进单行安全宽，且 100% 锁死原句入出点。</span><span class="en-only">Choose Translate + Polish, Fast Literal, or Polish-Only: smooths awkward phrasing across surrounding cues into crisp single lines without shifting timecodes.</span></p>
+          </article>
+
+          <article class="frosted-card feature-card reveal">
+            <span class="card-num">04 · ALL MAC FONTS</span>
+            <h3><span class="zh-only">全本机字体、自建预设与五处像素同步</span><span class="en-only">All Installed Mac Fonts &amp; Reusable Presets</span></h3>
+            <p><span class="zh-only">自动识别 Mac 已安装的全部字体，字号、字重、颜色、描边、投影、底板、水平对齐与 X 偏移高自由度可调，五处渲染误差 0 px；调好一键「存为预设」本机持久化，跨工程复用。</span><span class="en-only">Automatically lists every font installed on your Mac with full control over size, weight, color, outline, backdrop, and 5-way 0 px alignment — save any look as a reusable preset.</span></p>
+          </article>
+
+          <article class="frosted-card feature-card reveal">
+            <span class="card-num">05 · MULTI-GLOSSARY</span>
+            <h3><span class="zh-only">默认联合全部词库，也支持多词库自由勾选</span><span class="en-only">All-Packs Default &amp; Multi-Glossary Mixing</span></h3>
+            <p><span class="zh-only">内置 122 条影视与 AI 开源基础术语，默认自动调用你的全部词库参与语音转写与双语翻译，也支持在顶栏与任务面板中同时勾选多个专题词库联合参考。</span><span class="en-only">Ships with 122 film &amp; AI terms; references all your glossaries by default or lets you check any combination of specialized packs together for both ASR and translation.</span></p>
+          </article>
+
+          <article class="frosted-card feature-card reveal">
+            <span class="card-num">06 · PRO DELIVERY</span>
+            <h3><span class="zh-only">多格式硬件烧录直进达芬奇，零残留清缓存</span><span class="en-only">Multi-Format Hardware Burn &amp; Clean Cache</span></h3>
+            <p><span class="zh-only">Apple Silicon 原生 VideoToolbox 支持 H.264 MP4、HEVC 4K MP4 与 ProRes 422 LT MOV 直进达芬奇；开跑前并排预估耗时与费用，独立设置页支持一键安全清理临时缓存（永不误删原片）。</span><span class="en-only">Hardware H.264, HEVC, and ProRes 422 LT MOV for DaVinci Resolve, side-by-side ETA &amp; cost previews, and Trash-safe cache cleanup that never touches source footage.</span></p>
+          </article>
+        </div>
+
+        <!-- Interactive Before / After AI Contextual Polish Card -->
+        <div class="frosted-card polish-card reveal">
+          <div class="polish-head">
+            <div>
+              <h3 style="font-size:18px;margin-bottom:4px;">
+                <span class="zh-only">点一下对比：AI 上下文审校重排前后</span>
+                <span class="en-only">Interactive Compare: Before vs. After AI Contextual Polish</span>
+              </h3>
+              <p style="font-size:13.5px;color:var(--text-secondary);">
+                <span class="zh-only">锁定原始入出点不动，结合前后句语境理顺中文语序并压进单行安全宽。</span>
+                <span class="en-only">Locks original in/out timecodes while reordering phrasing across context into crisp single lines.</span>
+              </p>
+            </div>
+            <div class="polish-toggle" role="tablist">
+              <button type="button" id="polish-btn-raw"><span class="zh-only">普通逐句机翻</span><span class="en-only">Raw Literal</span></button>
+              <button type="button" class="active" id="polish-btn-pro"><span class="zh-only">✦ Biline 智能审校后</span><span class="en-only">✦ Biline Polished</span></button>
+            </div>
+          </div>
+
+          <div class="polish-rows" id="polish-rows">
+            <div class="polish-cue is-polished" data-idx="0">
+              <div class="polish-tc">
+                <span>#12 · 00:42.10 → 00:45.40</span>
+                <span class="polish-tag ok" data-tag>16 字 · 单行通过</span>
+              </div>
+              <div class="polish-zh" data-zh>先锁死走位，再推轨拍人物表情。</div>
+              <div class="polish-en">Lock the blocking first, then push in for the reaction.</div>
+            </div>
+            <div class="polish-cue is-polished" data-idx="1">
+              <div class="polish-tc">
+                <span>#13 · 00:45.50 → 00:49.10</span>
+                <span class="polish-tag ok" data-tag>18 字 · 术语命中</span>
+              </div>
+              <div class="polish-zh" data-zh>进达芬奇压实暗部，别让黑底破坏影调。</div>
+              <div class="polish-en">Bring it into DaVinci Resolve to anchor the shadows without heavy black boxes.</div>
+            </div>
           </div>
         </div>
-        <div class="card" id="install">
-          <h3><span class="zh-only">当前发布校验与首次打开提示</span><span class="en-only">Latest Checksum &amp; First Launch</span></h3>
-          <p><span class="zh-only">公开 CI 包采用 ad-hoc 签名，首次拖入「应用程序」后如遇系统拦截，在终端运行以下任一命令即可（自建免费本机证书还可彻底免钥匙串重复提示）：</span><span class="en-only">Public CI builds are ad-hoc signed. If macOS Gatekeeper warns on first launch, run:</span></p>
-          <div class="codebox">
-            <button class="copy-btn" type="button" data-copy="xattr -dr com.apple.quarantine /Applications/Biline.app"><span class="zh-only">复制</span><span class="en-only">Copy</span></button>
-            <code>xattr -dr com.apple.quarantine /Applications/Biline.app</code>
+      </section>
+
+      <!-- 5. Pixel Parity & Delivery Presets -->
+      <section class="block wrap" id="burn">
+        <div class="sec-head reveal">
+          <div class="sec-eyebrow">PIXEL PARITY &amp; DELIVERY</div>
+          <h2><span class="zh-only">所见即所得：实烧像素一致与三档交付预设</span><span class="en-only">What You Preview Is What You Burn</span></h2>
+          <p class="sec-desc"><span class="zh-only">主监视器、独立浮窗与 VideoToolbox 硬件烧录共用同一套 CoreText 渲染管线，支持 H.264 / HEVC / ProRes 422 LT 直进达芬奇。</span><span class="en-only">Main monitor, floating preview, and VideoToolbox burn-in share one CoreText pipeline — H.264, HEVC, and ProRes 422 LT ready for Resolve.</span></p>
+        </div>
+
+        <div class="frosted-card strip-card reveal">
+          <img src="./assets/align-sync.webp" alt="540x960 burned alignment sync comparison" loading="lazy" class="js-zoomable" />
+          <p class="strip-cap">
+            <span class="zh-only">实际硬件烧录 540×960 成片抽帧对照：居中 X=0 · 居中 X=+48（精确右移 +24 px）· 左对齐 X=-48 含底板 · 右对齐 X=+48 含底板（横竖双画幅误差 0 px，点击可看大图）。</span>
+            <span class="en-only">Real hardware-burned 540×960 frames: Center X=0 · Center X=+48 (+24 px exact) · Left X=-48 with plate · Right X=+48 with plate (0 px error; click to zoom).</span>
+          </p>
+        </div>
+
+        <div class="frosted-card tbl-wrap reveal">
+          <table>
+            <thead>
+              <tr>
+                <th><span class="zh-only">导出预设</span><span class="en-only">Preset</span></th>
+                <th><span class="zh-only">视频与音频编码</span><span class="en-only">Video &amp; Audio</span></th>
+                <th><span class="zh-only">适用场景</span><span class="en-only">Best For</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>通用成片 · MP4</strong></td>
+                <td>H.264 (Rec.709) + 48 kHz AAC</td>
+                <td><span class="zh-only">YouTube / B 站 / 小红书 / 抖音常规 SDR 交付</span><span class="en-only">Standard SDR delivery for YouTube, Shorts, social platforms</span></td>
+              </tr>
+              <tr>
+                <td><strong>4K 省空间 · MP4</strong></td>
+                <td>HEVC (hvc1, Rec.709) + 48 kHz AAC</td>
+                <td><span class="zh-only">4K 高清晰度与小体积归档、Apple 设备直接播放</span><span class="en-only">Compact 4K archives &amp; native Apple playback</span></td>
+              </tr>
+              <tr>
+                <td><strong>达芬奇母带 · MOV</strong></td>
+                <td>ProRes 422 LT (apcs) + 48 kHz LPCM</td>
+                <td><span class="zh-only">直进 DaVinci Resolve / Final Cut Pro 丝滑二次剪辑</span><span class="en-only">Editing-ready intermediate straight into DaVinci Resolve / FCP</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 6. Ed25519 Auto-Updater & Checksum -->
+      <section class="block wrap" id="updater">
+        <div class="sec-head reveal">
+          <div class="sec-eyebrow">VERIFIED AUTO-UPDATE</div>
+          <h2><span class="zh-only">与 Lyris 同源的 Ed25519 安全远端更新</span><span class="en-only">Ed25519-Signed Remote Updates</span></h2>
+          <p class="sec-desc"><span class="zh-only">零第三方后台守护进程。每次发版由 GitHub Actions 自动生成并签署 <code>latest.json</code>，同步至 <code>biline.duyifo.com</code> 直连镜像与 GitHub Releases。</span><span class="en-only">No third-party updater daemon. CI signs <code>latest.json</code> and mirrors releases to <code>biline.duyifo.com</code> and GitHub Releases.</span></p>
+        </div>
+
+        <div class="grid-2">
+          <div class="frosted-card feature-card reveal">
+            <h3><span class="zh-only">应用内一键检查与安全升级</span><span class="en-only">One-Click In-App Check &amp; Upgrade</span></h3>
+            <p><span class="zh-only">点击菜单栏 <code>Biline &gt; 检查更新…</code> 或底部「设置 → 更新与关于」，优先直连官网拉取清单（失败自动回退 GitHub Releases），校验 Ed25519 签名、字节数、SHA-256、Bundle ID 与代码签名后，将旧版安全移入废纸篓并替换重启。</span><span class="en-only">Choose <code>Biline &gt; Check for Updates…</code> or Settings. Verifies Ed25519 signature, exact size, SHA-256, Bundle ID, and codesign before safely moving the old bundle to Trash.</span></p>
+            <div class="badge-row">
+              <span class="badge">Ed25519</span>
+              <span class="badge">SHA-256</span>
+              <span class="badge">HTTPS Only</span>
+              <span class="badge">Trash Rollback</span>
+            </div>
           </div>
-          <div class="codebox" style="margin-top:10px;">
-            <button class="copy-btn" type="button" id="copy-sha" data-copy=""><span class="zh-only">复制 SHA</span><span class="en-only">Copy SHA</span></button>
-            <code id="sha-box">latest.json: loading…</code>
+
+          <div class="frosted-card feature-card reveal" id="install">
+            <h3><span class="zh-only">当前发布校验与首次打开提示</span><span class="en-only">Latest Checksum &amp; First Launch</span></h3>
+            <p><span class="zh-only">公开 CI 包采用 ad-hoc 签名，首次拖入「应用程序」后如遇系统提示，在终端运行以下一行命令即可放行：</span><span class="en-only">Public CI builds are ad-hoc signed. If macOS Gatekeeper warns on first launch, run:</span></p>
+            <div class="codebox">
+              <button class="copy-btn" type="button" data-copy="xattr -dr com.apple.quarantine /Applications/Biline.app"><span class="zh-only">复制</span><span class="en-only">Copy</span></button>
+              <code>xattr -dr com.apple.quarantine /Applications/Biline.app</code>
+            </div>
+            <div class="codebox">
+              <button class="copy-btn" type="button" id="copy-sha" data-copy=""><span class="zh-only">复制 SHA</span><span class="en-only">Copy SHA</span></button>
+              <code id="sha-box">latest.json: loading…</code>
+            </div>
           </div>
         </div>
-      </div>
-    </section>
-  </main>
+      </section>
+    </main>
 
-  <footer>
-    <div class="wrap foot-in">
-      <div>Biline · 字轨 · MIT License · Copyright © 2026 YIFO98</div>
-      <div class="foot-links">
-        <a href="https://github.com/YIFO98/Biline" target="_blank" rel="noopener">GitHub</a>
-        <a href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">Releases</a>
-        <a href="./latest.json" target="_blank" rel="noopener">latest.json</a>
-        <a href="https://lyris.duyifo.com" target="_blank" rel="noopener">Lyris · 姐妹项目</a>
+    <footer>
+      <div class="wrap foot-in">
+        <div>Biline · 字轨 · MIT License · Copyright © 2026 YIFO98</div>
+        <div class="foot-links">
+          <a href="https://github.com/YIFO98/Biline" target="_blank" rel="noopener">GitHub</a>
+          <a href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">Releases</a>
+          <a href="./latest.json" target="_blank" rel="noopener">latest.json</a>
+          <a href="https://lyris.duyifo.com" target="_blank" rel="noopener">Lyris · 姐妹项目</a>
+        </div>
       </div>
-    </div>
-  </footer>
+    </footer>
+  </div>
+
+  <!-- 2K Screenshot Lightbox -->
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image zoom preview">
+    <img id="lightbox-img" src="" alt="Zoomed preview" />
+  </div>
 
   <script>
     (function () {
       var root = document.documentElement;
-      var langBtn = document.getElementById('lang-toggle');
-      langBtn.addEventListener('click', function () {
-        var next = root.getAttribute('data-lang') === 'zh' ? 'en' : 'zh';
-        root.setAttribute('data-lang', next);
+      var prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+      /* ======================================================================
+         1. FAST 24FPS PRE-SOFTENED FLUID CINEMA MESH (ZERO CSS BLUR LAG)
+         ====================================================================== */
+      var fluidCanvas = document.getElementById('fluidMesh');
+      var fctx = fluidCanvas ? fluidCanvas.getContext('2d', { alpha: false }) : null;
+      var lastFluidDraw = 0;
+
+      var PALETTES = {
+        gold: {
+          base: [13, 11, 10],
+          blobs: [
+            { rgb: [212, 146, 42], a: 0.42 },
+            { rgb: [148, 68, 28],  a: 0.38 },
+            { rgb: [28, 112, 112], a: 0.38 },
+            { rgb: [98, 36, 54],   a: 0.40 },
+            { rgb: [232, 182, 78], a: 0.28 }
+          ]
+        },
+        cinema: {
+          base: [10, 14, 19],
+          blobs: [
+            { rgb: [38, 174, 164], a: 0.50 },
+            { rgb: [36, 94, 188],  a: 0.52 },
+            { rgb: [224, 166, 68], a: 0.36 },
+            { rgb: [78, 52, 158],  a: 0.44 },
+            { rgb: [24, 130, 152], a: 0.46 }
+          ]
+        },
+        warm: {
+          base: [18, 11, 12],
+          blobs: [
+            { rgb: [232, 116, 64], a: 0.50 },
+            { rgb: [158, 44, 68],  a: 0.50 },
+            { rgb: [216, 154, 60], a: 0.42 },
+            { rgb: [86, 42, 74],   a: 0.48 },
+            { rgb: [190, 82, 52],  a: 0.40 }
+          ]
+        }
+      };
+
+      var ORBITS = [
+        { cx: 0.18, cy: 0.16, ax: 0.24, ay: 0.18, fx: 0.44, fy: 0.34, px: 0.3, py: 0.4, r: 0.56, fr: 0.30, pr: 0.0, par: 0.07 },
+        { cx: 0.80, cy: 0.22, ax: 0.22, ay: 0.20, fx: 0.38, fy: 0.46, px: 1.9, py: 0.8, r: 0.58, fr: 0.28, pr: 1.5, par: -0.06 },
+        { cx: 0.32, cy: 0.58, ax: 0.26, ay: 0.20, fx: 0.34, fy: 0.42, px: 3.1, py: 2.1, r: 0.60, fr: 0.30, pr: 2.7, par: 0.05 },
+        { cx: 0.78, cy: 0.72, ax: 0.24, ay: 0.18, fx: 0.42, fy: 0.34, px: 4.6, py: 3.0, r: 0.56, fr: 0.34, pr: 3.9, par: -0.07 },
+        { cx: 0.24, cy: 0.86, ax: 0.22, ay: 0.16, fx: 0.48, fy: 0.38, px: 2.3, py: 4.2, r: 0.52, fr: 0.32, pr: 5.1, par: 0.05 }
+      ];
+
+      var activePalette = 'gold';
+      var curBase = PALETTES.gold.base.slice();
+      var curBlobs = PALETTES.gold.blobs.map(function (b) { return { rgb: b.rgb.slice(), a: b.a }; });
+      var targetPtrX = 0, targetPtrY = 0, curPtrX = 0, curPtrY = 0;
+      var startTs = performance.now();
+
+      window.addEventListener('pointermove', function (e) {
+        if (prefersReducedMotion) return;
+        targetPtrX = (e.clientX / Math.max(window.innerWidth, 1)) * 2 - 1;
+        targetPtrY = (e.clientY / Math.max(window.innerHeight, 1)) * 2 - 1;
+      }, { passive: true });
+
+      document.querySelectorAll('[data-skin-pick]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          activePalette = btn.getAttribute('data-skin-pick') || 'gold';
+          root.setAttribute('data-skin', activePalette);
+          document.querySelectorAll('[data-skin-pick]').forEach(function (b) {
+            b.classList.toggle('active', b === btn);
+          });
+          lastFluidDraw = 0;
+          drawFluid(performance.now(), true);
+        });
       });
 
-      var darkImg = document.getElementById('shot-dark');
-      var lightImg = document.getElementById('shot-light');
-      document.querySelectorAll('.stage-switch button').forEach(function (btn) {
+      function drawFluid(now, snapBoost) {
+        if (!fctx) return;
+        if (!snapBoost && now - lastFluidDraw < 42) return;
+        lastFluidDraw = now;
+        var W = fluidCanvas.width, H = fluidCanvas.height;
+        var diag = Math.sqrt(W * W + H * H);
+        var t = prefersReducedMotion ? 0 : ((now - startTs) * 0.001);
+        var pal = PALETTES[activePalette] || PALETTES.gold;
+        var lerp = (prefersReducedMotion || snapBoost) ? 0.48 : 0.22;
+
+        for (var c = 0; c < 3; c++) curBase[c] += (pal.base[c] - curBase[c]) * lerp;
+        for (var i = 0; i < curBlobs.length; i++) {
+          for (var k = 0; k < 3; k++) curBlobs[i].rgb[k] += (pal.blobs[i].rgb[k] - curBlobs[i].rgb[k]) * lerp;
+          curBlobs[i].a += (pal.blobs[i].a - curBlobs[i].a) * lerp;
+        }
+        curPtrX += (targetPtrX - curPtrX) * 0.08;
+        curPtrY += (targetPtrY - curPtrY) * 0.08;
+
+        fctx.globalCompositeOperation = 'source-over';
+        fctx.fillStyle = 'rgb(' + Math.round(curBase[0]) + ',' + Math.round(curBase[1]) + ',' + Math.round(curBase[2]) + ')';
+        fctx.fillRect(0, 0, W, H);
+
+        fctx.globalCompositeOperation = 'screen';
+        for (var b = 0; b < ORBITS.length; b++) {
+          var o = ORBITS[b], cb = curBlobs[b];
+          var x = (o.cx + o.ax * Math.sin(t * o.fx + o.px) + curPtrX * o.par) * W;
+          var y = (o.cy + o.ay * Math.cos(t * o.fy + o.py) + curPtrY * o.par) * H;
+          var rad = o.r * diag * (1 + 0.12 * Math.sin(t * o.fr + o.pr));
+          var g = fctx.createRadialGradient(x, y, 0, x, y, rad);
+          var r = Math.round(cb.rgb[0]), gr = Math.round(cb.rgb[1]), bl = Math.round(cb.rgb[2]);
+          g.addColorStop(0,    'rgba(' + r + ',' + gr + ',' + bl + ',' + cb.a.toFixed(3) + ')');
+          g.addColorStop(0.36, 'rgba(' + r + ',' + gr + ',' + bl + ',' + (cb.a * 0.58).toFixed(3) + ')');
+          g.addColorStop(0.72, 'rgba(' + r + ',' + gr + ',' + bl + ',' + (cb.a * 0.16).toFixed(3) + ')');
+          g.addColorStop(1,    'rgba(' + r + ',' + gr + ',' + bl + ',0)');
+          fctx.fillStyle = g;
+          fctx.fillRect(0, 0, W, H);
+        }
+      }
+
+      /* ======================================================================
+         2. LIVE INTERACTIVE BILINE SUBTITLE MONITOR & WAVEFORM ENGINE
+         ====================================================================== */
+      var CUES = [
+        { id: 1, start: 0.2,  end: 4.1,  zh: '先用 Seedance 锁好走位，再推轨。', en: 'Lock blocking in Seedance before the push-in.' },
+        { id: 2, start: 4.25, end: 8.3,  zh: '注意暗部边缘的暖色回光，它最像实拍。', en: 'Watch the warm bounce along the shadow edge.' },
+        { id: 3, start: 8.45, end: 12.8, zh: '把素材导进达芬奇压实暗部，别破坏氛围。', en: 'Bring the clip into DaVinci Resolve to anchor shadows.' },
+        { id: 4, start: 12.95, end: 17.7, zh: '最后将暖黄字幕硬件烧录进成片。', en: 'Burn warm-amber captions straight into the master.' }
+      ];
+      var TOTAL_SEC = 18.0;
+      var playSec = 4.6;
+      var isPlaying = !prefersReducedMotion;
+      var alignMode = 'center';
+      var offsetX = 0;
+      var hasPlate = false;
+      var hasSafe = false;
+      var lastTick = performance.now();
+
+      var waveRow = document.getElementById('pg-wave-row');
+      var cueStrip = document.getElementById('pg-cue-strip');
+      var playheadEl = document.getElementById('pg-playhead');
+      var subStage = document.getElementById('pg-subtitle-stage');
+      var subBox = document.getElementById('pg-subtitle-box');
+      var subZh = document.getElementById('pg-sub-zh');
+      var subEn = document.getElementById('pg-sub-en');
+      var hudTc = document.getElementById('pg-hud-tc');
+      var hudPos = document.getElementById('pg-hud-pos');
+      var topTcTime = document.getElementById('top-tc-time');
+      var topTcCue = document.getElementById('top-tc-cue');
+
+      // Generate deterministic cinema audio waveform bars
+      var BAR_COUNT = 88;
+      var waveBars = [];
+      for (var w = 0; w < BAR_COUNT; w++) {
+        var frac = w / BAR_COUNT;
+        var sec = frac * TOTAL_SEC;
+        var inCue = CUES.some(function (c) { return sec >= c.start && sec <= c.end; });
+        var h = inCue
+          ? (28 + Math.round(68 * Math.abs(Math.sin(w * 0.67) * Math.cos(w * 0.23))))
+          : (10 + Math.round(14 * Math.abs(Math.sin(w * 1.1))));
+        var bar = document.createElement('span');
+        bar.className = 'pg-wave-bar';
+        bar.style.height = Math.min(100, h) + '%';
+        waveRow.appendChild(bar);
+        waveBars.push(bar);
+      }
+
+      // Render clickable cue blocks
+      var cueBtns = CUES.map(function (c) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'pg-cue-chip';
+        btn.innerHTML = '<span class="c-num">#' + c.id + ' · 00:' + (c.start < 10 ? '0' : '') + c.start.toFixed(1) + '</span><span class="c-txt">' + c.zh + '</span>';
         btn.addEventListener('click', function () {
-          document.querySelectorAll('.stage-switch button').forEach(function (b) { b.classList.remove('active'); });
-          btn.classList.add('active');
-          var mode = btn.getAttribute('data-shot');
-          darkImg.classList.toggle('hidden', mode !== 'dark');
-          lightImg.classList.toggle('hidden', mode !== 'light');
+          playSec = c.start + 0.15;
+          renderPlayground();
+        });
+        cueStrip.appendChild(btn);
+        return btn;
+      });
+
+      waveRow.addEventListener('click', function (e) {
+        var rect = waveRow.getBoundingClientRect();
+        var ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+        playSec = ratio * TOTAL_SEC;
+        renderPlayground();
+      });
+
+      function fmtSec(s) {
+        var m = Math.floor(s / 60);
+        var r = s - m * 60;
+        return (m < 10 ? '0' : '') + m + ':' + (r < 10 ? '0' : '') + r.toFixed(2);
+      }
+
+      function updateSubtitleStyle() {
+        var flexAlign = alignMode === 'left' ? 'flex-start' : (alignMode === 'right' ? 'flex-end' : 'center');
+        subStage.style.alignItems = flexAlign;
+        subBox.style.textAlign = alignMode;
+        subBox.style.transform = 'translateX(' + (offsetX * 0.55).toFixed(1) + 'px)';
+        subBox.classList.toggle('has-plate', hasPlate);
+        document.getElementById('pg-safe-zone').classList.toggle('show', hasSafe);
+        var alignLabel = alignMode === 'left' ? '左对齐' : (alignMode === 'right' ? '右对齐' : '居中');
+        var sign = offsetX > 0 ? '+' : '';
+        document.getElementById('pg-x-val').textContent = sign + offsetX + ' px';
+        hudPos.textContent = alignLabel + ' · X ' + sign + offsetX + ' px · 0 px 误差';
+      }
+
+      function renderPlayground() {
+        var ratio = Math.max(0, Math.min(1, playSec / TOTAL_SEC));
+        playheadEl.style.left = (ratio * 100).toFixed(2) + '%';
+        var passedIdx = Math.floor(ratio * BAR_COUNT);
+        for (var i = 0; i < waveBars.length; i++) {
+          waveBars[i].classList.toggle('passed', i <= passedIdx);
+        }
+        var active = null;
+        for (var j = 0; j < CUES.length; j++) {
+          var isHit = playSec >= CUES[j].start && playSec <= CUES[j].end;
+          cueBtns[j].classList.toggle('active', isHit);
+          if (isHit) active = CUES[j];
+        }
+        var tcStr = fmtSec(playSec);
+        hudTc.textContent = tcStr + ' / 00:18.00';
+        topTcTime.textContent = tcStr;
+        if (active) {
+          subBox.style.opacity = '1';
+          subZh.textContent = active.zh;
+          subEn.textContent = active.en;
+          topTcCue.textContent = active.zh;
+        } else {
+          subBox.style.opacity = '0';
+          topTcCue.textContent = '空隙自动清空 · 无残留';
+        }
+      }
+
+      // Controls wiring
+      var playBtn = document.getElementById('pg-play-btn');
+      function syncPlayBtn() {
+        playBtn.classList.toggle('active', isPlaying);
+        playBtn.innerHTML = isPlaying
+          ? '❚❚ <span class="zh-only">暂停</span><span class="en-only">Pause</span>'
+          : '▶ <span class="zh-only">播放</span><span class="en-only">Play</span>';
+      }
+      playBtn.addEventListener('click', function () { isPlaying = !isPlaying; syncPlayBtn(); });
+      document.getElementById('top-tc-pill').addEventListener('click', function () {
+        document.getElementById('interactive-stage').scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+
+      document.querySelectorAll('[data-align]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          alignMode = btn.getAttribute('data-align') || 'center';
+          document.querySelectorAll('[data-align]').forEach(function (b) { b.classList.toggle('active', b === btn); });
+          updateSubtitleStyle();
+        });
+      });
+
+      var xSlider = document.getElementById('pg-x-slider');
+      xSlider.addEventListener('input', function () {
+        offsetX = parseInt(xSlider.value, 10) || 0;
+        updateSubtitleStyle();
+      });
+      document.getElementById('pg-x-reset').addEventListener('click', function () {
+        offsetX = 0;
+        xSlider.value = '0';
+        updateSubtitleStyle();
+      });
+      document.getElementById('pg-plate-btn').addEventListener('click', function (e) {
+        hasPlate = !hasPlate;
+        e.currentTarget.classList.toggle('active', hasPlate);
+        updateSubtitleStyle();
+      });
+      document.getElementById('pg-safe-btn').addEventListener('click', function (e) {
+        hasSafe = !hasSafe;
+        e.currentTarget.classList.toggle('active', hasSafe);
+        updateSubtitleStyle();
+      });
+
+      /* ======================================================================
+         3. SLIDING OPTICAL LENS HUD TABS & 2K LIGHTBOX
+         ====================================================================== */
+      var hudTabs = Array.prototype.slice.call(document.querySelectorAll('.hud-tab'));
+      var hudLens = document.getElementById('hud-tab-lens');
+      var paneLive = document.getElementById('pane-live');
+      var paneDark = document.getElementById('pane-dark');
+      var paneLight = document.getElementById('pane-light');
+      var activeMode = 'live';
+
+      function positionHudLens(btn) {
+        if (!btn || !hudLens) return;
+        hudLens.style.width = btn.offsetWidth + 'px';
+        hudLens.style.transform = 'translateX(' + (btn.offsetLeft - 3) + 'px)';
+      }
+
+      function setHudMode(mode) {
+        activeMode = mode;
+        hudTabs.forEach(function (b) {
+          var on = b.getAttribute('data-mode') === mode;
+          b.classList.toggle('active', on);
+          b.setAttribute('aria-selected', on ? 'true' : 'false');
+          if (on) positionHudLens(b);
+        });
+        paneLive.classList.toggle('hidden', mode !== 'live');
+        paneDark.classList.toggle('active', mode === 'dark');
+        paneLight.classList.toggle('active', mode === 'light');
+      }
+
+      hudTabs.forEach(function (b) {
+        b.addEventListener('click', function () { setHudMode(b.getAttribute('data-mode')); });
+      });
+      window.addEventListener('resize', function () {
+        var cur = hudTabs.find(function (b) { return b.classList.contains('active'); });
+        if (cur) positionHudLens(cur);
+      });
+      requestAnimationFrame(function () { positionHudLens(hudTabs[0]); });
+
+      // Lightbox
+      var lightbox = document.getElementById('lightbox');
+      var lightboxImg = document.getElementById('lightbox-img');
+      function openLightbox(src) {
+        lightboxImg.src = src;
+        lightbox.classList.add('open');
+      }
+      lightbox.addEventListener('click', function () { lightbox.classList.remove('open'); });
+      window.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') lightbox.classList.remove('open');
+      });
+      document.getElementById('hud-zoom-btn').addEventListener('click', function () {
+        openLightbox(activeMode === 'light' ? './assets/hero-light.webp' : './assets/hero-dark.webp');
+      });
+      paneDark.addEventListener('click', function () { openLightbox('./assets/hero-dark.webp'); });
+      paneLight.addEventListener('click', function () { openLightbox('./assets/hero-light.webp'); });
+      document.querySelectorAll('.js-zoomable').forEach(function (img) {
+        img.addEventListener('click', function () { openLightbox(img.src); });
+      });
+
+      /* ======================================================================
+         4. POINTER SPOTLIGHT ON FROSTED CARDS + SCROLL REVEAL + POLISH COMPARE
+         ====================================================================== */
+      document.querySelectorAll('.frosted-card').forEach(function (card) {
+        card.addEventListener('pointermove', function (e) {
+          var r = card.getBoundingClientRect();
+          card.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+          card.style.setProperty('--my', (e.clientY - r.top) + 'px');
+        }, { passive: true });
+      });
+
+      if ('IntersectionObserver' in window && !prefersReducedMotion) {
+        var io = new IntersectionObserver(function (entries) {
+          entries.forEach(function (en) {
+            if (en.isIntersecting) {
+              en.target.classList.add('is-visible');
+              io.unobserve(en.target);
+            }
+          });
+        }, { threshold: 0.12 });
+        document.querySelectorAll('.reveal').forEach(function (el) { io.observe(el); });
+      } else {
+        document.querySelectorAll('.reveal').forEach(function (el) { el.classList.add('is-visible'); });
+      }
+
+      var POLISH_DATA = {
+        raw: [
+          { tag: '28 字 · 超单行折行', ok: false, zh: '首先锁定阻止位置，然后再推进去拍摄那个反应镜头。' },
+          { tag: '31 字 · 语序生硬', ok: false, zh: '把那个片段带入达芬奇解决软件来锚定阴影，而不要有丑陋的黑盒子。' }
+        ],
+        pro: [
+          { tag: '16 字 · 单行通过', ok: true, zh: '先锁死走位，再推轨拍人物表情。' },
+          { tag: '18 字 · 术语命中', ok: true, zh: '进达芬奇压实暗部，别让黑底破坏影调。' }
+        ]
+      };
+      function setPolishMode(mode) {
+        var list = POLISH_DATA[mode];
+        document.getElementById('polish-btn-raw').classList.toggle('active', mode === 'raw');
+        document.getElementById('polish-btn-pro').classList.toggle('active', mode === 'pro');
+        document.querySelectorAll('#polish-rows .polish-cue').forEach(function (el, idx) {
+          var item = list[idx];
+          el.classList.toggle('is-polished', item.ok);
+          var tag = el.querySelector('[data-tag]');
+          tag.textContent = item.tag;
+          tag.className = 'polish-tag ' + (item.ok ? 'ok' : 'warn');
+          el.querySelector('[data-zh]').textContent = item.zh;
+        });
+      }
+      document.getElementById('polish-btn-raw').addEventListener('click', function () { setPolishMode('raw'); });
+      document.getElementById('polish-btn-pro').addEventListener('click', function () { setPolishMode('pro'); });
+
+      /* ======================================================================
+         5. LANG TOGGLE + COPY + DYNAMIC LATEST.JSON
+         ====================================================================== */
+      document.getElementById('lang-toggle').addEventListener('click', function () {
+        var next = root.getAttribute('data-lang') === 'zh' ? 'en' : 'zh';
+        root.setAttribute('data-lang', next);
+        requestAnimationFrame(function () {
+          var cur = hudTabs.find(function (b) { return b.classList.contains('active'); });
+          if (cur) positionHudLens(cur);
         });
       });
 
@@ -662,33 +1907,65 @@
         });
       });
 
-      // Dynamically read latest.json when hosted on biline.duyifo.com
-      fetch('./latest.json', { cache: 'no-store' })
-        .then(function (r) { return r.ok ? r.json() : null; })
-        .then(function (data) {
-          if (!data) return;
-          var entry = data.stable || data;
-          if (!entry || !entry.version) return;
-          var ver = 'v' + entry.version.replace(/^v/i, '');
-          document.getElementById('nav-ver').textContent = ver;
-          document.querySelectorAll('[data-ver]').forEach(function (el) { el.textContent = ver; });
-          if (entry.size > 0) {
-            var mb = (entry.size / (1024 * 1024)).toFixed(1) + ' MB';
-            document.getElementById('meta-size').textContent = mb;
+      if (location.protocol !== 'file:') {
+        fetch('./latest.json', { cache: 'no-store' })
+          .then(function (r) { return r.ok ? r.json() : null; })
+          .then(function (data) {
+            if (!data) return;
+            var entry = data.stable || data;
+            if (!entry || !entry.version) return;
+            var ver = 'v' + entry.version.replace(/^v/i, '');
+            document.getElementById('nav-ver').textContent = ver;
+            document.querySelectorAll('[data-ver]').forEach(function (el) { el.textContent = ver; });
+            if (entry.size > 0) {
+              var mb = (entry.size / (1024 * 1024)).toFixed(1) + ' MB';
+              document.getElementById('meta-size').textContent = mb;
+            }
+            if (entry.primaryZipURL) {
+              document.getElementById('hero-dl').href = entry.primaryZipURL;
+              document.getElementById('nav-dl').href = entry.primaryZipURL;
+            }
+            if (entry.sha256) {
+              document.getElementById('sha-box').textContent = 'SHA-256 (' + ver + '): ' + entry.sha256;
+              document.getElementById('copy-sha').setAttribute('data-copy', entry.sha256);
+            }
+          })
+          .catch(function () {
+            var box = document.getElementById('sha-box');
+            if (box) box.textContent = 'SHA-256: published automatically on release via latest.json';
+          });
+      } else {
+        var localBox = document.getElementById('sha-box');
+        if (localBox) localBox.textContent = 'SHA-256: published automatically on https://biline.duyifo.com/latest.json';
+      }
+
+      /* ======================================================================
+         6. MAIN LOOP (AUTO-PAUSES WHEN TAB HIDDEN)
+         ====================================================================== */
+      updateSubtitleStyle();
+      renderPlayground();
+      syncPlayBtn();
+
+      function tick(now) {
+        if (!document.hidden) {
+          var dt = Math.min(0.08, Math.max(0, (now - lastTick) * 0.001));
+          lastTick = now;
+          drawFluid(now, false);
+          if (isPlaying) {
+            playSec += dt;
+            if (playSec >= TOTAL_SEC) playSec = 0;
+            renderPlayground();
           }
-          if (entry.primaryZipURL) {
-            document.getElementById('hero-dl').href = entry.primaryZipURL;
-            document.getElementById('nav-dl').href = entry.primaryZipURL;
-          }
-          if (entry.sha256) {
-            document.getElementById('sha-box').textContent = 'SHA-256 (' + ver + '): ' + entry.sha256;
-            document.getElementById('copy-sha').setAttribute('data-copy', entry.sha256);
-          }
-        })
-        .catch(function () {
-          var box = document.getElementById('sha-box');
-          if (box) box.textContent = 'SHA-256: published automatically on release via latest.json';
-        });
+        } else {
+          lastTick = now;
+        }
+        if (!prefersReducedMotion) requestAnimationFrame(tick);
+      }
+      if (prefersReducedMotion) {
+        drawFluid(performance.now(), true);
+      } else {
+        requestAnimationFrame(tick);
+      }
     })();
   </script>
 </body>

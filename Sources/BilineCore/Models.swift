@@ -449,6 +449,42 @@ public struct GlossaryPack: Codable, Hashable, Sendable, Identifiable {
 
     public static let allPacksId = "all"
     public static let noPackId = "none"
+    public static let multiPrefix = "multi:"
+
+    /// Decodes a stored glossary selection string (`"all"`, `"none"`, single pack ID, or `"multi:id1,id2"`)
+    /// into the exact set of active pack IDs.
+    public static func selectedPackIds(from raw: String, allPackIds: [String]) -> Set<String> {
+        if raw == noPackId { return [] }
+        if raw == allPacksId { return Set(allPackIds) }
+        if raw.hasPrefix(multiPrefix) {
+            let parts = raw.dropFirst(multiPrefix.count)
+                .split(separator: ",")
+                .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            return Set(parts).intersection(Set(allPackIds))
+        }
+        return allPackIds.contains(raw) ? [raw] : Set(allPackIds)
+    }
+
+    /// Encodes a set of selected pack IDs back into a canonical compact string.
+    public static func encodeSelection(_ selected: Set<String>, allPackIds: [String]) -> String {
+        let valid = selected.intersection(Set(allPackIds))
+        if valid.isEmpty { return noPackId }
+        if !allPackIds.isEmpty && valid.count == Set(allPackIds).count { return allPacksId }
+        if valid.count == 1, let only = valid.first { return only }
+        return multiPrefix + valid.sorted().joined(separator: ",")
+    }
+
+    /// Toggles a single pack ID inside the current selection (supporting multi-pack combination).
+    public static func toggling(_ packId: String, in raw: String, allPackIds: [String]) -> String {
+        var current = selectedPackIds(from: raw, allPackIds: allPackIds)
+        if current.contains(packId) {
+            current.remove(packId)
+        } else {
+            current.insert(packId)
+        }
+        return encodeSelection(current, allPackIds: allPackIds)
+    }
     public static let defaultPack = GlossaryPack(
         id: "pack_default",
         name: "默认创作词库",

@@ -299,11 +299,17 @@ struct ProjectLibraryView: View {
                 }
 
                 Menu {
-                    Button("仅移除历史记录（保留本地缓存）") {
+                    Button("移除记录并清理 Biline 缓存（推荐 · 不删原视频）", role: .destructive) {
+                        state.deleteProject(project, trashLocalFiles: true)
+                    }
+                    Button("仅移除历史记录（保留工作缓存）") {
                         state.deleteProject(project, trashLocalFiles: false)
                     }
-                    Button("移除记录 + 本地缓存移入废纸篓（不删原视频）", role: .destructive) {
-                        state.deleteProject(project, trashLocalFiles: true)
+                    if let videoPath = project.videoPath, FileManager.default.fileExists(atPath: videoPath) {
+                        Divider()
+                        Button("在访达中显示原视频…") {
+                            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: videoPath)])
+                        }
                     }
                 } label: {
                     Image(systemName: "trash")
@@ -1713,15 +1719,66 @@ struct TranslateAndPolishSheet: View {
                             .foregroundColor(BilineTheme.paperWhite)
                             .frame(width: 58, alignment: .leading)
 
-                        Picker("", selection: $selectedGlossaryPackId) {
-                            Text("全部词库（共 \(state.glossary.count) 条）").tag(GlossaryPack.allPacksId)
-                            ForEach(state.glossaryPacks) { pack in
-                                let cnt = state.glossary.filter { $0.packId == pack.id }.count
-                                Text("\(pack.name)（\(cnt) 条）").tag(pack.id)
+                        let allIds = state.glossaryPacks.map(\.id)
+                        let chosenSet = GlossaryPack.selectedPackIds(from: selectedGlossaryPackId, allPackIds: allIds)
+                        Menu {
+                            Button {
+                                selectedGlossaryPackId = GlossaryPack.allPacksId
+                            } label: {
+                                HStack {
+                                    Text("全部词库（默认 · 共 \(state.glossary.count) 条）")
+                                    if selectedGlossaryPackId == GlossaryPack.allPacksId {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
                             }
-                            Text("不使用词库").tag(GlossaryPack.noPackId)
+                            Divider()
+                            Section("可同时勾选多个词库联合参考") {
+                                ForEach(state.glossaryPacks) { pack in
+                                    let cnt = state.glossary.filter { $0.packId == pack.id }.count
+                                    Button {
+                                        selectedGlossaryPackId = GlossaryPack.toggling(pack.id, in: selectedGlossaryPackId, allPackIds: allIds)
+                                    } label: {
+                                        HStack {
+                                            Text("\(pack.name)（\(cnt) 条）")
+                                            if chosenSet.contains(pack.id) {
+                                                Image(systemName: "checkmark")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Divider()
+                            Button {
+                                selectedGlossaryPackId = GlossaryPack.noPackId
+                            } label: {
+                                HStack {
+                                    Text("不使用词库")
+                                    if selectedGlossaryPackId == GlossaryPack.noPackId {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(state.glossaryPackName(for: selectedGlossaryPackId))
+                                    .font(.system(size: 12))
+                                    .foregroundColor(BilineTheme.paperWhite)
+                                    .lineLimit(1)
+                                Spacer()
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundColor(BilineTheme.textMuted)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: 25)
+                            .background(BilineTheme.canvasBg.opacity(0.75))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                         }
-                        .labelsHidden()
+                        .menuStyle(.borderlessButton)
+                        .menuIndicator(.hidden)
+                        .focusEffectDisabled()
 
                         Button("管理") {
                             dismiss()
@@ -3199,653 +3256,11 @@ struct CostGateSheet: View {
     }
 }
 
-// MARK: - Settings Sheet (Auto Model Discovery on Key Save + Dynamic Pickers + Guardrails)
+// MARK: - Legacy SettingsSheet Alias (Routes Directly to Full-Page SettingsPageView)
 
 struct SettingsSheet: View {
-    @EnvironmentObject var state: AppState
-    @Environment(\.dismiss) private var dismiss
-    @ObservedObject private var updater = UpdateController.shared
-
-    @State private var draftSettings: AppSettings = AppSettings()
-    @State private var openAIKeyInput = ""
-    @State private var geminiKeyInput = ""
-    @State private var hasOpenAIKey = false
-    @State private var hasGeminiKey = false
-    @State private var showCustomUpdateSource = false
-
     var body: some View {
-        let openAITransModels = state.availableTranslationModels(for: .openAI)
-        let geminiTransModels = state.availableTranslationModels(for: .gemini)
-        let openAIEditorialModels = state.availableEditorialModels(for: .openAI)
-        let geminiEditorialModels = state.availableEditorialModels(for: .gemini)
-        let geminiASRModels = state.availableASRModels(for: .geminiAPI)
-        let openAIASRModels = state.availableASRModels(for: .openAIWhisper)
-
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Text("Biline 字轨 · 引擎、钥匙串与模型自动识别")
-                    .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(BilineTheme.paperWhite)
-                Spacer()
-                Button("关闭") { dismiss() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    // Appearance Mode (System / Light / Dark)
-                    GroupBox("外观主题") {
-                        HStack {
-                            Text("界面外观")
-                                .font(.system(size: 12))
-                                .foregroundColor(BilineTheme.paperWhite)
-                            Spacer()
-                            Picker("", selection: Binding(
-                                get: { state.settings.appearanceMode },
-                                set: { state.setAppearanceMode($0) }
-                            )) {
-                                ForEach(AppAppearanceMode.allCases, id: \.self) { m in
-                                    Text(m.label).tag(m)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 220)
-                        }
-                        .padding(8)
-                    }
-
-                    // Remote Software Update (Ed25519 + SHA-256, biline.duyifo.com + GitHub Releases)
-                    updateSection
-
-                    #if BILINE_OFFLINE_TESTS
-                    Text("离线验收 · 已关闭网络、钥匙串及个人词库自动读取。请勿填写真实密钥。")
-                        .foregroundStyle(.secondary)
-                    #else
-                    // Keychain API Keys + Live Auto Model Discovery
-                    GroupBox("云端 API 密钥与自动识别可用模型（仅存 macOS Keychain，查询模型 $0.00）") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            keyRow(
-                                label: "OpenAI API Key",
-                                isStored: hasOpenAIKey,
-                                input: $openAIKeyInput,
-                                onSave: {
-                                    let trimmed = openAIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    try? state.keyStore.saveKey(trimmed, for: .openAI)
-                                    openAIKeyInput = ""
-                                    hasOpenAIKey = true
-                                    state.showToast("OpenAI Key 已存入钥匙串，正在自动识别可用模型…")
-                                    Task {
-                                        await state.refreshAvailableModels(for: .openAI)
-                                        draftSettings.discoveredOpenAIModels = state.settings.discoveredOpenAIModels
-                                        draftSettings.defaultOpenAIModel = state.settings.defaultOpenAIModel
-                                        draftSettings.editorialOpenAIModel = state.settings.editorialOpenAIModel
-                                        draftSettings.modelsLastSyncedAt = state.settings.modelsLastSyncedAt
-                                    }
-                                },
-                                onDelete: {
-                                    try? state.keyStore.deleteKey(for: .openAI)
-                                    hasOpenAIKey = false
-                                }
-                            )
-                            keyRow(
-                                label: "Gemini API Key",
-                                isStored: hasGeminiKey,
-                                input: $geminiKeyInput,
-                                onSave: {
-                                    let trimmed = geminiKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    try? state.keyStore.saveKey(trimmed, for: .gemini)
-                                    geminiKeyInput = ""
-                                    hasGeminiKey = true
-                                    state.showToast("Gemini Key 已存入钥匙串，正在自动识别可用模型…")
-                                    Task {
-                                        await state.refreshAvailableModels(for: .gemini)
-                                        draftSettings.discoveredGeminiModels = state.settings.discoveredGeminiModels
-                                        draftSettings.defaultGeminiModel = state.settings.defaultGeminiModel
-                                        draftSettings.editorialGeminiModel = state.settings.editorialGeminiModel
-                                        draftSettings.geminiASRModel = state.settings.geminiASRModel
-                                        draftSettings.modelsLastSyncedAt = state.settings.modelsLastSyncedAt
-                                    }
-                                },
-                                onDelete: {
-                                    try? state.keyStore.deleteKey(for: .gemini)
-                                    hasGeminiKey = false
-                                }
-                            )
-
-                            Divider().background(BilineTheme.borderSubtle)
-
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("已自动识别模型：OpenAI \(state.settings.discoveredOpenAIModels.count) 个 · Gemini \(state.settings.discoveredGeminiModels.count) 个")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(BilineTheme.paperWhite)
-                                    if let synced = state.settings.modelsLastSyncedAt {
-                                        Text("上次同步：\(PacificTime.shortTimestamp(synced))（转写与翻译面板均可直接选用）")
-                                            .font(.system(size: 10.5))
-                                            .foregroundColor(BilineTheme.textMuted)
-                                    } else {
-                                        Text("填入 Key 后自动探测，也可点右侧按钮立即拉取账号可用模型（$0.00）。")
-                                            .font(.system(size: 10.5))
-                                            .foregroundColor(BilineTheme.textMuted)
-                                    }
-                                }
-                                Spacer()
-                                Button {
-                                    Task {
-                                        await state.refreshAvailableModels()
-                                        draftSettings.discoveredOpenAIModels = state.settings.discoveredOpenAIModels
-                                        draftSettings.discoveredGeminiModels = state.settings.discoveredGeminiModels
-                                        draftSettings.defaultOpenAIModel = state.settings.defaultOpenAIModel
-                                        draftSettings.defaultGeminiModel = state.settings.defaultGeminiModel
-                                        draftSettings.editorialOpenAIModel = state.settings.editorialOpenAIModel
-                                        draftSettings.editorialGeminiModel = state.settings.editorialGeminiModel
-                                        draftSettings.geminiASRModel = state.settings.geminiASRModel
-                                        draftSettings.openAIASRModel = state.settings.openAIASRModel
-                                        draftSettings.modelsLastSyncedAt = state.settings.modelsLastSyncedAt
-                                    }
-                                } label: {
-                                    if state.isDiscoveringModels {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Label("刷新可用模型", systemImage: "arrow.clockwise")
-                                            .font(.system(size: 11.5))
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .disabled(state.isDiscoveringModels || (!hasOpenAIKey && !hasGeminiKey))
-                            }
-
-                            Divider().background(BilineTheme.borderSubtle)
-
-                            let signingInfo = CodeSigningInspector.inspectCurrentApp()
-                            HStack(spacing: 8) {
-                                Image(systemName: signingInfo.isStableForKeychain ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
-                                    .font(.system(size: 13))
-                                    .foregroundColor(signingInfo.isStableForKeychain ? BilineTheme.green : BilineTheme.warmGold)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("应用代码签名：\(signingInfo.kind.displayTitle)")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                        .foregroundColor(BilineTheme.paperWhite)
-                                    Text(signingInfo.kind.plainSummary)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .fixedSize(horizontal: false, vertical: true)
-                                }
-                                Spacer()
-                                if !signingInfo.isStableForKeychain {
-                                    Button("复制签名命令") {
-                                        let appPath = Bundle.main.bundleURL.path
-                                        let cmd = "bash scripts/sign-app.sh --create-cert \"\(appPath)\""
-                                        NSPasteboard.general.clearContents()
-                                        NSPasteboard.general.setString(cmd, forType: .string)
-                                        state.showToast("已复制本地签名命令。旧条目仍可能需要授权。")
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                }
-                            }
-                        }
-                        .padding(8)
-                    }
-
-                    #endif
-                    // Dynamic Default Models for Translation & ASR
-                    GroupBox("默认翻译模型与语音转写模型（按版本从新到旧排序 · 不确定就选带「推荐」的）") {
-                        VStack(alignment: .leading, spacing: 9) {
-                            HStack {
-                                Text("默认翻译引擎").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                Picker("", selection: $draftSettings.defaultProvider) {
-                                    ForEach(TranslationProvider.allCases, id: \.self) { p in
-                                        Text(p.displayName).tag(p)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 220)
-                                Spacer()
-                                Button {
-                                    state.applyRecommendedLatestModels()
-                                    draftSettings.defaultOpenAIModel = state.settings.defaultOpenAIModel
-                                    draftSettings.defaultGeminiModel = state.settings.defaultGeminiModel
-                                    draftSettings.editorialOpenAIModel = state.settings.editorialOpenAIModel
-                                    draftSettings.editorialGeminiModel = state.settings.editorialGeminiModel
-                                    draftSettings.geminiASRModel = state.settings.geminiASRModel
-                                    draftSettings.openAIASRModel = state.settings.openAIASRModel
-                                } label: {
-                                    Label("一键选用最新推荐", systemImage: "sparkles")
-                                        .font(.system(size: 11, weight: .semibold))
-                                }
-                                .buttonStyle(.bordered)
-                                .tint(BilineTheme.warmGoldDim)
-                                .controlSize(.small)
-                                .help("自动将 OpenAI / Gemini 的翻译与转写默认模型全部切到当前账号最新推荐版")
-                            }
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("OpenAI 翻译模型").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                    Picker("", selection: $draftSettings.defaultOpenAIModel) {
-                                        ForEach(openAITransModels) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                }
-                                if let note = openAITransModels.first(where: { $0.id == draftSettings.defaultOpenAIModel })?.tierNote, !note.isEmpty {
-                                    Text(note)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .padding(.leading, 116)
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("Gemini 翻译模型").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                    Picker("", selection: $draftSettings.defaultGeminiModel) {
-                                        ForEach(geminiTransModels) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                }
-                                if let note = geminiTransModels.first(where: { $0.id == draftSettings.defaultGeminiModel })?.tierNote, !note.isEmpty {
-                                    Text(note)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .padding(.leading, 116)
-                                }
-                            }
-
-                            Divider().background(BilineTheme.borderSubtle)
-
-                            HStack {
-                                Text("默认审校引擎").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                Picker("", selection: $draftSettings.editorialProvider) {
-                                    ForEach(TranslationProvider.allCases, id: \.self) { p in
-                                        Text(p.displayName).tag(p)
-                                    }
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 220)
-                                Spacer()
-                                Text("独立分析模型 · 锁时间轴重排")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(BilineTheme.teal)
-                            }
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("OpenAI 审校模型").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                    Picker("", selection: $draftSettings.editorialOpenAIModel) {
-                                        ForEach(openAIEditorialModels) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                }
-                                if let note = openAIEditorialModels.first(where: { $0.id == draftSettings.editorialOpenAIModel })?.tierNote, !note.isEmpty {
-                                    Text(note)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .padding(.leading, 116)
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("Gemini 审校模型").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                    Picker("", selection: $draftSettings.editorialGeminiModel) {
-                                        ForEach(geminiEditorialModels) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                }
-                                if let note = geminiEditorialModels.first(where: { $0.id == draftSettings.editorialGeminiModel })?.tierNote, !note.isEmpty {
-                                    Text(note)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .padding(.leading, 116)
-                                }
-                            }
-
-                            Divider().background(BilineTheme.borderSubtle)
-
-                            HStack {
-                                Text("默认转写引擎").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                Picker("", selection: $draftSettings.transcriptionEngine) {
-                                    ForEach(TranscriptionEngine.allCases, id: \.self) { eng in
-                                        Text(eng.displayName).tag(eng)
-                                    }
-                                }
-                                .labelsHidden()
-                            }
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("Gemini 转写模型").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                    Picker("", selection: $draftSettings.geminiASRModel) {
-                                        ForEach(geminiASRModels) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                }
-                                if let note = geminiASRModels.first(where: { $0.id == draftSettings.geminiASRModel })?.tierNote, !note.isEmpty {
-                                    Text(note)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .padding(.leading, 116)
-                                }
-                            }
-
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack {
-                                    Text("OpenAI 转写模型").font(.system(size: 12)).frame(width: 112, alignment: .leading)
-                                    Picker("", selection: $draftSettings.openAIASRModel) {
-                                        ForEach(openAIASRModels) { m in
-                                            Text(m.displayName).tag(m.id)
-                                        }
-                                    }
-                                    .labelsHidden()
-                                }
-                                if let note = openAIASRModels.first(where: { $0.id == draftSettings.openAIASRModel })?.tierNote, !note.isEmpty {
-                                    Text(note)
-                                        .font(.system(size: 10.5))
-                                        .foregroundColor(BilineTheme.textMuted)
-                                        .padding(.leading, 116)
-                                }
-                            }
-                        }
-                        .padding(8)
-                    }
-
-                    // Local Apple Silicon Environment Diagnostics
-                    GroupBox("本机 Apple Silicon 工具链体检") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            diagRow("原生 CoreText + VideoToolbox 硬件烧录", ok: true, note: "内置免依赖（HEVC/H.264 + 音频直通）")
-                            diagRow(
-                                "whisper-cli (Metal GPU 离线转写)",
-                                ok: state.hasWhisperCLI && !state.discoveredWhisperModels.isEmpty,
-                                note: state.discoveredWhisperModels.first.map { "已发现模型：\($0.lastPathComponent)" } ?? (state.hasWhisperCLI ? "已装 CLI，未发现 Whisper 模型" : "未找到 whisper-cli")
-                            )
-                            diagRow("Apple 原生离线语音 (Speech)", ok: true, note: "已内置作为免模型回退方案")
-                            diagRow("yt-dlp (YouTube 免费探测与断点续传)", ok: state.hasYtdlp, note: state.hasYtdlp ? "已就绪" : "未安装（brew install yt-dlp）")
-                            diagRow("ffmpeg (内嵌软字幕提取)", ok: state.hasFFmpeg, note: state.ffmpegHasLibass ? "含 libass 滤镜" : "已就绪（默认走原生烧录）")
-
-                            HStack(spacing: 8) {
-                                TextField("Whisper ggml 模型文件或目录路径（留空自动探测）", text: $draftSettings.whisperModelPath)
-                                    .textFieldStyle(.roundedBorder)
-                                Button("选择模型…") {
-                                    let p = NSOpenPanel()
-                                    p.canChooseFiles = true
-                                    p.canChooseDirectories = true
-                                    if p.runModal() == .OK, let u = p.url {
-                                        draftSettings.whisperModelPath = u.path
-                                    }
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-                        .padding(8)
-                    }
-
-                    // Budget & Chunk Guardrails
-                    GroupBox("缓存、预算与确认") {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Text("按已记账金额检查月预算 (USD)").font(.system(size: 12))
-                                Spacer()
-                                TextField("10.0", value: $draftSettings.monthlyBudgetLimitUSD, format: .number)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 90)
-                            }
-                            HStack {
-                                Text("选区小额免确认阈值 (USD)").font(.system(size: 12))
-                                Spacer()
-                                TextField("0.05", value: $draftSettings.autoConfirmThresholdUSD, format: .number)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 90)
-                            }
-                            Stepper("翻译滑窗分块大小：每块 \(draftSettings.chunkSizeCues) 句", value: $draftSettings.chunkSizeCues, in: 10...50, step: 5)
-                                .font(.system(size: 12))
-                        }
-                        .padding(8)
-                    }
-                }
-            }
-
-            HStack {
-                Spacer()
-                Button("取消") { dismiss() }
-                    .buttonStyle(.bordered)
-                Button("保存设置") {
-                    // The system menu can change the theme while this sheet is open.
-                    var updated = draftSettings
-                    updated.appearanceMode = state.settings.appearanceMode
-                    state.saveSettings(updated)
-                    state.showToast("设置已保存")
-                    dismiss()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(BilineTheme.warmGoldDim)
-            }
-        }
-        .padding(20)
-        .frame(width: 630, height: 600)
-        .background(BilineTheme.canvasBg)
-        .onAppear {
-            draftSettings = state.settings
-            hasOpenAIKey = state.keyStore.hasKey(for: .openAI)
-            hasGeminiKey = state.keyStore.hasKey(for: .gemini)
-        }
-    }
-
-    private func keyRow(label: String, isStored: Bool, input: Binding<String>, onSave: @escaping () -> Void, onDelete: @escaping () -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(label).font(.system(size: 12, weight: .semibold)).foregroundColor(BilineTheme.paperWhite)
-                PillBadge(text: isStored ? "已存入钥匙串" : "未配置", color: isStored ? BilineTheme.green : BilineTheme.textMuted)
-                Spacer()
-                if isStored {
-                    Button("移除", role: .destructive, action: onDelete)
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundColor(BilineTheme.red)
-                }
-            }
-            HStack(spacing: 8) {
-                SecureField("粘贴新 Key（保存后不回显并自动探测模型）", text: input)
-                    .textFieldStyle(.roundedBorder)
-                Button("存入并识别模型", action: onSave)
-                    .buttonStyle(.bordered)
-                    .disabled(input.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-    }
-
-    private func diagRow(_ title: String, ok: Bool, note: String) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: ok ? "checkmark.circle.fill" : "exclamationmark.circle.fill")
-                .foregroundColor(ok ? BilineTheme.green : BilineTheme.warmGold)
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(BilineTheme.paperWhite)
-            Spacer()
-            Text(note)
-                .font(.system(size: 11))
-                .foregroundColor(BilineTheme.textSecondary)
-        }
-    }
-
-    @ViewBuilder
-    private var updateSection: some View {
-        GroupBox("软件更新（直连官网与 GitHub Releases）") {
-            VStack(alignment: .leading, spacing: 9) {
-                HStack(spacing: 8) {
-                    Text("当前版本 v\(updater.currentVersion) (\(updater.currentBuild))")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(BilineTheme.paperWhite)
-                    if updater.isOfflineBuild {
-                        PillBadge(text: "离线验收已禁用", color: BilineTheme.textMuted)
-                    } else if updater.verifiesSignatures {
-                        PillBadge(text: "Ed25519 + SHA-256", color: BilineTheme.green)
-                    } else {
-                        PillBadge(text: "GitHub 官方 SHA-256", color: BilineTheme.warmGold)
-                    }
-                    Spacer()
-                    Button("官网") {
-                        if let url = URL(string: "https://biline.duyifo.com") {
-                            NSWorkspace.shared.open(url)
-                        }
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11))
-                    .foregroundColor(BilineTheme.warmGold)
-                    .disabled(updater.isOfflineBuild)
-
-                    Button(updater.isBusy ? "处理中…" : "检查更新") {
-                        updater.checkNow()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(updater.isOfflineBuild || updater.isBusy)
-                }
-
-                if updater.isOfflineBuild {
-                    Text("离线验收包不联网检查更新；正式发布版支持从 biline.duyifo.com 与 GitHub Releases 验签检查并一键升级。")
-                        .font(.system(size: 11))
-                        .foregroundColor(BilineTheme.textMuted)
-                } else {
-                    HStack(spacing: 16) {
-                        Toggle("启动时自动检查（每 24 小时一次）", isOn: $updater.autoCheck)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11.5))
-                        Toggle("接收测试版（Beta）", isOn: $updater.includeBeta)
-                            .toggleStyle(.checkbox)
-                            .font(.system(size: 11.5))
-                        Spacer()
-                        Button(showCustomUpdateSource ? "收起镜像" : "自定义源") {
-                            showCustomUpdateSource.toggle()
-                        }
-                        .buttonStyle(.plain)
-                        .font(.system(size: 11))
-                        .foregroundColor(BilineTheme.textSecondary)
-                    }
-
-                    updateStatusView
-
-                    if showCustomUpdateSource {
-                        HStack(spacing: 8) {
-                            TextField("自定义更新源（留空默认 biline.duyifo.com + GitHub）", text: $updater.customBaseURL)
-                                .textFieldStyle(.roundedBorder)
-                                .font(.system(size: 11))
-                            if !updater.customBaseURL.isEmpty {
-                                Button("恢复默认") { updater.customBaseURL = "" }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(8)
-        }
-    }
-
-    @ViewBuilder
-    private var updateStatusView: some View {
-        switch updater.state {
-        case .idle:
-            if let last = updater.lastCheckedAt {
-                Text("上次检查：\(last.formatted(date: .abbreviated, time: .shortened))")
-                    .font(.system(size: 11))
-                    .foregroundColor(BilineTheme.textMuted)
-            }
-        case .checking:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("正在检查 biline.duyifo.com 与 GitHub Releases…")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(BilineTheme.textSecondary)
-            }
-        case .upToDate:
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .foregroundColor(BilineTheme.green)
-                Text("已是最新版本（v\(updater.currentVersion)）。")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(BilineTheme.paperWhite)
-            }
-        case .available(let release):
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Image(systemName: "arrow.down.circle.fill")
-                        .foregroundColor(BilineTheme.warmGold)
-                    Text("发现新版本 v\(release.version)")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(BilineTheme.paperWhite)
-                    if release.size > 0 {
-                        Text(ByteCountFormatter.string(fromByteCount: Int64(release.size), countStyle: .file))
-                            .font(.system(size: 11))
-                            .foregroundColor(BilineTheme.textMuted)
-                    }
-                    Spacer()
-                    Button("跳过") { updater.skipCurrentRelease() }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    Button("下载并安装") { updater.downloadAndInstall() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(BilineTheme.warmGoldDim)
-                        .controlSize(.small)
-                }
-                if !release.displayNotes.isEmpty {
-                    Text(release.displayNotes)
-                        .font(.system(size: 11))
-                        .foregroundColor(BilineTheme.textSecondary)
-                        .lineLimit(4)
-                }
-            }
-            .padding(8)
-            .background(BilineTheme.cardBg)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-        case .downloading(let progress):
-            HStack(spacing: 8) {
-                ProgressView(value: progress)
-                    .frame(maxWidth: 260)
-                Text("下载中 \(Int(progress * 100))%…")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(BilineTheme.textSecondary)
-                Spacer()
-                Button("取消") { updater.cancelDownload() }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-            }
-        case .installing:
-            HStack(spacing: 6) {
-                ProgressView().controlSize(.small)
-                Text("正在校验签名与 SHA-256 并准备替换重启…")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(BilineTheme.warmGold)
-            }
-        case .installedInFinder(let url):
-            Text("更新包已校验解压至访达（\(url.lastPathComponent)），请保存未提交草稿后手动替换 /Applications/Biline.app。")
-                .font(.system(size: 11))
-                .foregroundColor(BilineTheme.warmGold)
-        case .failed(let message):
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundColor(BilineTheme.red)
-                Text(message)
-                    .font(.system(size: 11))
-                    .foregroundColor(BilineTheme.red)
-                    .lineLimit(3)
-            }
-        case .offlineDisabled:
-            EmptyView()
-        }
+        SettingsPageView()
     }
 }
 
@@ -3886,6 +3301,30 @@ struct TranscribeSheet: View {
             return String(format: "%02d:%02d", m, Int(s.rounded()))
         }
         return String(format: "%02d:%04.1f", m, s)
+    }
+
+    private func formatEstimatedDuration(_ effectiveSeconds: Double, engine: TranscriptionEngine) -> String {
+        let rate: Double
+        let floorSec: Double
+        switch engine {
+        case .geminiAPI:
+            rate = 0.11; floorSec = 6
+        case .openAIWhisper:
+            rate = 0.14; floorSec = 6
+        case .localWhisper:
+            rate = 0.12; floorSec = 5
+        case .localAppleSpeech:
+            rate = 0.22; floorSec = 4
+        }
+        let est = max(floorSec, effectiveSeconds * rate)
+        let low = max(3, Int((est * 0.75).rounded()))
+        let high = max(low + 3, Int((est * 1.35).rounded()))
+        if high < 60 {
+            return "约 \(low)–\(high) 秒"
+        }
+        let lowM = max(1, Int((Double(low) / 60.0).rounded(.down)))
+        let highM = max(lowM, Int((Double(high) / 60.0).rounded(.up)))
+        return lowM == highM ? "约 \(lowM) 分钟" : "约 \(lowM)–\(highM) 分钟"
     }
 
     var body: some View {
@@ -4066,21 +3505,73 @@ struct TranscribeSheet: View {
                     Divider().opacity(0.5).padding(.leading, 13)
                 }
 
-                // Glossary & Language Row
+                // Glossary (Multi-Pack Checkable) & Language Row
                 HStack(spacing: 10) {
                     Text("词库语言")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
                         .frame(width: 58, alignment: .leading)
-                    Picker("", selection: $selectedGlossaryPackId) {
-                        Text("全部词库（\(state.glossary.count) 条）").tag(GlossaryPack.allPacksId)
-                        ForEach(state.glossaryPacks) { pack in
-                            let cnt = state.glossary.filter { $0.packId == pack.id }.count
-                            Text("\(pack.name)（\(cnt) 条）").tag(pack.id)
+
+                    let allIds = state.glossaryPacks.map(\.id)
+                    let chosenSet = GlossaryPack.selectedPackIds(from: selectedGlossaryPackId, allPackIds: allIds)
+                    Menu {
+                        Button {
+                            selectedGlossaryPackId = GlossaryPack.allPacksId
+                        } label: {
+                            HStack {
+                                Text("全部词库（默认 · \(state.glossary.count) 条）")
+                                if selectedGlossaryPackId == GlossaryPack.allPacksId {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
                         }
-                        Text("不使用词库").tag(GlossaryPack.noPackId)
+                        Divider()
+                        Section("可同时勾选多个词库联合参考") {
+                            ForEach(state.glossaryPacks) { pack in
+                                let cnt = state.glossary.filter { $0.packId == pack.id }.count
+                                Button {
+                                    selectedGlossaryPackId = GlossaryPack.toggling(pack.id, in: selectedGlossaryPackId, allPackIds: allIds)
+                                } label: {
+                                    HStack {
+                                        Text("\(pack.name)（\(cnt) 条）")
+                                        if chosenSet.contains(pack.id) {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                        Button {
+                            selectedGlossaryPackId = GlossaryPack.noPackId
+                        } label: {
+                            HStack {
+                                Text("不使用词库")
+                                if selectedGlossaryPackId == GlossaryPack.noPackId {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text(state.glossaryPackName(for: selectedGlossaryPackId))
+                                .font(.system(size: 12))
+                                .foregroundColor(BilineTheme.paperWhite)
+                                .lineLimit(1)
+                            Spacer()
+                            Image(systemName: "chevron.up.chevron.down")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundColor(BilineTheme.textMuted)
+                        }
+                        .padding(.horizontal, 9)
+                        .frame(height: 25)
+                        .background(BilineTheme.canvasBg.opacity(0.75))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
-                    .labelsHidden()
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .focusEffectDisabled()
 
                     Picker("", selection: $selectedLanguage) {
                         ForEach(languageOptions, id: \.code) { opt in
@@ -4209,31 +3700,41 @@ struct TranscribeSheet: View {
                     Spacer()
                     Button("打开设置") {
                         dismiss()
-                        state.showSettingsSheet = true
+                        state.openSettings(tab: .apiAndModels)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
             }
 
-            // Calm Hairline Footer Bar
+            // Calm Hairline Footer Bar (Estimated Duration + Estimated Cost Side-by-Side)
             Divider().opacity(0.6)
 
             HStack(alignment: .center, spacing: 10) {
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "clock")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(BilineTheme.teal)
+                            Text("预计 \(formatEstimatedDuration(effectiveDurSec, engine: selectedEngine))")
+                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(BilineTheme.teal)
+                        }
+                        Text("·")
+                            .foregroundColor(BilineTheme.textMuted)
                         Text(mayRescue
-                             ? String(format: "预估 $%.4f · 补听另估 $%.4f", estimate.estimatedCostUSD, rescueEstimate)
+                             ? String(format: "预估 $%.4f（补听另估 $%.4f）", estimate.estimatedCostUSD, rescueEstimate)
                              : (selectedEngine.isCloudAPI ? String(format: "预估 ~$%.4f", estimate.estimatedCostUSD) : "$0.00（本机离线）"))
-                            .font(.system(size: 14.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 14, weight: .semibold, design: .monospaced))
                             .foregroundColor(selectedEngine.isCloudAPI || mayRescue ? BilineTheme.warmGold : BilineTheme.green)
-                        Text("· \(estimate.modelId) · \(estimate.totalChunks) 块 · 词库 \(chosenGlossaryCount) 条")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundColor(BilineTheme.textSecondary)
-                            .lineLimit(1)
                     }
+                    Text("\(estimate.modelId) · \(estimate.totalChunks) 块 · 词库 \(chosenGlossaryCount) 条" + (selectedEngine.isCloudAPI ? " · 最终扣费以服务商官方账单为准" : " · 单行智能断句"))
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .lineLimit(1)
                     Text(state.cues.isEmpty
-                         ? "单行智能断句 · 按段复用匹配缓存"
+                         ? "按段复用本地去重缓存，避免重复计费"
                          : (isRangeMode ? "仅替换该时间段字幕，保留其余 \(state.cues.count) 句原文与译文不动" : "整片转写将替换当前 \(state.cues.count) 句原文"))
                         .font(.system(size: 10.5))
                         .foregroundColor(BilineTheme.textMuted)

@@ -56,16 +56,47 @@ public enum SegmentationAndQC {
     }
 
     public static func resolveNSFont(name: String, size: CGFloat, weight: Int) -> NSFont {
+        // 1. Exact PostScript face name (e.g. "PingFangSC-Semibold", "AvenirNext-DemiBold")
         if let exact = NSFont(name: name, size: size) {
+            // If the user selected a family name that also happens to resolve as a Regular face
+            // (e.g. "Helvetica Neue" or a custom installed macOS font family), apply the requested weight.
+            let isPostScriptFace = name.contains("-")
+            if isPostScriptFace || weight <= 450 {
+                return exact
+            }
+            let appKitWeight: Int
+            switch weight {
+            case ..<450: appKitWeight = 5
+            case 450..<550: appKitWeight = 6
+            case 550..<650: appKitWeight = 8
+            default: appKitWeight = 9
+            }
+            let traits: NSFontTraitMask = weight >= 600 ? .boldFontMask : []
+            if let weighted = NSFontManager.shared.font(withFamily: exact.familyName ?? name, traits: traits, weight: appKitWeight, size: size) {
+                return weighted
+            }
             return exact
         }
+
+        // 2. Installed macOS font family name (supports every font installed in Font Book!)
+        let appKitWeight: Int
         let nsWeight: NSFont.Weight
         switch weight {
-        case ..<450: nsWeight = .regular
-        case 450..<550: nsWeight = .medium
-        case 550..<650: nsWeight = .semibold
-        default: nsWeight = .bold
+        case ..<450:
+            appKitWeight = 5; nsWeight = .regular
+        case 450..<550:
+            appKitWeight = 6; nsWeight = .medium
+        case 550..<650:
+            appKitWeight = 8; nsWeight = .semibold
+        default:
+            appKitWeight = 9; nsWeight = .bold
         }
+        let traits: NSFontTraitMask = weight >= 600 ? .boldFontMask : []
+        if let familyFont = NSFontManager.shared.font(withFamily: name, traits: traits, weight: appKitWeight, size: size)
+            ?? NSFontManager.shared.font(withFamily: name, traits: [], weight: 5, size: size) {
+            return familyFont
+        }
+
         if name.lowercased().contains("pingfang") {
             if let pf = NSFont(name: weight >= 600 ? "PingFangSC-Semibold" : (weight >= 500 ? "PingFangSC-Medium" : "PingFangSC-Regular"), size: size) {
                 return pf

@@ -9,6 +9,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     case studio = "studio"
     case glossary = "glossary"
     case records = "records"
+    case settings = "settings"
 
     var id: String { rawValue }
 
@@ -17,6 +18,7 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .studio: return "工作台"
         case .glossary: return "术语词库"
         case .records: return "历史记录"
+        case .settings: return "设置"
         }
     }
 
@@ -25,6 +27,34 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .studio: return "captions.bubble"
         case .glossary: return "book.closed"
         case .records: return "clock.arrow.circlepath"
+        case .settings: return "gearshape"
+        }
+    }
+}
+
+enum SettingsPageTab: String, CaseIterable, Identifiable {
+    case apiAndModels = "api_models"
+    case billingAndCache = "billing_cache"
+    case appearanceAndTools = "appearance_tools"
+    case updatesAndAbout = "updates_about"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .apiAndModels: return "API 与模型"
+        case .billingAndCache: return "费用与缓存"
+        case .appearanceAndTools: return "外观与工具链"
+        case .updatesAndAbout: return "更新与关于"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .apiAndModels: return "sparkles.rectangle.stack"
+        case .billingAndCache: return "gauge.with.dots.needle.33percent"
+        case .appearanceAndTools: return "paintpalette"
+        case .updatesAndAbout: return "arrow.triangle.2.circlepath.circle"
         }
     }
 }
@@ -186,6 +216,7 @@ final class AppState: ObservableObject {
 
     @Published var selectedSection: SidebarSection = .studio
     @Published var selectedRecordsTab: RecordsTab = .library
+    @Published var selectedSettingsTab: SettingsPageTab = .apiAndModels
     @Published var settings: AppSettings
     @Published var projects: [BilineProject] = []
     @Published var activeProject: BilineProject?
@@ -278,6 +309,13 @@ final class AppState: ObservableObject {
     }
 
     @Published var showSettingsSheet: Bool = false
+
+    func openSettings(tab: SettingsPageTab? = nil) {
+        if let window = workspaceHost?.window { studioFocus.resign(in: window) }
+        if let tab { selectedSettingsTab = tab }
+        selectedSection = .settings
+        showSettingsSheet = false
+    }
     @Published var pendingCostGate: PendingCostGate?
     @Published var toastMessage: String?
     @Published var isBusy: Bool = false
@@ -448,6 +486,14 @@ final class AppState: ObservableObject {
                 case "cinema":
                     self.selectedSection = .studio
                     self.showCinemaPreview = true
+                case "settings":
+                    self.openSettings(tab: .apiAndModels)
+                case "settings_billing":
+                    self.openSettings(tab: .billingAndCache)
+                case "settings_tools":
+                    self.openSettings(tab: .appearanceAndTools)
+                case "settings_updates":
+                    self.openSettings(tab: .updatesAndAbout)
                 default:
                     break
                 }
@@ -993,6 +1039,45 @@ final class AppState: ObservableObject {
         let root = workRoot
         guard FileManager.default.fileExists(atPath: root.path) else { return 0 }
         return Self.directorySizeBytes(at: root)
+    }
+
+    @discardableResult
+    func trashAllSafeWorkCaches() -> (trashedDirs: Int, freedBytes: Int64) {
+        guard Self.runningProjects.isEmpty else {
+            showToast("有工程正在处理中，暂不清理临时缓存。")
+            return (0, 0)
+        }
+        let fm = FileManager.default
+        let root = workRoot
+        guard fm.fileExists(atPath: root.path),
+              let children = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            showToast("当前没有可清理的临时工作缓存")
+            return (0, 0)
+        }
+        let inputs = projects.flatMap { [$0.videoPath, $0.sourceSubtitlePath].compactMap { $0 } }
+        var trashedDirs = 0
+        var freedBytes: Int64 = 0
+        for dir in children {
+            guard (try? dir.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+                  let pid = UUID(uuidString: dir.lastPathComponent) else { continue }
+            guard (try? ExportDestination.canTrashWorkDirectory(dir, root: root, projectID: pid, sourcePaths: inputs)) == true else {
+                continue
+            }
+            let bytes = Self.directorySizeBytes(at: dir)
+            if (try? fm.trashItem(at: dir, resultingItemURL: nil)) != nil {
+                trashedDirs += 1
+                freedBytes += bytes
+            }
+        }
+        if trashedDirs > 0 {
+            let readable = Self.formatBytes(freedBytes)
+            log(.info, tag: "CLEAN", "已将 \(trashedDirs) 个临时工作缓存目录（约 \(readable)）移入废纸篓，未触碰原视频与 AI 去重缓存。")
+            showToast("已将 \(trashedDirs) 个临时缓存目录（\(readable)）移入废纸篓")
+            objectWillChange.send()
+        } else {
+            showToast("当前没有可安全清理的临时工作缓存")
+        }
+        return (trashedDirs, freedBytes)
     }
 
     @discardableResult
@@ -2863,6 +2948,9 @@ final class AppState: ObservableObject {
         let base: [GlossaryEntry]
         if packId == GlossaryPack.allPacksId {
             base = glossary
+        } else if packId.hasPrefix(GlossaryPack.multiPrefix) {
+            let selectedIds = GlossaryPack.selectedPackIds(from: packId, allPackIds: glossaryPacks.map(\.id))
+            base = glossary.filter { selectedIds.contains($0.packId) }
         } else {
             base = glossary.filter { $0.packId == packId }
         }
@@ -2878,6 +2966,14 @@ final class AppState: ObservableObject {
     func glossaryPackName(for packId: String) -> String {
         if packId == GlossaryPack.noPackId { return "不使用词库" }
         if packId == GlossaryPack.allPacksId { return "全部词库（\(glossary.count) 条）" }
+        if packId.hasPrefix(GlossaryPack.multiPrefix) {
+            let ids = GlossaryPack.selectedPackIds(from: packId, allPackIds: glossaryPacks.map(\.id))
+            let names = glossaryPacks.filter { ids.contains($0.id) }.map(\.name)
+            let count = glossaryEntries(forPackId: packId).count
+            if names.isEmpty { return "全部词库（\(glossary.count) 条）" }
+            if names.count == 1 { return "\(names[0])（\(count) 条）" }
+            return "\(names.joined(separator: " + "))（\(count) 条）"
+        }
         return glossaryPacks.first(where: { $0.id == packId })?.name ?? "默认创作词库"
     }
 
@@ -2887,6 +2983,12 @@ final class AppState: ObservableObject {
         activeProject = p
         guard persistActiveProject() else { return }
         projects = store.loadProjects()
+    }
+
+    func toggleActiveProjectGlossaryPack(_ packId: String) {
+        guard let p = activeProject else { return }
+        let next = GlossaryPack.toggling(packId, in: p.selectedGlossaryPackId, allPackIds: glossaryPacks.map(\.id))
+        setActiveProjectGlossaryPack(next)
     }
 
     @discardableResult
@@ -3374,17 +3476,48 @@ final class AppState: ObservableObject {
     }
 
     func saveCurrentStyleAsPreset(name: String) {
-        guard let style = activeProject?.customStyle else { return }
+        guard var project = activeProject else { return }
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        var copy = style
+        var copy = project.customStyle
         copy.id = "custom_\(UUID().uuidString.prefix(8))"
         copy.name = trimmed
         copy.isBuiltIn = false
         try? store.saveStylePreset(copy)
         stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        project.stylePresetId = copy.id
+        activeProject = project
+        persistActiveProject()
         broadcastSync(.bilineStylePresetsChanged)
-        showToast("已保存预设「\(trimmed)」")
+        showToast("已保存自建预设「\(trimmed)」（本机持久保存，所有工程通用）")
+    }
+
+    func overwriteCustomStylePreset(_ preset: SubtitleStylePreset) {
+        guard !preset.isBuiltIn, let current = activeProject?.customStyle else { return }
+        var copy = current
+        copy.id = preset.id
+        copy.name = preset.name
+        copy.isBuiltIn = false
+        try? store.saveStylePreset(copy)
+        stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        broadcastSync(.bilineStylePresetsChanged)
+        showToast("已用当前样式更新预设「\(preset.name)」")
+    }
+
+    func deleteCustomStylePreset(_ preset: SubtitleStylePreset) {
+        guard !preset.isBuiltIn else {
+            showToast("内置预设不可删除")
+            return
+        }
+        try? store.deleteStylePreset(id: preset.id)
+        stylePresets = SubtitleStylePreset.builtInPresets + store.loadCustomStylePresets()
+        if var p = activeProject, p.stylePresetId == preset.id {
+            p.stylePresetId = SubtitleStylePreset.builtInPresets.first?.id ?? "cinema_warm"
+            activeProject = p
+            persistActiveProject()
+        }
+        broadcastSync(.bilineStylePresetsChanged)
+        showToast("已删除自建预设「\(preset.name)」")
     }
 
     var protectedSourceURLs: [URL] {

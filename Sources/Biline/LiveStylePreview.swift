@@ -12,8 +12,10 @@ struct StyleTypeface: Identifiable, Sendable {
 
     static let chinese: [Self] = [
         .init(id: "苹方", faces: [400: "PingFangSC-Regular", 500: "PingFangSC-Medium", 600: "PingFangSC-Semibold"]),
+        .init(id: "冬青黑体", faces: [400: "HiraginoSansGB-W3", 700: "HiraginoSansGB-W6"]),
         .init(id: "华文宋体", faces: [400: "STSongti-SC-Regular", 700: "STSongti-SC-Bold"]),
-        .init(id: "冬青黑体", faces: [400: "HiraginoSansGB-W3", 700: "HiraginoSansGB-W6"])
+        .init(id: "华文黑体", faces: [400: "STHeitiSC-Light", 600: "STHeitiSC-Medium"]),
+        .init(id: "楷体", faces: [400: "STKaitiSC-Regular", 700: "STKaitiSC-Bold"]),
     ]
     static let original: [Self] = [
         .init(id: "SF Pro", faces: [400: "SFProText-Regular", 500: "SFProText-Medium",
@@ -21,8 +23,24 @@ struct StyleTypeface: Identifiable, Sendable {
         .init(id: "Helvetica Neue", faces: [400: "HelveticaNeue", 500: "HelveticaNeue-Medium",
                                              700: "HelveticaNeue-Bold"]),
         .init(id: "Avenir Next", faces: [400: "AvenirNext-Regular", 500: "AvenirNext-Medium",
-                                          600: "AvenirNext-DemiBold", 700: "AvenirNext-Bold"])
+                                          600: "AvenirNext-DemiBold", 700: "AvenirNext-Bold"]),
+        .init(id: "Georgia", faces: [400: "Georgia", 700: "Georgia-Bold"]),
+        .init(id: "Futura", faces: [500: "Futura-Medium", 700: "Futura-Bold"]),
     ]
+
+    /// All font families installed on this Mac (via AppKit NSFontManager), excluding private dot-prefixed families.
+    static let installedMacFamilies: [String] = {
+        NSFontManager.shared.availableFontFamilies
+            .filter { !$0.hasPrefix(".") && !$0.isEmpty }
+            .sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }()
+
+    static func displayName(for fontName: String, curated: [Self]) -> String {
+        if let matched = curated.first(where: { $0.contains(fontName) }) {
+            return matched.id
+        }
+        return fontName
+    }
 
     var availableWeights: [Int] { faces.keys.sorted() }
     func contains(_ name: String) -> Bool { faces.values.contains(name) }
