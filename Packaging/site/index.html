@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-lang="zh">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Biline · 字轨 — 给 Mac 创作者的原生双语字幕工作台</title>
+  <meta name="description" content="Biline · 字轨：Apple Silicon 原生 macOS 双语字幕工作台。达芬奇 Edit 剪辑页布局、四引擎语音转写、AI 智能审校重排、水平对齐五处像素同步、VideoToolbox 硬件烧录与 Ed25519 安全远端更新。免费开源（MIT）。" />
+  <link rel="icon" type="image/png" href="./assets/app-icon.png" />
+  <style>
+    :root {
+      --bg-deep: #15120f;
+      --bg-elev: #1e1915;
+      --bg-card: rgba(34, 28, 23, 0.78);
+      --bg-card-hover: rgba(44, 36, 29, 0.92);
+      --border: rgba(240, 214, 174, 0.12);
+      --border-strong: rgba(240, 194, 122, 0.28);
+      --text: #f3ece2;
+      --text-dim: #b9aa96;
+      --text-mute: #887968;
+      --gold: #f6c95e;
+      --gold-deep: #c98a2c;
+      --gold-soft: rgba(246, 201, 94, 0.13);
+      --teal: #5cb5ad;
+      --teal-soft: rgba(92, 181, 173, 0.14);
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", sans-serif;
+      --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --radius: 18px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html {
+      scroll-behavior: smooth;
+      background: var(--bg-deep);
+      color: var(--text);
+      font-family: var(--font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      min-height: 100vh;
+      overflow-x: hidden;
+      line-height: 1.65;
+      background:
+        radial-gradient(900px 540px at 14% -8%, rgba(201, 138, 44, 0.18), transparent 60%),
+        radial-gradient(760px 480px at 88% 6%, rgba(92, 181, 173, 0.11), transparent 58%),
+        var(--bg-deep);
+    }
+
+    [data-lang="en"] .zh-only { display: none !important; }
+    [data-lang="zh"] .en-only { display: none !important; }
+
+    a { color: var(--gold); text-decoration: none; }
+    a:hover { opacity: 0.88; }
+
+    .wrap {
+      max-width: 1160px;
+      width: 100%;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+    main, section, .card, .strip-card, .tbl-wrap, .codebox { min-width: 0; max-width: 100%; }
+
+    /* Nav */
+    .nav {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      background: rgba(21, 18, 15, 0.76);
+      border-bottom: 1px solid var(--border);
+    }
+    .nav-in {
+      height: 62px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text);
+      font-weight: 600;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+    .brand img {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.4);
+    }
+    .brand small {
+      color: var(--text-mute);
+      font-weight: 400;
+      font-size: 12px;
+      margin-left: 2px;
+    }
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      font-size: 13.5px;
+    }
+    .nav-links a { color: var(--text-dim); transition: color .18s; }
+    .nav-links a:hover { color: var(--text); }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .lang-btn {
+      background: rgba(243, 236, 226, 0.06);
+      border: 1px solid var(--border);
+      color: var(--text-dim);
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .lang-btn:hover { color: var(--text); border-color: var(--border-strong); }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 11px 20px;
+      border-radius: 999px;
+      font-size: 14px;
+      font-weight: 500;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: transform .16s ease, box-shadow .16s ease, background .16s ease;
+    }
+    .btn:hover { transform: translateY(-1px); opacity: 1; }
+    .btn-primary {
+      background: linear-gradient(180deg, #f2c057 0%, #c98a2c 100%);
+      color: #1c1610;
+      box-shadow: 0 8px 26px rgba(201, 138, 44, 0.28);
+    }
+    .btn-secondary {
+      background: rgba(243, 236, 226, 0.07);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .btn-secondary:hover { border-color: var(--border-strong); background: rgba(243, 236, 226, 0.11); }
+    .btn-sm { padding: 7px 14px; font-size: 13px; }
+
+    /* Hero */
+    .hero {
+      padding: 68px 0 48px;
+      text-align: center;
+    }
+    .pill-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 5px 13px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      color: var(--gold);
+      background: var(--gold-soft);
+      border: 1px solid rgba(246, 201, 94, 0.25);
+      margin-bottom: 20px;
+    }
+    .pill-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--teal);
+    }
+    h1 {
+      font-size: clamp(32px, 5vw, 54px);
+      line-height: 1.16;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      max-width: 820px;
+      margin: 0 auto 18px;
+    }
+    .accent {
+      background: linear-gradient(95deg, #f8d47b 0%, #e49c3d 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    .hero-sub {
+      color: var(--text-dim);
+      font-size: clamp(15px, 1.8vw, 18px);
+      max-width: 680px;
+      margin: 0 auto 28px;
+    }
+    .hero-cta {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .hero-meta {
+      font-size: 12.5px;
+      color: var(--text-mute);
+      font-family: var(--font-mono);
+      margin-bottom: 36px;
+    }
+
+    /* Interactive Dark/Light Studio Preview */
+    .stage-wrap {
+      position: relative;
+      max-width: 1080px;
+      margin: 0 auto;
+    }
+    .stage-switch {
+      display: inline-flex;
+      gap: 4px;
+      padding: 4px;
+      border-radius: 999px;
+      background: rgba(34, 28, 23, 0.85);
+      border: 1px solid var(--border);
+      margin-bottom: 16px;
+    }
+    .stage-switch button {
+      background: transparent;
+      border: none;
+      color: var(--text-dim);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 12.5px;
+      cursor: pointer;
+    }
+    .stage-switch button.active {
+      background: var(--gold-soft);
+      color: var(--gold);
+    }
+    .stage-frame {
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid var(--border-strong);
+      background: #1b1713;
+      box-shadow: 0 28px 80px rgba(0, 0, 0, 0.55);
+    }
+    .stage-frame img {
+      width: 100%;
+      height: auto;
+      display: block;
+    }
+    .stage-frame img.hidden { display: none; }
+
+    /* Sections */
+    section.block {
+      padding: 64px 0;
+    }
+    .sec-head {
+      margin-bottom: 32px;
+    }
+    .sec-eyebrow {
+      font-size: 12px;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--gold);
+      margin-bottom: 8px;
+    }
+    h2 {
+      font-size: clamp(24px, 3vw, 34px);
+      letter-spacing: -0.02em;
+      margin-bottom: 10px;
+    }
+    .sec-desc {
+      color: var(--text-dim);
+      max-width: 640px;
+      font-size: 15px;
+    }
+
+    /* Feature Grid */
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 22px;
+      transition: border-color .18s, transform .18s;
+    }
+    .card:hover { border-color: var(--border-strong); transform: translateY(-2px); }
+    .card-kicker {
+      display: inline-block;
+      font-size: 11.5px;
+      color: var(--gold);
+      background: var(--gold-soft);
+      padding: 3px 9px;
+      border-radius: 999px;
+      margin-bottom: 12px;
+    }
+    .card h3 {
+      font-size: 17px;
+      margin-bottom: 8px;
+      letter-spacing: -0.01em;
+    }
+    .card p {
+      font-size: 14px;
+      color: var(--text-dim);
+    }
+
+    /* Burn-in alignment strip */
+    .strip-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 20px;
+      margin-bottom: 20px;
+    }
+    .strip-card img {
+      width: 100%;
+      height: auto;
+      border-radius: 10px;
+      display: block;
+      margin-bottom: 12px;
+    }
+    .strip-cap {
+      font-size: 13px;
+      color: var(--text-dim);
+    }
+
+    /* Table */
+    .tbl-wrap {
+      overflow-x: auto;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 14px;
+    }
+    th, td {
+      text-align: left;
+      padding: 14px 18px;
+      border-bottom: 1px solid var(--border);
+    }
+    th {
+      color: var(--text-mute);
+      font-weight: 500;
+      font-size: 12.5px;
+    }
+    tr:last-child td { border-bottom: none; }
+
+    /* Code box */
+    .codebox {
+      position: relative;
+      background: #120f0c;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: #e8dcc8;
+      overflow-x: auto;
+      margin-top: 10px;
+    }
+    .copy-btn {
+      position: absolute;
+      top: 10px;
+      right: 10px;
+      background: rgba(246, 201, 94, 0.14);
+      border: 1px solid rgba(246, 201, 94, 0.25);
+      color: var(--gold);
+      font-size: 11.5px;
+      padding: 4px 10px;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+
+    .badge-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .badge {
+      font-size: 12px;
+      color: var(--teal);
+      background: var(--teal-soft);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+    }
+
+    footer {
+      border-top: 1px solid var(--border);
+      padding: 36px 0 48px;
+      color: var(--text-mute);
+      font-size: 13px;
+    }
+    .foot-in {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+    }
+    .foot-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+    }
+    .foot-links a { color: var(--text-dim); }
+
+    @media (max-width: 900px) {
+      .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .nav-links { display: none; }
+    }
+    @media (max-width: 640px) {
+      .wrap { padding: 0 16px; }
+      .grid-3, .grid-2 { grid-template-columns: 1fr; }
+      .hero { padding: 40px 0 32px; }
+      h1 { font-size: 28px; }
+      .pill-tag { font-size: 11.5px; }
+      .nav-actions .btn-sm { padding: 6px 11px; font-size: 12px; }
+      .brand small { display: none; }
+      section.block { padding: 44px 0; }
+      .codebox code { word-break: break-all; }
+    }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="wrap nav-in">
+      <a class="brand" href="#">
+        <img src="./assets/app-icon.png" alt="Biline icon" />
+        <span>Biline · 字轨</span>
+        <small id="nav-ver">v0.1.0</small>
+      </a>
+      <nav class="nav-links">
+        <a href="#features"><span class="zh-only">核心特性</span><span class="en-only">Features</span></a>
+        <a href="#burn"><span class="zh-only">对齐与烧录</span><span class="en-only">Sync &amp; Burn-in</span></a>
+        <a href="#updater"><span class="zh-only">安全更新</span><span class="en-only">Auto-Update</span></a>
+        <a href="#install"><span class="zh-only">安装说明</span><span class="en-only">Install</span></a>
+      </nav>
+      <div class="nav-actions">
+        <button class="lang-btn" id="lang-toggle" type="button">EN / 中文</button>
+        <a class="btn btn-primary btn-sm" id="nav-dl" href="./Biline-latest.zip">
+          <span class="zh-only">直连下载</span><span class="en-only">Download</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero wrap">
+      <div class="pill-tag">
+        <span class="pill-dot"></span>
+        <span class="zh-only">Apple Silicon 原生 · macOS 14+ · MIT 免费开源</span>
+        <span class="en-only">Native Apple Silicon · macOS 14+ · MIT Open Source</span>
+      </div>
+      <h1>
+        <span class="zh-only">给 Mac 创作者的<span class="accent">达芬奇式</span>双语字幕工作台</span>
+        <span class="en-only">A <span class="accent">DaVinci-Style</span> Native Bilingual Subtitle Workbench for Mac</span>
+      </h1>
+      <p class="hero-sub">
+        <span class="zh-only">语音转写、词库双语翻译、AI 上下文审校、水平位置五处像素同步与 Apple Silicon 硬件烧录一条龙。无订阅捆绑，自带 API Key 即开即用。</span>
+        <span class="en-only">Transcribe, translate with custom glossaries, polish context with AI, align with pixel-exact preview/burn-in parity, and export VideoToolbox masters—all native on Apple Silicon.</span>
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" id="hero-dl" href="./Biline-latest.zip">
+          <span class="zh-only">官网直连下载（<span data-ver>v0.1.0</span>）</span>
+          <span class="en-only">Direct Download (<span data-ver>v0.1.0</span>)</span>
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">
+          <span class="zh-only">GitHub Releases</span>
+          <span class="en-only">GitHub Releases</span>
+        </a>
+        <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline" target="_blank" rel="noopener">
+          <span class="zh-only">查看源码</span>
+          <span class="en-only">Source Code</span>
+        </a>
+      </div>
+      <div class="hero-meta" id="hero-meta">
+        macOS 14+ · arm64 · <span id="meta-size">Apple Silicon</span> · Ed25519 + SHA-256
+      </div>
+
+      <div class="stage-wrap">
+        <div class="stage-switch" role="tablist" aria-label="Theme preview">
+          <button type="button" class="active" data-shot="dark"><span class="zh-only">深色剪辑室</span><span class="en-only">Dark Studio</span></button>
+          <button type="button" data-shot="light"><span class="zh-only">暖纸浅色</span><span class="en-only">Warm Paper</span></button>
+        </div>
+        <div class="stage-frame">
+          <img id="shot-dark" src="./assets/hero-dark.webp" alt="Biline Plan A Dark Studio Workspace" />
+          <img id="shot-light" class="hidden" src="./assets/hero-light.webp" alt="Biline Plan A Light Studio Workspace" />
+        </div>
+      </div>
+    </section>
+
+    <section class="block wrap" id="features">
+      <div class="sec-head">
+        <div class="sec-eyebrow">WORKBENCH</div>
+        <h2><span class="zh-only">为高频剪辑与双语审校打磨的六件事</span><span class="en-only">Six Details Built for Real Video Workflows</span></h2>
+        <p class="sec-desc"><span class="zh-only">零第三方 SwiftPM 依赖，基于 SwiftUI、AVFoundation、CoreText 与 VideoToolbox 原生编写。</span><span class="en-only">Zero third-party SwiftPM dependencies—built natively with SwiftUI, AVFoundation, CoreText, and VideoToolbox.</span></p>
+      </div>
+      <div class="grid-3">
+        <article class="card">
+          <span class="card-kicker">DaVinci Edit</span>
+          <h3><span class="zh-only">3.86× 大监视器与全宽声纹时间轴</span><span class="en-only">Unified Monitor &amp; Full-Width Timeline</span></h3>
+          <p><span class="zh-only">底部四页导航、可调 66%/34% 上下舞台、适应/特写/100%/200%/独立浮窗/影院放大（P），支持达芬奇常用键位与深浅外观同步。</span><span class="en-only">Resizable 66/34 stage, Fit/Close-up/100%/200%/detached floating preview/cinema zoom (P), and Resolve-friendly shortcuts.</span></p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">4-Engine ASR</span>
+          <h3><span class="zh-only">云端与离线四引擎语音转写</span><span class="en-only">Four-Engine Speech Transcription</span></h3>
+          <p><span class="zh-only">支持 Gemini API、OpenAI API（词级对齐 + 片头缺口先本机试听再确认补听）、本机 Whisper Metal 与 Apple Speech 离线兜底。</span><span class="en-only">Gemini API, OpenAI API with word-level alignment &amp; intro-gap audition guard, local Whisper Metal, and Apple Speech.</span></p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">AI Polish</span>
+          <h3><span class="zh-only">智能上下文审校与严格单行护航</span><span class="en-only">Contextual Polish &amp; Single-Line Guard</span></h3>
+          <p><span class="zh-only">边译边审 / 快速直译 / 仅审校已译三模式合一，锁定原始时间轴不漂移，按真实画幅像素测量防折行，内置 122 条基础影视/AI 术语。</span><span class="en-only">Reorders awkward literal translations across multi-cue context without shifting timecodes, backed by 122 built-in film/AI terms.</span></p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">0 px Parity</span>
+          <h3><span class="zh-only">水平对齐与 X 偏移五处像素同步</span><span class="en-only">Five-Way Horizontal Alignment Sync</span></h3>
+          <p><span class="zh-only">左/中/右对齐与 −300 ~ +300 X 偏移在主监视器、独立浮窗、实际烧录 MP4、ASS 渲染与整片宽度预检五处保持一致，锚点越界精准拦截。</span><span class="en-only">Left/Center/Right + X offset stay pixel-synced across monitor, floating window, burned video, ASS, and preflight checks.</span></p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">VideoToolbox</span>
+          <h3><span class="zh-only">达芬奇全兼容 Apple Silicon 硬烧</span><span class="en-only">DaVinci-Ready Hardware Burn-in</span></h3>
+          <p><span class="zh-only">支持 H.264、HEVC 与 ProRes 422 LT MOV 直进达芬奇；内建首帧与音轨试读、HDR/P3/10 位源片 SDR 确认门禁与无损音频直通选项。</span><span class="en-only">Hardware H.264, HEVC, and ProRes 422 LT MOV with first-frame probe and explicit HDR/P3/10-bit SDR confirmation gates.</span></p>
+        </article>
+        <article class="card">
+          <span class="card-kicker">Zero Telemetry</span>
+          <h3><span class="zh-only">本地优先、钥匙串与多窗防覆盖</span><span class="en-only">Local-First, Keychain &amp; Multi-Window</span></h3>
+          <p><span class="zh-only">API Key 仅存本机 macOS Keychain，工程与块缓存存本地 SQLite WAL（防重计费），多窗口并行编辑冲突时自动拦截不静默覆盖。</span><span class="en-only">Keys stay in macOS Keychain; chunk cache in local SQLite WAL prevents duplicate billing; cross-window edit conflicts never overwrite silently.</span></p>
+        </article>
+      </div>
+    </section>
+
+    <section class="block wrap" id="burn">
+      <div class="sec-head">
+        <div class="sec-eyebrow">PIXEL PARITY &amp; DELIVERY</div>
+        <h2><span class="zh-only">所见即所得：实烧像素一致与三档交付预设</span><span class="en-only">What You Preview Is What You Burn</span></h2>
+        <p class="sec-desc"><span class="zh-only">主监视器、独立浮窗与 VideoToolbox 硬件烧录共用同一套 CoreText 渲染引擎。</span><span class="en-only">Main monitor, floating preview, and VideoToolbox burn-in share one CoreText renderer.</span></p>
+      </div>
+      <div class="strip-card">
+        <img src="./assets/align-sync.webp" alt="540x960 burned alignment sync comparison" loading="lazy" />
+        <p class="strip-cap">
+          <span class="zh-only">实际硬件烧录 540×960 成片抽帧对照：居中 X=0 · 居中 X=+48（精确右移 +24 px）· 左对齐 X=-48 含底板 · 右对齐 X=+48 含底板（横竖双画幅误差 0 px）。</span>
+          <span class="en-only">Real hardware-burned 540×960 frames: Center X=0 · Center X=+48 (+24 px exact) · Left X=-48 with backdrop · Right X=+48 with backdrop (0 px error).</span>
+        </p>
+      </div>
+      <div class="tbl-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th><span class="zh-only">预设</span><span class="en-only">Preset</span></th>
+              <th><span class="zh-only">视频与音频编码</span><span class="en-only">Video &amp; Audio</span></th>
+              <th><span class="zh-only">适用场景</span><span class="en-only">Best For</span></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>通用成片 · MP4</strong></td>
+              <td>H.264 (Rec.709) + 48 kHz AAC</td>
+              <td><span class="zh-only">YouTube / B 站 / 小红书 / 抖音常规 SDR 交付</span><span class="en-only">Standard SDR delivery for YouTube, Shorts, social platforms</span></td>
+            </tr>
+            <tr>
+              <td><strong>4K 省空间 · MP4</strong></td>
+              <td>HEVC (hvc1, Rec.709) + 48 kHz AAC</td>
+              <td><span class="zh-only">4K 高清晰度与小体积归档、Apple 设备直接播放</span><span class="en-only">Compact 4K archives &amp; native Apple playback</span></td>
+            </tr>
+            <tr>
+              <td><strong>达芬奇母带 · MOV</strong></td>
+              <td>ProRes 422 LT (apcs) + 48 kHz LPCM</td>
+              <td><span class="zh-only">直进 DaVinci Resolve / Final Cut Pro 丝滑二次剪辑</span><span class="en-only">Editing-ready intermediate straight into DaVinci Resolve / FCP</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="block wrap" id="updater">
+      <div class="sec-head">
+        <div class="sec-eyebrow">VERIFIED AUTO-UPDATE</div>
+        <h2><span class="zh-only">与 Lyris 同源的 Ed25519 安全远端更新</span><span class="en-only">Ed25519-Signed Remote Updates</span></h2>
+        <p class="sec-desc"><span class="zh-only">无需第三方更新框架。每次发版由 GitHub Actions 自动生成并签署 <code>latest.json</code>，同步至 <code>biline.duyifo.com</code> 直连镜像与 GitHub Releases。</span><span class="en-only">No third-party updater daemon. Every release signs <code>latest.json</code> in CI and mirrors it to <code>biline.duyifo.com</code> and GitHub Releases.</span></p>
+      </div>
+      <div class="grid-2">
+        <div class="card">
+          <h3><span class="zh-only">应用内一键检查与平滑升级</span><span class="en-only">One-Click In-App Check &amp; Upgrade</span></h3>
+          <p><span class="zh-only">点击菜单栏 <code>Biline &gt; 检查更新…</code> 或「设置 → 软件更新」，自动优先从官网直连拉取清单（失败自动回退 GitHub Releases 与镜像），校验 Ed25519 签名、字节大小、SHA-256、Bundle ID 与代码签名全部通过后，将旧版安全移入废纸篓并替换重启。</span><span class="en-only">Choose <code>Biline &gt; Check for Updates…</code> or Settings. Verifies Ed25519 signature, exact size, SHA-256, Bundle ID, and codesign before moving the previous app to Trash and relaunching.</span></p>
+          <div class="badge-row">
+            <span class="badge">Ed25519</span>
+            <span class="badge">SHA-256</span>
+            <span class="badge">HTTPS Only</span>
+            <span class="badge">Trash Rollback</span>
+          </div>
+        </div>
+        <div class="card" id="install">
+          <h3><span class="zh-only">当前发布校验与首次打开提示</span><span class="en-only">Latest Checksum &amp; First Launch</span></h3>
+          <p><span class="zh-only">公开 CI 包采用 ad-hoc 签名，首次拖入「应用程序」后如遇系统拦截，在终端运行以下任一命令即可（自建免费本机证书还可彻底免钥匙串重复提示）：</span><span class="en-only">Public CI builds are ad-hoc signed. If macOS Gatekeeper warns on first launch, run:</span></p>
+          <div class="codebox">
+            <button class="copy-btn" type="button" data-copy="xattr -dr com.apple.quarantine /Applications/Biline.app"><span class="zh-only">复制</span><span class="en-only">Copy</span></button>
+            <code>xattr -dr com.apple.quarantine /Applications/Biline.app</code>
+          </div>
+          <div class="codebox" style="margin-top:10px;">
+            <button class="copy-btn" type="button" id="copy-sha" data-copy=""><span class="zh-only">复制 SHA</span><span class="en-only">Copy SHA</span></button>
+            <code id="sha-box">latest.json: loading…</code>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot-in">
+      <div>Biline · 字轨 · MIT License · Copyright © 2026 YIFO98</div>
+      <div class="foot-links">
+        <a href="https://github.com/YIFO98/Biline" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">Releases</a>
+        <a href="./latest.json" target="_blank" rel="noopener">latest.json</a>
+        <a href="https://lyris.duyifo.com" target="_blank" rel="noopener">Lyris · 姐妹项目</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      var root = document.documentElement;
+      var langBtn = document.getElementById('lang-toggle');
+      langBtn.addEventListener('click', function () {
+        var next = root.getAttribute('data-lang') === 'zh' ? 'en' : 'zh';
+        root.setAttribute('data-lang', next);
+      });
+
+      var darkImg = document.getElementById('shot-dark');
+      var lightImg = document.getElementById('shot-light');
+      document.querySelectorAll('.stage-switch button').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          document.querySelectorAll('.stage-switch button').forEach(function (b) { b.classList.remove('active'); });
+          btn.classList.add('active');
+          var mode = btn.getAttribute('data-shot');
+          darkImg.classList.toggle('hidden', mode !== 'dark');
+          lightImg.classList.toggle('hidden', mode !== 'light');
+        });
+      });
+
+      document.querySelectorAll('.copy-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var text = btn.getAttribute('data-copy') || '';
+          if (!text || !navigator.clipboard) return;
+          navigator.clipboard.writeText(text).then(function () {
+            var old = btn.textContent;
+            btn.textContent = '✓';
+            setTimeout(function () { btn.textContent = old; }, 1200);
+          });
+        });
+      });
+
+      // Dynamically read latest.json when hosted on biline.duyifo.com
+      fetch('./latest.json', { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (data) {
+          if (!data) return;
+          var entry = data.stable || data;
+          if (!entry || !entry.version) return;
+          var ver = 'v' + entry.version.replace(/^v/i, '');
+          document.getElementById('nav-ver').textContent = ver;
+          document.querySelectorAll('[data-ver]').forEach(function (el) { el.textContent = ver; });
+          if (entry.size > 0) {
+            var mb = (entry.size / (1024 * 1024)).toFixed(1) + ' MB';
+            document.getElementById('meta-size').textContent = mb;
+          }
+          if (entry.primaryZipURL) {
+            document.getElementById('hero-dl').href = entry.primaryZipURL;
+            document.getElementById('nav-dl').href = entry.primaryZipURL;
+          }
+          if (entry.sha256) {
+            document.getElementById('sha-box').textContent = 'SHA-256 (' + ver + '): ' + entry.sha256;
+            document.getElementById('copy-sha').setAttribute('data-copy', entry.sha256);
+          }
+        })
+        .catch(function () {
+          var box = document.getElementById('sha-box');
+          if (box) box.textContent = 'SHA-256: published automatically on release via latest.json';
+        });
+    })();
+  </script>
+</body>
+</html>

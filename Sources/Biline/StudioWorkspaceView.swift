@@ -1,0 +1,1814 @@
+import SwiftUI
+import AppKit
+import AVFoundation
+import UniformTypeIdentifiers
+import BilineCore
+
+// MARK: - Clean Native AVPlayerLayer Surface (Zero Overlapping AVKit Control Bar!)
+
+final class PlayerLayerHostView: NSView {
+    let playerLayer = AVPlayerLayer()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.fromHex("#121216").cgColor
+        playerLayer.videoGravity = .resizeAspect
+        layer?.addSublayer(playerLayer)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        playerLayer.frame = bounds
+        CATransaction.commit()
+    }
+}
+
+struct CleanVideoLayerView: NSViewRepresentable {
+    let player: AVPlayer
+
+    func makeNSView(context: Context) -> PlayerLayerHostView {
+        let view = PlayerLayerHostView()
+        view.playerLayer.player = player
+        return view
+    }
+
+    func updateNSView(_ nsView: PlayerLayerHostView, context: Context) {
+        if nsView.playerLayer.player !== player {
+            nsView.playerLayer.player = player
+        }
+    }
+}
+
+// MARK: - Shared CoreText subtitle overlay
+
+struct LiveSubtitleOverlayView: View {
+    let caption: StylePreviewImage?
+    let showSafeZone: Bool
+    let sideInset: CGFloat
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottom) {
+                if showSafeZone {
+                    let isVert = geo.size.height > geo.size.width
+                    let insets = EdgeInsets(
+                        top: geo.size.height * (isVert ? 0.12 : 0.06),
+                        leading: geo.size.width * sideInset,
+                        bottom: geo.size.height * (isVert ? 0.22 : 0.08),
+                        trailing: geo.size.width * sideInset
+                    )
+                    ZStack(alignment: .topTrailing) {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [5, 4]))
+                            .foregroundColor(Color(hex: "#F6C95E").opacity(0.68))
+
+                        Text(isVert ? "9:16 字幕安全区" : "16:9 字幕安全区")
+                            .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color(hex: "#F6C95E").opacity(0.92))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.black.opacity(0.55))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .padding(6)
+                    }
+                    .padding(insets)
+                }
+
+                if let caption { CaptionImageLayer(caption: caption) }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Main Unified All-in-One Studio Workspace
+
+struct StudioWorkspaceView: View {
+    @EnvironmentObject var state: AppState
+    @StateObject private var preview = StylePreviewWindow()
+
+    private var canPreviewStyle: Bool {
+        state.activeProject != nil && !state.showCinemaPreview
+            && !state.showExportSheet && !state.showSettingsSheet && !state.showImportSheet
+            && !state.showTranslateSheet && !state.showTranscribeSheet && state.pendingCostGate == nil
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let task = state.liveTask {
+                liveTaskActivityBanner(task)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                Divider().background(BilineTheme.border)
+            }
+
+            GeometryReader { area in
+                let layout = state.editLayout
+                let inspector = state.showStyleInspector
+                let size = layout.dimensions(in: area.size, inspector: inspector)
+                let space = max(1, size.upper + size.lower)
+                VStack(spacing: 0) {
+                    HStack(spacing: 0) {
+                        if layout.indexVisible {
+                            subtitleTablePane
+                                .frame(width: layout.indexWidth, height: size.upper, alignment: .top)
+                                .clipped()
+                            EditDivider(vertical: true, value: layout.indexWidth,
+                                        reset: EditLayout.defaultIndex) { width in
+                                state.editLayout.resizeIndex(to: width)
+                            }
+                        }
+                        EditMonitor(state: state, preview: preview, options: preview.options)
+                            .frame(width: size.viewer, height: size.upper)
+                        if inspector {
+                            InlineStyleDrawer()
+                                .frame(width: EditLayout.inspectorWidth, height: size.upper)
+                                .overlay(alignment: .leading) { Divider().background(BilineTheme.border) }
+                                .clipped()
+                        }
+                    }
+                    .frame(width: area.size.width, height: size.upper, alignment: .leading)
+                    .clipped()
+
+                    EditDivider(vertical: false, value: size.upper,
+                                reset: space * EditLayout.defaultFraction) { height in
+                        state.editLayout.resizeStage(to: height / space)
+                    }
+
+                    WaveformTimelineView()
+                        .background(StudioFocusRegion(focus: state.studioFocus))
+                        .frame(width: area.size.width, height: size.lower)
+                        .clipped()
+                }
+            }
+        }
+        .background(BilineTheme.canvasBg)
+        .animation(.easeInOut(duration: 0.2), value: state.liveTask)
+        .onChange(of: state.showStyleInspector) { _, visible in
+            if !visible { preview.close(); state.finishStyleAdjustment() }
+        }
+        .onChange(of: canPreviewStyle) { _, available in
+            if !available { preview.close(); state.finishStyleAdjustment() }
+        }
+        .onChange(of: state.activeProject?.id) { _, _ in
+            preview.options.sample = false
+            preview.options.zoom = .picture
+        }
+        .onDisappear {
+            preview.close()
+            state.finishStyleAdjustment()
+        }
+    }
+
+    // MARK: Sleek Live Task Progress / Resume / Error Activity Banner (Only Visible When Active)
+
+    private func liveTaskActivityBanner(_ task: LiveTaskBanner) -> some View {
+        let accent: Color = {
+            switch task.phase {
+            case .running: return BilineTheme.warmGold
+            case .paused: return BilineTheme.warmGoldDim
+            case .failed: return BilineTheme.red
+            case .completed: return BilineTheme.green
+            }
+        }()
+        let pctInt = Int((max(0, min(1, task.progress)) * 100).rounded())
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                switch task.phase {
+                case .running:
+                    ProgressView()
+                        .controlSize(.small)
+                case .paused:
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(BilineTheme.warmGold)
+                case .failed:
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(BilineTheme.red)
+                case .completed:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundColor(BilineTheme.green)
+                }
+
+                Text(task.title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(BilineTheme.paperWhite)
+                    .lineLimit(1)
+
+                if task.phase == .running || task.phase == .paused {
+                    Text("\(pctInt)%")
+                        .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                        .foregroundColor(accent)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(accent.opacity(0.14))
+                        .clipShape(Capsule())
+                }
+
+                if task.totalCount > 0 && (task.kind == .translate || task.kind == .editorial) {
+                    Text("\(task.completedCount)/\(task.totalCount) 句")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(BilineTheme.textSecondary)
+                }
+
+                if !task.latestRangeLabel.isEmpty && task.phase == .running {
+                    Text("当前 \(task.latestRangeLabel)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(BilineTheme.teal)
+                }
+
+                if task.actualCostUSD > 0 {
+                    Text(String(format: "实花 $%.4f", task.actualCostUSD))
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+
+                Spacer(minLength: 8)
+
+                // Contextual Controls
+                if task.phase == .running {
+                    if task.kind == .translate || task.kind == .editorial {
+                        Button {
+                            state.autoFollowTaskProgress.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: state.autoFollowTaskProgress ? "location.fill" : "location")
+                                    .font(.system(size: 10))
+                                Text("跟随进度")
+                                    .font(.system(size: 11, weight: state.autoFollowTaskProgress ? .semibold : .regular))
+                            }
+                            .foregroundColor(state.autoFollowTaskProgress ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(state.autoFollowTaskProgress ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help("开启后，每完成一段自动把左侧列表滚动到最新位置")
+
+                        Button("跳到当前") {
+                            state.jumpToLiveTaskCue()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Button {
+                        state.cancelRunningTask()
+                    } label: {
+                        Label("暂停", systemImage: "pause.fill")
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("暂停后可复用匹配的缓存。云端请求已发出但未收到回执时，重试可能再次计费。")
+                } else if task.phase == .paused || task.phase == .failed {
+                    if task.latestCueId != nil {
+                        Button("定位断点") {
+                            state.jumpToLiveTaskCue()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    if task.canResume {
+                        Button {
+                            state.resumeLastTask()
+                        } label: {
+                            Label(
+                                task.kind == .editorial ? "继续审校剩余字幕" : "从断点继续",
+                                systemImage: "play.fill"
+                            )
+                            .font(.system(size: 11.5, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                    }
+                    Button {
+                        state.dismissLiveTaskBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(BilineTheme.textMuted)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                    .help("收起提示")
+                } else {
+                    if task.kind == .editorial && state.polishedCueCount > 0 {
+                        Button("对比已审校 (\(state.polishedCueCount))") {
+                            state.cueFilter = .polished
+                            if let first = state.cues.first(where: \.isPolished) {
+                                state.selectedCueId = first.id
+                                state.scrollRequestCueId = first.id
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.teal)
+                        .controlSize(.small)
+                    } else if task.latestCueId != nil {
+                        Button("查看结果") {
+                            state.jumpToLiveTaskCue()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    Button {
+                        state.dismissLiveTaskBanner()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(BilineTheme.textMuted)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if task.phase == .running || task.phase == .paused {
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(BilineTheme.borderSubtle)
+                        Capsule()
+                            .fill(accent)
+                            .frame(width: max(6, geo.size.width * CGFloat(max(0, min(1, task.progress)))))
+                            .animation(.easeOut(duration: 0.25), value: task.progress)
+                    }
+                }
+                .frame(height: 4)
+            }
+
+            HStack(spacing: 8) {
+                Text(task.subtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(BilineTheme.textSecondary)
+                    .lineLimit(2)
+                Spacer(minLength: 0)
+            }
+
+            if let reason = task.errorReason, !reason.isEmpty {
+                HStack(alignment: .top, spacing: 6) {
+                    Text("原因：")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(task.phase == .failed ? BilineTheme.red : BilineTheme.warmGold)
+                    Text(reason)
+                        .font(.system(size: 11))
+                        .foregroundColor(BilineTheme.paperWhite.opacity(0.9))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background((task.phase == .failed ? BilineTheme.red : BilineTheme.warmGold).opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(accent.opacity(task.phase == .completed ? 0.06 : 0.07))
+    }
+
+    // MARK: Left Pane — Clean Bilingual Subtitle List with Multi-Select & Launchpad
+
+    private var subtitleTablePane: some View {
+        VStack(spacing: 0) {
+            VStack(spacing: 6) {
+                // Row 1: Search + Multi-select + Follow Playhead
+                HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 11))
+                            .foregroundColor(BilineTheme.textMuted)
+                        TextField("搜索原文或中文…", text: $state.searchText)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        if !state.searchText.isEmpty {
+                            Button { state.searchText = "" } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(BilineTheme.textMuted)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(BilineTheme.cardBg)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 1))
+
+                    Button {
+                        state.isMultiSelectMode.toggle()
+                        if !state.isMultiSelectMode {
+                            state.selectedCueIds.removeAll()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: state.isMultiSelectMode ? "checklist.checked" : "checklist")
+                                .font(.system(size: 10.5))
+                            Text(state.isMultiSelectMode ? "多选开" : "多选")
+                                .font(.system(size: 11, weight: state.isMultiSelectMode ? .semibold : .regular))
+                        }
+                        .foregroundColor(state.isMultiSelectMode ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(state.isMultiSelectMode ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(state.cues.isEmpty)
+                    .help("开启后可勾选任意片段批量翻译或强制重新翻译")
+
+                    Button {
+                        state.autoFollowPlayhead.toggle()
+                        if state.autoFollowPlayhead {
+                            state.syncSelectionToPlayheadIfNeeded()
+                        }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: state.autoFollowPlayhead ? "location.fill" : "location")
+                                .font(.system(size: 10))
+                            Text("跟随")
+                                .font(.system(size: 11, weight: state.autoFollowPlayhead ? .semibold : .regular))
+                        }
+                        .foregroundColor(state.autoFollowPlayhead ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 4)
+                        .background(state.autoFollowPlayhead ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    }
+                    .buttonStyle(.plain)
+                    .help("开启后，右侧视频播到哪句，左侧自动高亮并滚动到哪句")
+                }
+
+                // Row 2: Crisp Filter Chips
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 5) {
+                        ForEach(CueFilter.allCases) { f in
+                            let count = badgeCount(for: f)
+                            if f != .polished || count > 0 || state.cueFilter == .polished {
+                                let isOn = state.cueFilter == f
+                                let highlightHint = (f == .overlong && count > 0 && !isOn)
+                                let isPolishedChip = (f == .polished)
+                                Button {
+                                    if let window = state.workspaceHost?.window { state.studioFocus.resign(in: window) }
+                                    state.cueFilter = f
+                                } label: {
+                                    Text(count > 0 ? "\(f.rawValue) \(count)" : f.rawValue)
+                                        .font(.system(size: 11, weight: isOn ? .semibold : .regular))
+                                        .foregroundColor(isOn ? (isPolishedChip ? BilineTheme.teal : BilineTheme.warmGold) : (isPolishedChip ? BilineTheme.teal.opacity(0.85) : (highlightHint ? BilineTheme.warmGoldDim : BilineTheme.textSecondary)))
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3.5)
+                                        .background(isOn ? (isPolishedChip ? BilineTheme.teal.opacity(0.14) : BilineTheme.warmGold.opacity(0.14)) : Color.clear)
+                                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(BilineTheme.panelBg)
+
+            // Multi-Select Segment Action Strip
+            if state.isMultiSelectMode && !state.cues.isEmpty {
+                Divider().background(BilineTheme.borderSubtle)
+                HStack(spacing: 6) {
+                    Text("已选 \(state.selectedCueIds.count) 句")
+                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .foregroundColor(BilineTheme.warmGold)
+
+                    if !state.untranslatedCueIndices.isEmpty {
+                        Button("选全部未译(\(state.untranslatedCueIndices.count))") {
+                            state.selectAllUntranslatedCues()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+
+                    Button("全选当前") {
+                        state.selectAllFilteredCues()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+
+                    Button("取消") {
+                        state.clearMultiSelection()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 11))
+                    .foregroundColor(BilineTheme.textSecondary)
+
+                    Spacer()
+
+                    Button("边译边审已选") {
+                        state.openTranslateSheet(mode: .translateAndPolish, scope: .selectedCues, forceRetranslate: false)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.warmGoldDim)
+                    .controlSize(.mini)
+                    .disabled(state.selectedCueIds.isEmpty)
+
+                    Button("快速重译") {
+                        state.openTranslateSheet(mode: .fastTranslate, scope: .selectedCues, forceRetranslate: true)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(state.selectedCueIds.isEmpty)
+
+                    Button("仅审校") {
+                        state.openEditorialSheet(scope: .selectedCues)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(state.selectedCueIds.isEmpty)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(BilineTheme.warmGold.opacity(0.08))
+            }
+
+            // Contextual Editorial Review Bar ONLY when viewing "已审校" filter
+            if state.cueFilter == .polished && state.polishedCueCount > 0 {
+                Divider().background(BilineTheme.borderSubtle)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wand.and.stars")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(BilineTheme.teal)
+                        Text("AI 已审校优化 \(state.polishedCueCount) 句（原时间轴 100% 锁定未动）")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Spacer()
+                    }
+                    Text("点选任意字幕可对比审校前原译并单句还原；确认满意后可一键定稿，或全部撤回。")
+                        .font(.system(size: 11))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    HStack(spacing: 6) {
+                        Button("满意，确认定稿") {
+                            state.acceptAllPolishedCues()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.teal)
+                        .controlSize(.mini)
+
+                        Button("一键撤回全部审校") {
+                            state.revertAllPolishedCues()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(BilineTheme.teal.opacity(0.08))
+            }
+
+            // Contextual Helper Card ONLY when user clicks the "超单行" filter chip (zero permanent clutter!)
+            if state.cueFilter == .overlong && state.overlongCueCount > 0 {
+                Divider().background(BilineTheme.borderSubtle)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "text.alignleft")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(BilineTheme.warmGold)
+                        Text("什么是「超单行」？（当前 \(state.overlongCueCount) 句）")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Spacer()
+                    }
+                    Text("默认单行建议中文 ≤ \(state.activeProject?.customStyle.maxChineseCharsPerLine ?? 20) 字 / 英文 ≤ 46 字符，超出后烧录进画面可能折成两行。可选以下任一方式处理：")
+                        .font(.system(size: 11))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 6) {
+                        Button("一键智能拆成两句") {
+                            state.splitAllOverlongCues()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.mini)
+
+                        Button("去「排版」调小字号/放宽上限") {
+                            withAnimation(.easeInOut(duration: 0.18)) {
+                                state.showStyleInspector = true
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(BilineTheme.warmGold.opacity(0.07))
+            }
+
+            Divider().background(BilineTheme.border)
+
+            if state.activeProject == nil {
+                VStack(spacing: 14) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 32))
+                        .foregroundColor(BilineTheme.warmGold)
+                    Text("还没有打开的工程")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    Text("导入本地视频或 YouTube 链接后，将直接进入一体式工作台，依次完成转写、翻译、调样式与硬字幕烧录。")
+                        .font(.system(size: 12))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 320)
+                    Button {
+                        state.showImportSheet = true
+                    } label: {
+                        Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
+                            .font(.system(size: 12.5, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.warmGoldDim)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(20)
+            } else if state.cues.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 20))
+                                .foregroundColor(BilineTheme.green)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("视频已就绪，请选择下一步操作")
+                                    .font(.system(size: 14.5, weight: .bold))
+                                    .foregroundColor(BilineTheme.paperWhite)
+                                if let p = state.activeProject {
+                                    Text("\(p.title) · \(p.width)×\(p.height) · \(PacificTime.formatTimecode(ms: Int(p.durationSeconds * 1000)))")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(BilineTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+
+                        // Action Card 1: Speech to Text
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                Label("① 语音转文字（推荐第一步）", systemImage: "waveform.badge.mic")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(BilineTheme.warmGold)
+                                Spacer()
+                                PillBadge(text: state.settings.transcriptionEngine.shortLabel, color: BilineTheme.teal)
+                            }
+                            Text("支持 Gemini API（多语种/动漫混剪精准识词）、OpenAI Whisper API 或本机离线转写（$0），自动按当前词库注入专名。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(BilineTheme.textSecondary)
+                            HStack {
+                                Button("开始语音转写…") {
+                                    state.openTranscribeFlow()
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(BilineTheme.warmGoldDim)
+                                .controlSize(.small)
+                                .disabled(state.activeProject?.videoPath == nil)
+
+                                Button("查看 / 导入词库") {
+                                    state.selectedSection = .glossary
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        .padding(12)
+                        .background(BilineTheme.panelBg)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        // Action Card 2: Attach existing SRT/VTT/ASS
+                        VStack(alignment: .leading, spacing: 8) {
+                            Label("已有字幕？直接导入跳过转写", systemImage: "doc.text.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(BilineTheme.paperWhite)
+                            Text("支持 SRT / VTT / ASS 字幕文件；导入后可直接在本工作台进行双语翻译、实时样式调整与 MP4 硬字幕烧录。")
+                                .font(.system(size: 11.5))
+                                .foregroundColor(BilineTheme.textSecondary)
+                            Button("选择字幕文件导入…") {
+                                pickAndAttachSubtitle()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(12)
+                        .background(BilineTheme.panelBg)
+                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        // Clear 4-Step Roadmap Summary
+                        HStack(spacing: 6) {
+                            Image(systemName: "arrow.triangle.branch")
+                                .font(.system(size: 11))
+                                .foregroundColor(BilineTheme.textMuted)
+                            Text("完整流程：顶部流程条随时触发 转写 → 翻译 → 审校 → 排版 → 导出")
+                                .font(.system(size: 11))
+                                .foregroundColor(BilineTheme.textMuted)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(16)
+                }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            let playheadCueId = state.activeCueAtPlayhead?.id
+                            ForEach(state.filteredCues) { cue in
+                                CueRowCard(
+                                    cue: cue,
+                                    isSelected: cue.id == state.selectedCueId,
+                                    isAtPlayhead: cue.id == playheadCueId,
+                                    isMultiSelectMode: state.isMultiSelectMode,
+                                    isChecked: state.selectedCueIds.contains(cue.id),
+                                    onToggleCheck: { state.toggleMultiSelectCue(cue.id) }
+                                )
+                                .id(cue.id)
+                                .onTapGesture {
+                                    if state.isMultiSelectMode {
+                                        state.toggleMultiSelectCue(cue.id)
+                                    } else {
+                                        state.selectedCueId = cue.id
+                                        state.seek(toMs: cue.startMs, fromCueSelection: true)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(10)
+                    }
+                    .onChange(of: state.activeCueAtPlayhead?.id) { _, newId in
+                        guard state.autoFollowPlayhead, let newId else { return }
+                        if state.filteredCues.contains(where: { $0.id == newId }) {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(newId, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: state.selectedCueId) { _, newId in
+                        guard state.autoFollowPlayhead, let newId else { return }
+                        if state.filteredCues.contains(where: { $0.id == newId }) {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                proxy.scrollTo(newId, anchor: .center)
+                            }
+                        }
+                    }
+                    .onChange(of: state.scrollRequestCueId) { _, newId in
+                        guard let newId else { return }
+                        if state.filteredCues.contains(where: { $0.id == newId }) {
+                            withAnimation(.easeInOut(duration: 0.28)) {
+                                proxy.scrollTo(newId, anchor: .center)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .background(BilineTheme.canvasBg)
+    }
+
+    private func pickAndAttachSubtitle() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [
+            UTType(filenameExtension: "srt") ?? .plainText,
+            UTType(filenameExtension: "ass") ?? .plainText,
+            UTType(filenameExtension: "vtt") ?? .plainText,
+            UTType(filenameExtension: "ssa") ?? .plainText,
+        ]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            state.attachExternalSubtitleToActiveProject(url: url)
+        }
+    }
+
+    private func badgeCount(for filter: CueFilter) -> Int {
+        switch filter {
+        case .all: return state.cues.count
+        case .untranslated: return state.untranslatedCueIndices.count
+        case .polished: return state.polishedCueCount
+        case .overlong: return state.overlongCueCount
+        case .glossary: return state.qcSummary.glossaryAffectedCount
+        case .issues: return state.cues.filter { !$0.flags.isEmpty }.count
+        }
+    }
+
+}
+
+// MARK: - Inline Bilingual Cue Card (Adaptive Light & Dark)
+
+struct CueRowCard: View {
+    @EnvironmentObject var state: AppState
+    let cue: SubtitleCue
+    let isSelected: Bool
+    var isAtPlayhead: Bool = false
+    var isMultiSelectMode: Bool = false
+    var isChecked: Bool = false
+    var onToggleCheck: (() -> Void)? = nil
+
+    var body: some View {
+        let hasOverlap = cue.flags.contains(.overlap)
+        let isOverlong = cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)
+        let isUntranslated = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                if isMultiSelectMode {
+                    Button {
+                        onToggleCheck?()
+                    } label: {
+                        Image(systemName: isChecked ? "checkmark.square.fill" : "square")
+                            .font(.system(size: 13))
+                            .foregroundColor(isChecked ? BilineTheme.warmGold : BilineTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+                if isAtPlayhead {
+                    Circle()
+                        .fill(BilineTheme.green)
+                        .frame(width: 6, height: 6)
+                }
+                Text("#\(cue.index)")
+                    .lineLimit(1)
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundColor(isSelected || isAtPlayhead || isChecked ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                Text("\(PacificTime.formatTimecode(ms: cue.startMs)) → \(PacificTime.formatTimecode(ms: cue.endMs))")
+                    .font(.system(size: 10, design: .monospaced))
+                    .lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
+                    .foregroundColor(BilineTheme.textMuted)
+                if isAtPlayhead {
+                    Text("当前")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(BilineTheme.green.opacity(0.14))
+                        .clipShape(Capsule())
+                }
+                Spacer()
+                if isUntranslated {
+                    Text("未译")
+                        .font(.system(size: 10))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                if cue.isPolished {
+                    PillBadge(text: "已审校", color: BilineTheme.teal)
+                }
+                if cue.flags.contains(.glossaryAffected) {
+                    PillBadge(text: "术语待更", color: BilineTheme.purple)
+                }
+
+                if isOverlong {
+                    PillBadge(text: cue.flags.contains(.zhTooLong) ? "\(cue.targetText.count)字 · 易折行" : "原文较长", color: BilineTheme.warmGold)
+                } else if !cue.targetText.isEmpty {
+                    Text("\(cue.targetText.count)字")
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                if hasOverlap {
+                    PillBadge(text: "时间重叠", color: BilineTheme.red)
+                }
+            }
+            .lineLimit(1)
+
+            if isSelected && !isMultiSelectMode {
+                TextField("中文译文…", text: Binding(
+                    get: { cue.targetText },
+                    set: { var copy = cue; copy.targetText = $0; state.updateCue(copy) }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(BilineTheme.warmGold)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(BilineTheme.canvasBg)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                TextField("原文…", text: Binding(
+                    get: { cue.sourceText },
+                    set: { var copy = cue; copy.sourceText = $0; state.updateCue(copy) }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 12))
+                .foregroundColor(BilineTheme.paperWhite)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(BilineTheme.canvasBg.opacity(0.7))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                if cue.isPolished {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "wand.and.stars")
+                                .font(.system(size: 10))
+                                .foregroundColor(BilineTheme.teal)
+                            Text("审校说明：\(cue.polishNote ?? "已顺排上下文衔接")")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(BilineTheme.teal)
+                            Spacer()
+                            Button("还原原译") {
+                                state.revertPolishedCue(id: cue.id)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        if let origZh = cue.prePolishTargetText, !origZh.isEmpty {
+                            Text("原译：\(origZh)")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(BilineTheme.textMuted)
+                                .lineLimit(2)
+                        }
+                        if let origSrc = cue.prePolishSourceText, !origSrc.isEmpty {
+                            Text("原听写：\(origSrc)")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(BilineTheme.textMuted)
+                                .lineLimit(2)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(BilineTheme.teal.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+
+                if isOverlong {
+                    HStack(spacing: 6) {
+                        Image(systemName: "info.circle")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BilineTheme.warmGold)
+                        Text("字数偏长可能折成两行：可点下方「拆句」、手动精简文字，或在右侧「排版」调小字号。")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BilineTheme.textSecondary)
+                    }
+                    .padding(.vertical, 1)
+                }
+
+                HStack(spacing: 5) {
+                    Button {
+                        state.loopActiveCue = true
+                        state.seek(toMs: cue.startMs)
+                        if !state.isPlaying { state.togglePlayPause() }
+                    } label: { Label("循环", systemImage: "repeat").font(.system(size: 10.5)) }
+                        .buttonStyle(.bordered).controlSize(.mini)
+
+                    Button { state.splitSelectedCue() } label: { Label("拆句", systemImage: "scissors").font(.system(size: 10.5)) }
+                        .buttonStyle(.bordered).controlSize(.mini)
+
+                    Button { state.mergeSelectedWithNext() } label: { Label("合并", systemImage: "arrow.triangle.merge").font(.system(size: 10.5)) }
+                        .buttonStyle(.bordered).controlSize(.mini)
+
+                    Spacer()
+
+                    Button { state.retranslateSelectedCueOnly() } label: { Label("重译", systemImage: "arrow.clockwise").font(.system(size: 10.5)) }
+                        .buttonStyle(.bordered).tint(BilineTheme.warmGold).controlSize(.mini)
+
+                    Button { state.compareSelectedCueWithAlternateEngine() } label: { Label("对比", systemImage: "arrow.left.arrow.right").font(.system(size: 10.5)) }
+                        .buttonStyle(.bordered).tint(BilineTheme.teal).controlSize(.mini)
+                }
+                .labelStyle(.titleOnly)
+                .lineLimit(1)
+                .padding(.top, 2)
+
+                if cue.altTranslations.count >= 2 {
+                    HStack(spacing: 6) {
+                        ForEach(cue.altTranslations.keys.sorted(), id: \.self) { eng in
+                            let picked = (cue.lastEngineUsed == eng)
+                            Button {
+                                state.adoptAlternateTranslation(cueId: cue.id, engineKey: eng)
+                            } label: {
+                                Text("\(picked ? "✓ " : "")\(eng): \(cue.altTranslations[eng] ?? "")")
+                                    .font(.system(size: 10.5))
+                                    .lineLimit(1)
+                                    .foregroundColor(picked ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(picked ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.canvasBg)
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            } else {
+                if !cue.targetText.isEmpty {
+                    Text(cue.targetText)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.warmGold)
+                        .lineLimit(2)
+                }
+                Text(cue.sourceText)
+                    .font(.system(size: 12))
+                    .foregroundColor(BilineTheme.paperWhite.opacity(0.9))
+                    .lineLimit(2)
+            }
+        }
+        .padding(.horizontal, 11)
+        .padding(.vertical, 9)
+        .background((isSelected || isChecked) ? BilineTheme.cardSelectedBg : (hasOverlap ? BilineTheme.cardAlertBg : BilineTheme.panelBg))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke((isSelected || isChecked) ? BilineTheme.warmGold.opacity(0.7) : (hasOverlap ? BilineTheme.red.opacity(0.45) : (isOverlong ? BilineTheme.warmGold.opacity(0.32) : BilineTheme.borderSubtle)), lineWidth: (isSelected || isChecked) ? 1.5 : 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+// MARK: - Full-Canvas Cinema Zoomed Inspection Overlay (Shift+F / P / Double-Click Video)
+
+struct CinemaZoomPreviewOverlay: View {
+    @EnvironmentObject var state: AppState
+    @State private var zoomScale: CGFloat = 1.0 // 1.0 = Fit, 1.5 = 150%, 2.0 = 200%, 2.5 = 250%
+    @State private var panOffset: CGSize = .zero
+    @State private var dragStartOffset: CGSize = .zero
+    @FocusState private var editingTranslation: Bool
+    @State private var editingCueID: UUID?
+
+    private let zoomLevels: [(label: String, scale: CGFloat)] = [
+        ("适应", 1.0),
+        ("150%", 1.5),
+        ("200%", 2.0),
+        ("250%", 2.5),
+    ]
+
+    var body: some View {
+        let project = state.activeProject
+        let ratio = state.videoPreviewAspect
+        let activeCue = editingCueID.flatMap { id in state.cues.first { $0.id == id } }
+            ?? state.activeCueAtPlayhead
+
+        VStack(spacing: 0) {
+            // Top Cinema HUD Bar
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(project?.title ?? "放大查阅")
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                    if let p = project {
+                        Text("\(p.width)×\(p.height) · \(Int(p.fps.rounded()))fps · \(PacificTime.formatTimecode(ms: state.currentTimeMs)) / \(PacificTime.formatTimecode(ms: state.mediaDurationMs))")
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.62))
+                    }
+                }
+
+                Spacer()
+
+                // Zoom Ratio Selector
+                HStack(spacing: 3) {
+                    ForEach(zoomLevels, id: \.scale) { item in
+                        let active = abs(zoomScale - item.scale) < 0.05
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                zoomScale = item.scale
+                                if item.scale <= 1.01 {
+                                    panOffset = .zero
+                                    dragStartOffset = .zero
+                                }
+                            }
+                        } label: {
+                            Text(item.label)
+                                .font(.system(size: 11, weight: active ? .semibold : .medium, design: .monospaced))
+                                .foregroundColor(active ? Color(hex: "#141316") : .white.opacity(0.8))
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(active ? Color(hex: "#F6C95E") : Color.clear)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .focusEffectDisabled()
+                    }
+                }
+                .padding(3)
+                .background(Color.white.opacity(0.08))
+                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
+                .clipShape(Capsule())
+
+                Button {
+                    state.showSafeZone.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "rectangle.dashed").font(.system(size: 10.5))
+                        Text("安全线").font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundColor(state.showSafeZone ? Color(hex: "#F6C95E") : .white.opacity(0.8))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(state.showSafeZone ? Color(hex: "#F6C95E").opacity(0.18) : Color.white.opacity(0.08))
+                    .overlay(Capsule().stroke(state.showSafeZone ? Color(hex: "#F6C95E").opacity(0.6) : Color.white.opacity(0.14), lineWidth: 0.5))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        state.showCinemaPreview = false
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10.5, weight: .bold))
+                        Text("退出放大 (Esc)")
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5.5)
+                    .background(Color.white.opacity(0.12))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.2), lineWidth: 0.5))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(Color(hex: "#141418"))
+
+            Divider().background(Color.white.opacity(0.1))
+
+            // Center Full-Canvas Zoom & Pan Stage
+            GeometryReader { geo in
+                ZStack {
+                    Color(hex: "#0A0A0D")
+
+                    ZStack {
+                        if project?.videoPath != nil && state.previewBackdrop == "video" {
+                            CleanVideoLayerView(player: state.player)
+                        } else {
+                            StudioBackdrop(key: state.previewBackdrop)
+                        }
+
+                        LiveSubtitleOverlayView(
+                            caption: state.currentSubtitleImage,
+                            showSafeZone: state.showSafeZone,
+                            sideInset: CGFloat(project?.customStyle.sideMarginRatio ?? 0.06)
+                        )
+                    }
+                    .aspectRatio(ratio, contentMode: .fit)
+                    .background(StudioFocusRegion(focus: state.studioFocus, cinema: true))
+                    .scaleEffect(zoomScale)
+                    .offset(panOffset)
+                    .frame(maxWidth: geo.size.width - 28, maxHeight: geo.size.height - 20)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        DragGesture()
+                            .onChanged { value in
+                                guard zoomScale > 1.01 else { return }
+                                panOffset = CGSize(
+                                    width: dragStartOffset.width + value.translation.width,
+                                    height: dragStartOffset.height + value.translation.height
+                                )
+                            }
+                            .onEnded { _ in
+                                dragStartOffset = panOffset
+                            }
+                    )
+                    .onTapGesture(count: 2) {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if zoomScale > 1.05 {
+                                zoomScale = 1.0
+                                panOffset = .zero
+                                dragStartOffset = .zero
+                            } else {
+                                zoomScale = 1.5
+                            }
+                        }
+                    }
+                    .onTapGesture {
+                        state.togglePlayPause()
+                    }
+
+                    if zoomScale > 1.05 {
+                        VStack {
+                            Spacer()
+                            Text("按住画面拖拽平移细节 · 双击重置为适应画幅")
+                                .font(.system(size: 11))
+                                .foregroundColor(.white.opacity(0.72))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 4)
+                                .background(Color.black.opacity(0.6))
+                                .clipShape(Capsule())
+                                .padding(.bottom, 10)
+                        }
+                        .allowsHitTesting(false)
+                    }
+                }
+                .clipped()
+            }
+
+            Divider().background(Color.white.opacity(0.1))
+
+            // Bottom Theater Transport + Inline Subtitle Quick-Edit Strip
+            VStack(spacing: 10) {
+                Slider(
+                    value: Binding(
+                        get: { Double(state.currentTimeMs) },
+                        set: { state.seek(toMs: Int($0.rounded())) }
+                    ),
+                    in: 0...Double(max(1000, state.mediaDurationMs))
+                )
+                .tint(Color(hex: "#F6C95E"))
+                .controlSize(.small)
+
+                HStack(spacing: 12) {
+                    HStack(spacing: 6) {
+                        Button { state.shuttle(delta: -1) } label: {
+                            Image(systemName: "backward.fill").font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).help("倒放 (J)")
+
+                        Button { state.togglePlayPause() } label: {
+                            Image(systemName: state.isPlaying ? "pause.fill" : "play.fill")
+                                .frame(width: 26)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                        .help("播放 / 暂停 (Space)")
+
+                        Button { state.shuttle(delta: 1) } label: {
+                            Image(systemName: "forward.fill").font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).help("快进 (L)")
+
+                        Button { state.stepFrame(forward: false) } label: { Image(systemName: "backward.frame") }
+                            .buttonStyle(.bordered).controlSize(.small).help("上一帧 (←)")
+                        Button { state.stepFrame(forward: true) } label: { Image(systemName: "forward.frame") }
+                            .buttonStyle(.bordered).controlSize(.small).help("下一帧 (→)")
+
+                        Divider().frame(height: 16).opacity(0.3)
+
+                        Button { state.selectAdjacentCue(delta: -1) } label: {
+                            Label("上一句", systemImage: "chevron.up").font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).help("上一句字幕 (↑)")
+
+                        Button { state.selectAdjacentCue(delta: 1) } label: {
+                            Label("下一句", systemImage: "chevron.down").font(.system(size: 11))
+                        }
+                        .buttonStyle(.bordered).controlSize(.small).help("下一句字幕 (↓)")
+                    }
+
+                    // Live Inline Chinese Quick-Edit Right Inside Cinema Preview
+                    if let cue = activeCue {
+                        HStack(spacing: 8) {
+                            Text("#\(cue.index)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundColor(Color(hex: "#F6C95E"))
+                            TextField("直接微调当前句中文译文…", text: Binding(
+                                get: { state.cues.first(where: { $0.id == cue.id })?.targetText ?? "" },
+                                set: { value in
+                                    guard var latest = state.cues.first(where: { $0.id == cue.id }) else { return }
+                                    latest.targetText = value
+                                    state.updateCue(latest)
+                                }
+                            ))
+                            .focused($editingTranslation)
+                            .onChange(of: editingTranslation) { _, focused in
+                                editingCueID = focused ? cue.id : nil
+                                if focused && state.isPlaying { state.shuttle(delta: 0) }
+                            }
+                            .onSubmit { editingTranslation = false }
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.white.opacity(0.08))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.16), lineWidth: 0.5))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                        }
+                        .frame(maxWidth: .infinity)
+                    } else {
+                        Spacer()
+                    }
+
+                    // Volume Control
+                    HStack(spacing: 6) {
+                        Button { state.toggleMute() } label: {
+                            Image(systemName: state.isMuted || state.volume <= 0.01 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                                .foregroundColor(state.isMuted ? Color(hex: "#F6C95E") : .white)
+                        }
+                        .buttonStyle(.plain)
+
+                        Slider(
+                            value: Binding(
+                                get: { state.isMuted ? 0 : Double(state.volume) },
+                                set: { state.setVolume(Float($0)) }
+                            ),
+                            in: 0...1
+                        )
+                        .tint(Color(hex: "#F6C95E"))
+                        .controlSize(.mini)
+                        .frame(width: 72)
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 12)
+            .background(Color(hex: "#141418"))
+        }
+        .background(Color(hex: "#0A0A0D"))
+    }
+}
+
+// MARK: - Apple-Pro Inline Right-Side Style Inspector Drawer (Visual Preset Cards + 3-Tab Inspector)
+
+struct InlineStyleDrawer: View {
+    @EnvironmentObject var state: AppState
+    @State private var showSavePresetRow = false
+    @State private var newPresetName = ""
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Refined Header with Frameless Close
+            HStack(spacing: 8) {
+                Image(systemName: "textformat.size")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundColor(BilineTheme.warmGold)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("样式检视器")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    Text("字号按短边 1080 换算").lineLimit(1)
+                        .font(.system(size: 10))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                Spacer()
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        state.showStyleInspector = false
+                    }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .frame(width: 24, height: 24)
+                        .background(BilineTheme.cardBg)
+                        .overlay(Circle().stroke(BilineTheme.borderSubtle, lineWidth: 0.5))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .help("收起样式排版抽屉（⌘Y）")
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 40)
+            .background(BilineTheme.panelBg)
+
+            Divider().background(BilineTheme.border)
+
+            if let project = state.activeProject {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 8) {
+                        // Visual 2-Column Preset Swatch Grid
+                        VStack(alignment: .leading, spacing: 7) {
+                            HStack {
+                                Text("精选风格预设")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                                Spacer()
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.15)) {
+                                        showSavePresetRow.toggle()
+                                    }
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: showSavePresetRow ? "minus" : "plus")
+                                            .font(.system(size: 9.5, weight: .bold))
+                                        Text("存为预设")
+                                            .font(.system(size: 10.5, weight: .medium))
+                                    }
+                                    .foregroundColor(BilineTheme.warmGold)
+                                }
+                                .buttonStyle(.plain)
+                                .focusEffectDisabled()
+                            }
+
+                            LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
+                                ForEach(state.stylePresets) { preset in
+                                    presetSwatchCard(preset: preset, isSelected: project.stylePresetId == preset.id)
+                                }
+                            }
+
+                            if showSavePresetRow {
+                                HStack(spacing: 6) {
+                                    TextField("输入新预设名称…", text: $newPresetName)
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 11.5))
+                                    Button("保存") {
+                                        state.saveCurrentStyleAsPreset(name: newPresetName)
+                                        newPresetName = ""
+                                        showSavePresetRow = false
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(BilineTheme.warmGoldDim)
+                                    .controlSize(.small)
+                                    .disabled(newPresetName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+
+                        // Clean 3-Tab Segmented Inspector (Zero Cluttered Vertical Scroll Wall)
+                        Picker("样式分类", selection: $state.inspectorTab) {
+                            ForEach(StyleInspectorTab.allCases) { tab in
+                                Text(tab.rawValue).tag(tab)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+
+                        switch state.inspectorTab {
+                        case .chinese:
+                            trackInspectorCard(
+                                title: "中文主轨（上方主字幕）",
+                                accent: BilineTheme.warmGold,
+                                fonts: StyleTypeface.chinese,
+                                swatches: ["#F6C95E", "#FFD97D", "#F4F2EC", "#73D689", "#74C7EC"],
+                                style: Binding(
+                                    get: { state.activeProject?.customStyle.chineseTop ?? project.customStyle.chineseTop },
+                                    set: { value in state.editStyle(for: project.id) { $0.chineseTop = value } }
+                                )
+                            )
+                        case .original:
+                            trackInspectorCard(
+                                title: "原文副轨（下方对照字幕）",
+                                accent: BilineTheme.paperWhite,
+                                fonts: StyleTypeface.original,
+                                swatches: ["#F4F2EC", "#D5D0C6", "#F6C95E", "#6AD4C3", "#A6ADC8"],
+                                style: Binding(
+                                    get: { state.activeProject?.customStyle.originalBottom ?? project.customStyle.originalBottom },
+                                    set: { value in state.editStyle(for: project.id) { $0.originalBottom = value } }
+                                )
+                            )
+                        case .layout:
+                            layoutAndSafetyCard(project: project)
+                        }
+                    }
+                    .padding(10)
+                }
+
+                Divider().background(BilineTheme.border)
+                VStack(spacing: 6) {
+                    Button {
+                        state.showExportSheet = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "square.and.arrow.up.fill")
+                                .font(.system(size: 11.5, weight: .semibold))
+                            Text("导出字幕 / 烧录成片…")
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(BilineTheme.warmGoldDim)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                }
+                .padding(7)
+                .background(BilineTheme.panelBg)
+            }
+        }
+        .background(BilineTheme.canvasBg)
+    }
+
+    private func presetSwatchCard(preset: SubtitleStylePreset, isSelected: Bool) -> some View {
+        Button {
+            state.applyStylePreset(preset)
+        } label: {
+            HStack(spacing: 6) {
+                Text("字")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(Color(hex: preset.chineseTop.colorHex))
+                    .frame(width: 24, height: 24)
+                    .background(BilineTheme.cinemaFrame, in: RoundedRectangle(cornerRadius: 5))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(preset.name).lineLimit(1)
+                        .font(.system(size: 10.5, weight: isSelected ? .semibold : .medium))
+                    Text("\(preset.isVerticalSafeZone ? "竖屏" : "横屏") · \(Int(preset.chineseTop.fontSizeAt1080p)) pt")
+                        .font(.system(size: 9.5)).foregroundStyle(BilineTheme.textSecondary)
+                }
+                Spacer(minLength: 0)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill").font(.system(size: 10))
+                }
+            }
+            .foregroundStyle(isSelected ? BilineTheme.warmGold : BilineTheme.paperWhite)
+            .frame(height: 32)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3)
+            .background(isSelected ? BilineTheme.warmGold.opacity(0.11) : BilineTheme.panelBg)
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(isSelected ? BilineTheme.warmGold : BilineTheme.borderSubtle, lineWidth: isSelected ? 1.4 : 0.7)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 9))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help(preset.name)
+    }
+
+    private func trackInspectorCard(
+        title: String,
+        accent: Color,
+        fonts: [StyleTypeface],
+        swatches: [String],
+        style: Binding<TrackStyle>
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(accent)
+                Spacer()
+                Toggle("", isOn: style.enabled)
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .tint(BilineTheme.warmGoldDim)
+                    .labelsHidden()
+            }
+
+            Divider().opacity(0.5)
+
+            compactSlider("字号", value: style.fontSizeAt1080p, range: 24...84, unit: "pt")
+
+            // Font Family & Weight
+            VStack(alignment: .leading, spacing: 6) {
+                Text("字体与字重")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(BilineTheme.textSecondary)
+                HStack(spacing: 6) {
+                    let track = style.wrappedValue
+                    let family = fonts.first { $0.contains(track.fontName) }
+                    let weight = family?.weight(for: track) ?? track.fontWeight
+                    Picker("字体", selection: Binding(
+                        get: { family?.id ?? track.fontName },
+                        set: { choice in
+                            guard let face = fonts.first(where: { $0.id == choice }) else { return }
+                            style.wrappedValue = face.applying(to: style.wrappedValue, weight: weight)
+                        }
+                    )) {
+                        ForEach(fonts) { face in Text(face.id).tag(face.id) }
+                        if family == nil { Text(track.fontName).tag(track.fontName) }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+
+                    Picker("字重", selection: Binding(
+                        get: { weight },
+                        set: { value in
+                            if let family {
+                                style.wrappedValue = family.applying(to: style.wrappedValue, weight: value)
+                            } else {
+                                style.wrappedValue.fontWeight = value
+                            }
+                        }
+                    )) {
+                        ForEach(family?.availableWeights ?? [400,500,600,700], id: \.self) { value in
+                            Text(StyleTypeface.weightLabel(value)).tag(value)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .frame(width: 72)
+                }
+            }
+
+            // Color Swatches + Custom Color Picker
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("字体颜色")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    Text(style.wrappedValue.colorHex.uppercased())
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                HStack(spacing: 8) {
+                    ForEach(swatches, id: \.self) { hex in
+                        let active = style.wrappedValue.colorHex.uppercased() == hex.uppercased()
+                        Circle()
+                            .fill(Color(hex: hex))
+                            .frame(width: 20, height: 20)
+                            .overlay(
+                                Circle()
+                                    .stroke(active ? BilineTheme.warmGold : Color.black.opacity(0.25), lineWidth: active ? 2 : 0.8)
+                            )
+                            .onTapGesture { style.wrappedValue.colorHex = hex }
+                    }
+                    Spacer()
+                    ColorPicker("", selection: Binding(
+                        get: { Color(hex: style.wrappedValue.colorHex) },
+                        set: { style.wrappedValue.colorHex = $0.toHexString() }
+                    ))
+                    .labelsHidden()
+                }
+            }
+
+            Divider().opacity(0.5)
+
+            // Crisp Sliders
+            VStack(spacing: 9) {
+                compactSlider("描边", value: style.outlineWidth, range: 0...4.5, unit: "px")
+                compactSlider("投影", value: style.shadowDepth, range: 0...6.0, unit: "px")
+                compactSlider("字距", value: style.letterSpacing, range: -1.0...6.0, unit: "pt")
+            }
+        }
+        .padding(12)
+        .background(BilineTheme.panelBg)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.border, lineWidth: 0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func layoutAndSafetyCard(project: BilineProject) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("水平对齐").font(.system(size: 11, weight: .medium))
+                .foregroundStyle(BilineTheme.textSecondary)
+            Picker("水平对齐", selection: Binding(
+                get: { project.customStyle.horizontalAlignment },
+                set: { alignment in state.editStyle(for: project.id) { $0.horizontalAlignment = alignment } }
+            )) {
+                ForEach(SubtitleHorizontalAlignment.allCases, id: \.self) { alignment in
+                    Text(alignment.label).tag(alignment)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .controlSize(.small)
+
+            HStack(spacing: 4) {
+                Text("水平偏移 X").font(.system(size: 11))
+                    .foregroundStyle(BilineTheme.textSecondary).fixedSize()
+                Slider(value: Binding(
+                    get: { project.customStyle.horizontalOffsetAt1080p },
+                    set: { value in state.editStyle(for: project.id) {
+                        $0.horizontalOffsetAt1080p = EditLayout.snappedOffset(value)
+                    }}
+                ), in: -300...300, onEditingChanged: { editing in
+                    if editing { state.beginStyleAdjustment() }
+                    else { state.finishStyleAdjustment() }
+                })
+                .tint(BilineTheme.warmGold)
+                .controlSize(.mini)
+                .accessibilityLabel("水平偏移 X")
+                .accessibilityAdjustableAction { direction in
+                    state.editStyle(for: project.id) {
+                        let step = direction == .increment ? 2.0 : -2.0
+                        $0.horizontalOffsetAt1080p = EditLayout.snappedOffset($0.horizontalOffsetAt1080p + step)
+                    }
+                }
+                Text(String(format: "%+.1fpx", project.customStyle.horizontalOffsetAt1080p))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                    .frame(minWidth: 56, alignment: .trailing)
+                Button("归零") { state.editStyle(for: project.id) { $0.horizontalOffsetAt1080p = 0 } }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .disabled(project.customStyle.horizontalOffsetAt1080p == 0)
+                    .fixedSize()
+            }
+            .help("按短边 1080 换算，负值向左、正值向右，每格 2 px。偏移不修改时间轴。")
+
+            Divider().opacity(0.5)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("字幕压测背景（检验亮暗场清晰度）")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(BilineTheme.textSecondary)
+                Picker("", selection: $state.previewBackdrop) {
+                    Text("原片").tag("video")
+                    Text("暗场").tag("dark")
+                    Text("白底").tag("bright")
+                    Text("暖金").tag("golden")
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+            }
+
+            Divider().opacity(0.5)
+
+            HStack {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("半透明黑底板")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    Text("默认关闭（无黑底更像电影感）")
+                        .font(.system(size: 10))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { project.customStyle.hasBackgroundBox },
+                    set: { enabled in
+                        state.editStyle(for: project.id) {
+                            $0.hasBackgroundBox = enabled
+                            $0.backgroundOpacity = enabled ? 0.55 : 0
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(BilineTheme.warmGoldDim)
+            }
+
+            HStack {
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("9:16 竖屏高位安全区")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    Text("避开抖音 / Shorts 底部文案遮挡")
+                        .font(.system(size: 10))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                Spacer()
+                Toggle("", isOn: Binding(
+                    get: { project.customStyle.isVerticalSafeZone },
+                    set: { enabled in
+                        state.editStyle(for: project.id) { $0.isVerticalSafeZone = enabled }
+                        state.showSafeZone = enabled
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .tint(BilineTheme.warmGoldDim)
+            }
+
+            Divider().opacity(0.5)
+
+            VStack(spacing: 9) {
+                compactSlider("双轨行距", value: Binding(
+                    get: { project.customStyle.lineSpacing },
+                    set: { value in state.editStyle(for: project.id) { $0.lineSpacing = value } }
+                ), range: 0...28, unit: "px")
+
+                compactSlider("底部边距", value: Binding(
+                    get: { project.customStyle.bottomMarginAt1080p },
+                    set: { value in state.editStyle(for: project.id) { $0.bottomMarginAt1080p = value } }
+                ), range: 16...360, unit: "px")
+
+                HStack {
+                    Text("中文单行上限")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    Stepper("\(project.customStyle.maxChineseCharsPerLine) 字", value: Binding(
+                        get: { project.customStyle.maxChineseCharsPerLine },
+                        set: { value in state.editStyle(for: project.id) { $0.maxChineseCharsPerLine = value } }
+                    ), in: 10...28)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                }
+            }
+        }
+        .padding(12)
+        .background(BilineTheme.panelBg)
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.border, lineWidth: 0.6))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func compactSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, unit: String) -> some View {
+        HStack(spacing: 6) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundColor(BilineTheme.textSecondary)
+                .frame(width: 52, alignment: .leading)
+            Slider(value: value, in: range, onEditingChanged: { editing in
+                if editing { state.beginStyleAdjustment() }
+                else { state.finishStyleAdjustment() }
+            })
+                .tint(BilineTheme.warmGold)
+                .controlSize(.mini)
+            Text(String(format: "%.1f%@", value.wrappedValue, unit))
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundColor(BilineTheme.paperWhite)
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false)
+                .frame(minWidth: 56, alignment: .trailing)
+        }
+    }
+}

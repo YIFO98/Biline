@@ -1,0 +1,2008 @@
+import Foundation
+import AVFoundation
+import Speech
+import CryptoKit
+
+// MARK: - Unified Cloud (Gemini / OpenAI) + Local Apple Silicon Speech-to-Text Engine
+
+public struct TranscriptionResult: Sendable {
+    public var cues: [SubtitleCue]
+    public var words: [WordTiming]
+    public var engineUsed: String
+    public var modelUsed: String
+    public var audioDurationSeconds: Double
+    public var actualCostUSD: Double
+    public var savedByCacheUSD: Double
+    public var inputTokens: Int
+    public var outputTokens: Int
+    public var cacheHitChunks: Int
+    public var apiCalledChunks: Int
+    public var rescuedIntroCueCount: Int
+    public var alignmentMethod: String
+
+    public init(
+        cues: [SubtitleCue],
+        words: [WordTiming],
+        engineUsed: String,
+        modelUsed: String,
+        audioDurationSeconds: Double,
+        actualCostUSD: Double = 0,
+        savedByCacheUSD: Double = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheHitChunks: Int = 0,
+        apiCalledChunks: Int = 0,
+        rescuedIntroCueCount: Int = 0,
+        alignmentMethod: String = ""
+    ) {
+        self.cues = cues
+        self.words = words
+        self.engineUsed = engineUsed
+        self.modelUsed = modelUsed
+        self.audioDurationSeconds = audioDurationSeconds
+        self.actualCostUSD = actualCostUSD
+        self.savedByCacheUSD = savedByCacheUSD
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheHitChunks = cacheHitChunks
+        self.apiCalledChunks = apiCalledChunks
+        self.rescuedIntroCueCount = rescuedIntroCueCount
+        self.alignmentMethod = alignmentMethod
+    }
+}
+
+public struct OpenAIChunkParseResult: Sendable {
+    public var words: [WordTiming]
+    public var fallbackCues: [SubtitleCue]
+    public var plainText: String?
+    public var hadNativeTimestamps: Bool
+
+    public init(words: [WordTiming], fallbackCues: [SubtitleCue], plainText: String?, hadNativeTimestamps: Bool) {
+        self.words = words
+        self.fallbackCues = fallbackCues
+        self.plainText = plainText
+        self.hadNativeTimestamps = hadNativeTimestamps
+    }
+}
+
+public struct AudioChunkSlice: Sendable {
+    public let url: URL
+    public let offsetMs: Int
+    public let durationSeconds: Double
+    public let mimeType: String
+}
+
+public enum TranscriptionService {
+
+    // MARK: Pre-Call Cost Estimation (Cost Gate for Cloud ASR)
+
+    public static func estimateCost(
+        durationSeconds: Double,
+        engine: TranscriptionEngine,
+        settings: AppSettings
+    ) -> ASRCostEstimate {
+        let dur = max(0, durationSeconds)
+        switch engine {
+        case .geminiAPI:
+            let modelId = settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : settings.geminiASRModel
+            let chunkSec = Double(max(60, engine.defaultChunkSeconds))
+            let chunks = max(1, Int(ceil(dur / chunkSec)))
+            let pricing = ModelPricing.find(provider: .gemini, modelId: modelId)
+            // Official Gemini audio billing: ~25 input tokens/sec + ~350 prompt tokens/chunk + JSON/low-thinking output
+            let estInTok = Int((dur * 25.0).rounded()) + chunks * 350
+            let outPerMin = modelId.lowercased().contains("gemini-3") ? 950.0 : 360.0
+            let estOutTok = max(140, Int((dur / 60.0 * outPerMin).rounded()))
+            let estCost = pricing.costUSD(inputTokens: estInTok, cachedInputTokens: 0, outputTokens: estOutTok)
+            return ASRCostEstimate(
+                engine: engine,
+                modelId: modelId,
+                durationSeconds: dur,
+                totalChunks: chunks,
+                estimatedCostUSD: estCost
+            )
+        case .openAIWhisper:
+            let modelId = settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
+            // Non-whisper-1 models (e.g. gpt-transcribe) use tight ~60s pause-valley chunks for drift-free alignment
+            let chunkSec: Double = modelId.lowercased() == "whisper-1"
+                ? Double(max(60, engine.defaultChunkSeconds))
+                : 60.0
+            let chunks = max(1, Int(ceil(dur / chunkSec)))
+            let ratePerMin = modelId.lowercased().contains("mini") ? 0.003 : 0.006
+            let estCost = (dur / 60.0) * ratePerMin
+            return ASRCostEstimate(
+                engine: engine,
+                modelId: modelId,
+                durationSeconds: dur,
+                totalChunks: chunks,
+                estimatedCostUSD: estCost
+            )
+        case .localWhisper:
+            let modelName = discoverWhisperModels(extraPath: settings.whisperModelPath).first?.lastPathComponent ?? "local-whisper"
+            return ASRCostEstimate(engine: engine, modelId: modelName, durationSeconds: dur, totalChunks: 1, estimatedCostUSD: 0)
+        case .localAppleSpeech:
+            let chunks = max(1, Int(ceil(dur / 45.0)))
+            return ASRCostEstimate(engine: engine, modelId: "Apple Speech", durationSeconds: dur, totalChunks: chunks, estimatedCostUSD: 0)
+        }
+    }
+
+    private static func usage(
+        _ project: BilineProject?, engine: String, model: String, cost: Double, input: Int = 0, output: Int = 0
+    ) -> UsageRecord? {
+        project.map {
+            UsageRecord(projectId: $0.id, projectTitle: $0.title, provider: engine, modelId: model,
+                        inputTokens: input, outputTokens: output, costUSD: cost)
+        }
+    }
+
+    private static func confirmIntro(
+        audio: Data, chunk: AudioChunkSlice, model: String, provider: TranslationProvider,
+        settings: AppSettings, cached: Bool, enhanced: Bool = false,
+        terms: Int, title: Bool, review: IntroReviewer?
+    ) async throws {
+        try Task.checkCancellation()
+        guard let review, !audio.isEmpty else { throw IntroReviewError.skipped }
+        let estimate = estimateCost(durationSeconds: chunk.durationSeconds,
+                                    engine: provider == .openAI ? .openAIWhisper : .geminiAPI, settings: settings)
+        let host = provider == .openAI ? (URL(string:settings.openAIBaseURL)?.host ?? "自定义地址")
+                                       : "generativelanguage.googleapis.com"
+        let offer = IntroOffer(audio: audio, startMs: chunk.offsetMs,
+                               endMs: chunk.offsetMs + Int((chunk.durationSeconds * 1000).rounded()),
+                               provider: provider, model: model, endpointHost: host,
+                               estimateUSD: estimate.estimatedCostUSD, cached: cached, enhanced: enhanced,
+                               glossaryTerms: terms, includesTitle: title)
+        let decision = await review(offer)
+        try Task.checkCancellation()
+        guard decision == .approve(offer.id) else { throw IntroReviewError.skipped }
+    }
+
+    // MARK: Unified Transcription Entry Point (Cloud Gemini / OpenAI + Local Offline)
+
+    public static func transcribe(
+        videoURL: URL,
+        engine: TranscriptionEngine,
+        language: String = "auto",
+        videoTitle: String = "",
+        glossary: [GlossaryEntry] = [],
+        timeRangeMs: (startMs: Int, endMs: Int)? = nil,
+        settings: AppSettings,
+        preset: SubtitleStylePreset,
+        workingDir: URL,
+        store: SQLiteStore? = nil,
+        keyStore: APIKeyStore = KeychainAPIKeyStore.shared,
+        transport: HTTPTransport = URLSessionHTTPTransport(),
+        allowCloudIntroForLocal: Bool = false,
+        usageProject: BilineProject? = nil,
+        reviewIntro: IntroReviewer? = nil,
+        onProgress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> TranscriptionResult {
+        try Task.checkCancellation()
+        try FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
+
+        switch engine {
+        case .geminiAPI:
+            return try await runGeminiAPITranscription(
+                videoURL: videoURL,
+                language: language,
+                videoTitle: videoTitle,
+                glossary: glossary,
+                timeRangeMs: timeRangeMs,
+                settings: settings,
+                preset: preset,
+                workingDir: workingDir,
+                store: store,
+                usageProject: usageProject,
+                reviewIntro: reviewIntro,
+                keyStore: keyStore,
+                transport: transport,
+                onProgress: onProgress
+            )
+        case .openAIWhisper:
+            return try await runOpenAIWhisperTranscription(
+                videoURL: videoURL,
+                language: language,
+                videoTitle: videoTitle,
+                glossary: glossary,
+                timeRangeMs: timeRangeMs,
+                settings: settings,
+                preset: preset,
+                workingDir: workingDir,
+                store: store,
+                usageProject: usageProject,
+                reviewIntro: reviewIntro,
+                keyStore: keyStore,
+                transport: transport,
+                onProgress: onProgress
+            )
+        case .localWhisper:
+            var localSettings = settings
+            localSettings.localASREngine = .whisperCLI
+            var result = try await transcribeLocal(
+                videoURL: videoURL,
+                language: language,
+                glossary: glossary,
+                timeRangeMs: timeRangeMs,
+                settings: localSettings,
+                preset: preset,
+                workingDir: workingDir,
+                onProgress: onProgress
+            )
+            if timeRangeMs == nil && allowCloudIntroForLocal {
+                let (energyBins, _) = await ForcedAligner.extractAudioEnergyBins(from: videoURL, timeRangeMs: nil, binMs: 100)
+                result = await attemptOpeningIntroRescue(
+                    baseResult: result,
+                    videoURL: videoURL,
+                    energyBins: energyBins,
+                    glossary: glossary,
+                    settings: settings,
+                    preset: preset,
+                    workingDir: workingDir,
+                    store: store,
+                    usageProject: usageProject,
+                    reviewIntro: reviewIntro,
+                    keyStore: keyStore,
+                    transport: transport,
+                    onProgress: onProgress
+                )
+            }
+            return result
+        case .localAppleSpeech:
+            var localSettings = settings
+            localSettings.localASREngine = .appleSpeech
+            return try await transcribeLocal(
+                videoURL: videoURL,
+                language: language,
+                glossary: glossary,
+                timeRangeMs: timeRangeMs,
+                settings: localSettings,
+                preset: preset,
+                workingDir: workingDir,
+                onProgress: onProgress
+            )
+        }
+    }
+
+    // MARK: Cloud Route A — Google Gemini API Multimodal Audio Transcription (Glossary + Strict JSON Timestamps)
+
+    private static func runGeminiAPITranscription(
+        videoURL: URL,
+        language: String,
+        videoTitle: String,
+        glossary: [GlossaryEntry],
+        timeRangeMs: (startMs: Int, endMs: Int)? = nil,
+        settings: AppSettings,
+        preset: SubtitleStylePreset,
+        workingDir: URL,
+        store: SQLiteStore?,
+        usageProject: BilineProject?,
+        reviewIntro: IntroReviewer?,
+        keyStore: APIKeyStore,
+        transport: HTTPTransport,
+        onProgress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> TranscriptionResult {
+        let modelId = settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : settings.geminiASRModel
+        let pricing = ModelPricing.find(provider: .gemini, modelId: modelId)
+
+        onProgress?(0.05, timeRangeMs == nil ? "正在提取并压缩音频分块（每 3 分钟一块）…" : "正在切取目标区间音频…")
+        let chunkDir = workingDir.appendingPathComponent("asr_gemini_chunks", isDirectory: true)
+        let (chunks, totalDuration) = try await extractCompressedAudioChunks(
+            from: videoURL,
+            chunkSeconds: Double(TranscriptionEngine.geminiAPI.defaultChunkSeconds),
+            timeRangeMs: timeRangeMs,
+            outputDir: chunkDir
+        )
+
+        let gHash = TranslationPipeline.glossaryFingerprint(glossary)
+        var allCues: [SubtitleCue] = []
+        var prevTailLines: [String] = []
+        var totalCost = 0.0
+        var totalSaved = 0.0
+        var totalInTok = 0
+        var totalOutTok = 0
+        var cacheHits = 0
+        var apiCalls = 0
+
+        for (idx, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let pct = 0.10 + 0.85 * (Double(idx) / Double(max(1, chunks.count)))
+            let audioData = try Data(contentsOf: chunk.url)
+            let context = [videoTitle, String(preset.maxSourceCharsPerLine), String(preset.maxChineseCharsPerLine)]
+                + prevTailLines + glossary.prefix(40).map { "\($0.sourceTerm) (\($0.notes))" }
+            let contextTag = TranslationPipeline.sha256Hex(String(decoding: try JSONEncoder().encode(context), as: UTF8.self))
+            let hash = chunkFingerprint(audioData: audioData, engine: "gemini_api", modelId: modelId,
+                                        language: language, glossaryHash: gHash, extraTag: contextTag)
+
+            let cached = store?.lookupASRCache(hash: hash)
+            if timeRangeMs?.startMs == 0 {
+                try await confirmIntro(audio: audioData, chunk: chunk, model: modelId, provider: .gemini,
+                                       settings: settings, cached: cached != nil,
+                                       terms: min(40, glossary.count), title: !videoTitle.isEmpty, review: reviewIntro)
+            }
+            if let cached {
+                let shifted = shiftCues(cached.cues, byOffsetMs: chunk.offsetMs)
+                allCues.append(contentsOf: shifted)
+                prevTailLines = shifted.suffix(2).map(\.sourceText)
+                cacheHits += 1
+                totalSaved += cached.savedCostHintUSD
+                onProgress?(pct, "Gemini 转写第 \(idx + 1)/\(chunks.count) 块命中缓存（$0.00 复用）")
+                continue
+            }
+
+            onProgress?(pct, "Gemini \(modelId) 正在转写第 \(idx + 1)/\(chunks.count) 块…")
+
+            try Task.checkCancellation()
+            guard let apiKey = keyStore.loadKey(for: .gemini), !apiKey.isEmpty else {
+                throw TranslationError.missingAPIKey(.gemini)
+            }
+            try store?.checkBudget(settings.monthlyBudgetLimitUSD)
+            let (rawSegments, inTok, outTok) = try await callGeminiAudioChunk(
+                audioData: audioData,
+                mimeType: chunk.mimeType,
+                chunkDurationSec: chunk.durationSeconds,
+                modelId: modelId,
+                apiKey: apiKey,
+                language: language,
+                videoTitle: videoTitle,
+                glossary: glossary,
+                prevTailLines: prevTailLines,
+                preset: preset,
+                chunkIndex: idx,
+                totalChunks: chunks.count,
+                transport: transport
+            )
+
+            let chunkCost = pricing.costUSD(inputTokens: inTok, cachedInputTokens: 0, outputTokens: outTok)
+            let localCues = buildSanitizedCuesFromSegments(rawSegments, maxChunkDurationMs: Int((chunk.durationSeconds * 1000.0).rounded()))
+            try store?.saveASRCheckpoint(
+                hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: chunkCost,
+                usage: usage(usageProject, engine: "gemini_api", model: modelId, cost: chunkCost, input: inTok, output: outTok)
+            )
+
+            let shifted = shiftCues(localCues, byOffsetMs: chunk.offsetMs)
+            allCues.append(contentsOf: shifted)
+            prevTailLines = shifted.suffix(2).map(\.sourceText)
+
+            apiCalls += 1
+            totalInTok += inTok
+            totalOutTok += outTok
+            totalCost += chunkCost
+        }
+
+        let cleaned = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
+        onProgress?(1.0, String(format: "Gemini 转写完成（%d 句 · 实花 $%.4f）", cleaned.count, totalCost))
+        return TranscriptionResult(
+            cues: cleaned,
+            words: [],
+            engineUsed: "gemini_api",
+            modelUsed: modelId,
+            audioDurationSeconds: totalDuration,
+            actualCostUSD: totalCost,
+            savedByCacheUSD: totalSaved,
+            inputTokens: totalInTok,
+            outputTokens: totalOutTok,
+            cacheHitChunks: cacheHits,
+            apiCalledChunks: apiCalls
+        )
+    }
+
+    private struct RawASRSegment {
+        let startSec: Double
+        let endSec: Double
+        let text: String
+    }
+
+    private static func callGeminiAudioChunk(
+        audioData: Data,
+        mimeType: String,
+        chunkDurationSec: Double,
+        modelId: String,
+        apiKey: String,
+        language: String,
+        videoTitle: String,
+        glossary: [GlossaryEntry],
+        prevTailLines: [String],
+        preset: SubtitleStylePreset,
+        chunkIndex: Int,
+        totalChunks: Int,
+        transport: HTTPTransport
+    ) async throws -> (segments: [RawASRSegment], inputTokens: Int, outputTokens: Int) {
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(modelId):generateContent") else {
+            throw TranslationError.httpFailure(statusCode: 0, chunkIndex: chunkIndex, detail: "无效的 Gemini 模型 ID")
+        }
+
+        let glossaryHint = glossary.prefix(40).map { g in
+            g.notes.isEmpty ? g.sourceTerm : "\(g.sourceTerm) (\(g.notes))"
+        }.joined(separator: ", ")
+
+        let langInstruction: String
+        if language.isEmpty || language == "auto" {
+            langInstruction = "The audio may contain MULTIPLE spoken languages (for example, Japanese anime/movie voice acting mixed with English or Chinese commentary). Transcribe EVERY spoken utterance verbatim in its own original spoken language & script (e.g., Japanese in 日本語, English in English, Chinese in 中文) without translating or skipping secondary languages."
+        } else {
+            langInstruction = "The primary spoken language is '\(language)', though embedded clips, hooks, or quotes may briefly use another language (such as Japanese, Chinese, or English). Transcribe ALL spoken dialogue verbatim in whatever language is actually spoken — NEVER skip or drop non-primary language lines."
+        }
+
+        let prevHint = prevTailLines.isEmpty ? "" : "\nPrevious clip ended with: \(prevTailLines.joined(separator: " / "))"
+        let titleHint = videoTitle.isEmpty ? "" : "\nVideo title: \(videoTitle)"
+        let termsHint = glossaryHint.isEmpty ? "" : "\nExact spellings & creator terminology to recognize accurately: \(glossaryHint)"
+
+        let promptText = """
+        You are an ultra-accurate multilingual broadcast subtitle transcription engine.
+        \(langInstruction)\(titleHint)\(termsHint)\(prevHint)
+
+        Audio clip duration: \(String(format: "%.2f", chunkDurationSec)) seconds (timestamps MUST be in seconds from 0.00 to \(String(format: "%.2f", chunkDurationSec))).
+        Rules:
+        1. Output ALL audible human speech segments with accurate `start_sec` and `end_sec` matching when the speaker actually speaks those exact words.
+        2. Transcribe EVERY spoken line — including opening hooks, embedded anime/movie character dialogue, whispers, and lines spoken over loud background music or combat sound effects. Only omit intervals with ZERO spoken words (pure instrumental music or silence), and NEVER stretch silence onto a spoken word.
+        3. Keep every segment a clean single-line subtitle (about 1.0–4.5 seconds; max ~\(preset.maxSourceCharsPerLine) English chars or ~\(preset.maxChineseCharsPerLine) CJK/Japanese chars). Break naturally at clause/breath boundaries.
+        4. Spell brand names, AI tools, and version numbers accurately. Whenever spoken audio resembles a product name, version number, or proper noun appearing in the Video title or glossary (e.g., Kling 4.5, Higgsfield, Seedance, ChatGPT, Midjourney, DaVinci Resolve), prefer the exact spelling and version from the Video title or glossary.
+        5. Return ONLY JSON matching the schema {"segments":[{"start_sec":0.0,"end_sec":2.4,"text":"..."}]}.
+        """
+
+        var genConfig: [String: Any] = [
+            "temperature": 0.1,
+            "responseMimeType": "application/json",
+            "responseSchema": [
+                "type": "OBJECT",
+                "properties": [
+                    "segments": [
+                        "type": "ARRAY",
+                        "items": [
+                            "type": "OBJECT",
+                            "properties": [
+                                "start_sec": ["type": "NUMBER"],
+                                "end_sec": ["type": "NUMBER"],
+                                "text": ["type": "STRING"],
+                            ],
+                            "required": ["start_sec", "end_sec", "text"],
+                        ],
+                    ],
+                ],
+                "required": ["segments"],
+            ],
+        ]
+        // Keep reasoning lightweight on audio transcription for faster & cheaper output
+        let lowerModel = modelId.lowercased()
+        if !lowerModel.contains("transcribe") {
+            if lowerModel.contains("gemini-4") || lowerModel.contains("gemini-helium") || lowerModel.contains("gemini-3") {
+                genConfig["thinkingConfig"] = ["thinkingLevel": "LOW"]
+            } else if lowerModel.contains("gemini-2.5") {
+                genConfig["thinkingConfig"] = ["thinkingBudget": 0]
+            }
+        }
+
+        let bodyObj: [String: Any] = [
+            "contents": [
+                [
+                    "role": "user",
+                    "parts": [
+                        ["text": promptText],
+                        [
+                            "inlineData": [
+                                "mimeType": mimeType,
+                                "data": audioData.base64EncodedString(),
+                            ],
+                        ],
+                    ],
+                ],
+            ],
+            "generationConfig": genConfig,
+        ]
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(apiKey, forHTTPHeaderField: "x-goog-api-key")
+        req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
+
+        let resp = try await sendWithTransient5xxRetry(req, transport: transport, chunkIndex: chunkIndex, totalChunks: totalChunks, providerLabel: "Gemini")
+
+        guard let root = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
+              let candidates = root["candidates"] as? [[String: Any]],
+              let content = candidates.first?["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let text = parts.first?["text"] as? String else {
+            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "Gemini 音频转写未返回有效 JSON 文本")
+        }
+
+        let segments = try parseGeminiASRRawSegments(text, chunkIndex: chunkIndex)
+        let usage = root["usageMetadata"] as? [String: Any]
+        let inTok = (usage?["promptTokenCount"] as? Int) ?? 0
+        let outTok = ((usage?["candidatesTokenCount"] as? Int) ?? 0) + ((usage?["thoughtsTokenCount"] as? Int) ?? 0)
+        return (segments, inTok, outTok)
+    }
+
+    public static func parseGeminiASRJSON(_ jsonText: String, chunkIndex: Int = 0) throws -> [SubtitleCue] {
+        let raw = try parseGeminiASRRawSegments(jsonText, chunkIndex: chunkIndex)
+        return buildSanitizedCuesFromSegments(raw, maxChunkDurationMs: Int.max)
+    }
+
+    private static func parseGeminiASRRawSegments(_ jsonText: String, chunkIndex: Int) throws -> [RawASRSegment] {
+        guard let data = jsonText.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let arr = obj["segments"] as? [[String: Any]] else {
+            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "缺少 segments 数组")
+        }
+        var out: [RawASRSegment] = []
+        for item in arr {
+            let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            guard let start = item["start_sec"] as? Double, let end = item["end_sec"] as? Double,
+                  start.isFinite, end.isFinite, start >= 0, end > start,
+                  end < Double(Int.max / 2) / 1_000 else {
+                throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "语音片段时间无效")
+            }
+            out.append(RawASRSegment(startSec: max(0, start), endSec: max(start + 0.25, end), text: text))
+        }
+        return out
+    }
+
+    private static func buildSanitizedCuesFromSegments(_ raw: [RawASRSegment], maxChunkDurationMs: Int) -> [SubtitleCue] {
+        var cues: [SubtitleCue] = []
+        for seg in raw.sorted(by: { $0.startSec < $1.startSec }) {
+            let clean = SegmentationAndQC.sanitizeSingleLine(seg.text)
+            guard !clean.isEmpty else { continue }
+            // Retain parenthesized dialogue, especially short Japanese asides.
+            let tags = ["music", "applause", "laughter", "silence", "音楽", "音乐", "掌声", "笑声", "拍手"]
+            if tags.contains(where: { clean.lowercased() == "[\($0)]" || clean.lowercased() == "(\($0))" }) { continue }
+            guard seg.startSec < Double(maxChunkDurationMs) / 1000 else { continue }
+            var startMs = max(0, Int((seg.startSec * 1000.0).rounded()))
+            var endMs = max(startMs + 280, Int((seg.endSec * 1000.0).rounded()))
+            if maxChunkDurationMs < Int.max {
+                startMs = min(startMs, max(0, maxChunkDurationMs - 200))
+                endMs = min(endMs, maxChunkDurationMs)
+                if endMs <= startMs { endMs = startMs + 200 }
+            }
+            cues.append(SubtitleCue(index: cues.count + 1, startMs: startMs, endMs: endMs, sourceText: clean))
+        }
+        return cues
+    }
+
+    // MARK: Cloud Route B — OpenAI API Audio Transcription (whisper-1 + gpt-transcribe Auto-Align + Opening Rescue)
+
+    private static func runOpenAIWhisperTranscription(
+        videoURL: URL,
+        language: String,
+        videoTitle: String,
+        glossary: [GlossaryEntry],
+        timeRangeMs: (startMs: Int, endMs: Int)? = nil,
+        settings: AppSettings,
+        preset: SubtitleStylePreset,
+        workingDir: URL,
+        store: SQLiteStore?,
+        usageProject: BilineProject?,
+        reviewIntro: IntroReviewer?,
+        keyStore: APIKeyStore,
+        transport: HTTPTransport,
+        onProgress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> TranscriptionResult {
+        let modelId = settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
+        let isWhisper1 = modelId.lowercased() == "whisper-1"
+
+        onProgress?(0.04, "正在分析人声能量包络以规划停顿切块与片头检测…")
+        let energyBinMs = 100
+        let (energyBins, energyDurationMs) = await ForcedAligner.extractAudioEnergyBins(
+            from: videoURL,
+            timeRangeMs: timeRangeMs,
+            binMs: energyBinMs
+        )
+        try Task.checkCancellation()
+        let baseRangeStartMs = max(0, timeRangeMs?.startMs ?? 0)
+
+        let customRangesMs: [(startMs: Int, endMs: Int)]?
+        if !isWhisper1 && energyDurationMs > 500 {
+            let localPlanned = ForcedAligner.planVADSpeechChunkRanges(
+                totalDurationMs: energyDurationMs,
+                energyBins: energyBins,
+                binMs: energyBinMs,
+                targetChunkMs: 60_000,
+                minChunkMs: 35_000,
+                maxChunkMs: 85_000
+            )
+            if !localPlanned.isEmpty {
+                customRangesMs = localPlanned.map { (baseRangeStartMs + $0.startMs, baseRangeStartMs + $0.endMs) }
+            } else {
+                customRangesMs = nil
+            }
+        } else {
+            customRangesMs = nil
+        }
+
+        onProgress?(0.07, timeRangeMs == nil
+            ? (isWhisper1 ? "正在提取音频分块（whisper-1 原生词级时间戳）…" : "正在按人声停顿谷切分 ~60 秒短块（杜绝时间轴漂移）…")
+            : "正在切取目标区间音频…")
+        let chunkDir = workingDir.appendingPathComponent("asr_openai_chunks", isDirectory: true)
+        let (chunks, totalDuration) = try await extractCompressedAudioChunks(
+            from: videoURL,
+            chunkSeconds: isWhisper1 ? Double(TranscriptionEngine.openAIWhisper.defaultChunkSeconds) : 60.0,
+            timeRangeMs: timeRangeMs,
+            customRangesMs: customRangesMs,
+            voiceIsolateFilter: false,
+            outputDir: chunkDir
+        )
+
+        let gHash = TranslationPipeline.glossaryFingerprint(glossary)
+        let glossaryKeywords = glossary
+            .prefix(16)
+            .map { $0.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+
+        // Check once if local Metal whisper-cli is ready for $0 millisecond anchor alignment
+        let localCLI = settings.whisperCLIPath == "__disabled__" || isWhisper1 ? nil
+            : ShellRunner.locateBinary("whisper-cli", preferred: settings.whisperCLIPath)
+        let localModelURL = localCLI == nil ? nil : discoverWhisperModels(extraPath: settings.whisperModelPath).first
+        let canUseLocalMetalAnchors = (localCLI != nil && localModelURL != nil && settings.whisperCLIPath != "__disabled__")
+
+        var allWords: [WordTiming] = []
+        var allCues: [SubtitleCue] = []
+        var totalCost = 0.0
+        var totalSaved = 0.0
+        var cacheHits = 0
+        var apiCalls = 0
+        var usedNativeTimestamps = false
+        var usedMetalAnchors = false
+        var usedEnergyIslands = false
+
+        for (idx, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let pct = 0.10 + 0.80 * (Double(idx) / Double(max(1, chunks.count)))
+            let audioData = try Data(contentsOf: chunk.url)
+            let isOpeningChunk = (chunk.offsetMs == 0 && idx == 0)
+            let chunkPromptHint = buildWhisperPromptHint(
+                videoTitle: videoTitle,
+                glossary: glossary,
+                language: language,
+                isOpeningChunk: isOpeningChunk
+            )
+            let hash = chunkFingerprint(
+                audioData: audioData,
+                engine: "openai_whisper",
+                modelId: modelId,
+                language: language,
+                glossaryHash: gHash,
+                extraTag: (isOpeningChunk ? "open" : "body")
+                    + (chunkPromptHint.isEmpty ? "" : "|" + TranslationPipeline.sha256Hex(chunkPromptHint))
+            )
+
+            let cached = store?.lookupASRCache(hash: hash)
+            if timeRangeMs?.startMs == 0 {
+                try await confirmIntro(audio: audioData, chunk: chunk, model: modelId, provider: .openAI,
+                                       settings: settings, cached: cached != nil,
+                                       terms: chunkPromptHint.isEmpty ? 0 : min(35, glossary.count), title: !videoTitle.isEmpty && !isOpeningChunk && chunkPromptHint.contains(videoTitle), review: reviewIntro)
+            }
+            if let cached {
+                let shiftedWords = shiftWords(cached.words, byOffsetMs: chunk.offsetMs)
+                allWords.append(contentsOf: shiftedWords)
+                if !shiftedWords.isEmpty {
+                    let built = SegmentationAndQC.segmentWordsIntoCues(words: shiftedWords, maxSourceChars: preset.maxSourceCharsPerLine)
+                    allCues.append(contentsOf: built)
+                } else {
+                    allCues.append(contentsOf: shiftCues(cached.cues, byOffsetMs: chunk.offsetMs))
+                }
+                cacheHits += 1
+                totalSaved += cached.savedCostHintUSD
+                onProgress?(pct, "OpenAI 转写第 \(idx + 1)/\(chunks.count) 块命中缓存（$0.00 复用）")
+                continue
+            }
+
+            onProgress?(pct, "OpenAI \(modelId) 正在转写第 \(idx + 1)/\(chunks.count) 块…")
+            try Task.checkCancellation()
+            guard let apiKey = keyStore.loadKey(for: .openAI), !apiKey.isEmpty else {
+                throw TranslationError.missingAPIKey(.openAI)
+            }
+            try store?.checkBudget(settings.monthlyBudgetLimitUSD)
+            let parsed = try await callOpenAIWhisperChunk(
+                audioData: audioData,
+                filename: chunk.url.lastPathComponent,
+                mimeType: chunk.mimeType,
+                modelId: modelId,
+                apiKey: apiKey,
+                baseURL: settings.openAIBaseURL,
+                language: language,
+                promptHint: chunkPromptHint,
+                keywords: isWhisper1 || chunkPromptHint.isEmpty ? [] : glossaryKeywords,
+                chunkDurationSec: chunk.durationSeconds,
+                chunkIndex: idx,
+                totalChunks: chunks.count,
+                transport: transport
+            )
+
+            let chunkDurMs = max(1, Int((chunk.durationSeconds * 1000.0).rounded()))
+            let chunkEnergyBins = sliceEnergyBins(
+                energyBins,
+                binMs: energyBinMs,
+                relativeStartMs: max(0, chunk.offsetMs - baseRangeStartMs),
+                durationMs: chunkDurMs
+            )
+
+            var finalChunkWords = parsed.words
+            var finalChunkCues = parsed.fallbackCues
+
+            if parsed.hadNativeTimestamps {
+                usedNativeTimestamps = true
+                if !finalChunkWords.isEmpty {
+                    finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
+                        words: finalChunkWords,
+                        maxSourceChars: preset.maxSourceCharsPerLine
+                    )
+                } else if !finalChunkCues.isEmpty {
+                    finalChunkCues = SegmentationAndQC.splitAllOverlongCues(finalChunkCues, preset: preset)
+                }
+            } else if let plainText = parsed.plainText, !plainText.isEmpty {
+                // Model returned accurate punctuated text without native timestamps -> Force-align!
+                var anchorWords: [WordTiming] = []
+                if canUseLocalMetalAnchors, let cli = localCLI, let modelURL = localModelURL {
+                    onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块正在用本机 Metal 毫秒对轴（$0）…")
+                    anchorWords = await extractLocalWhisperAnchorWords(
+                        cliPath: cli,
+                        modelURL: modelURL,
+                        audioURL: chunk.url,
+                        language: language,
+                        workingDir: chunkDir.appendingPathComponent("anchor_\(idx)", isDirectory: true)
+                    )
+                }
+                if !anchorWords.isEmpty {
+                    usedMetalAnchors = true
+                    finalChunkWords = ForcedAligner.alignTokensToAnchors(
+                        transcriptText: plainText,
+                        anchorWords: anchorWords,
+                        chunkDurationMs: chunkDurMs,
+                        energyBins: chunkEnergyBins,
+                        binMs: energyBinMs
+                    )
+                    finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
+                        words: finalChunkWords,
+                        maxSourceChars: preset.maxSourceCharsPerLine
+                    )
+                } else {
+                    usedEnergyIslands = true
+                    let aligned = ForcedAligner.alignTranscriptToSpeechIslands(
+                        transcriptText: plainText,
+                        energyBins: chunkEnergyBins,
+                        binMs: energyBinMs,
+                        chunkDurationMs: chunkDurMs,
+                        maxSourceChars: preset.maxSourceCharsPerLine
+                    )
+                    finalChunkWords = aligned.words
+                    finalChunkCues = aligned.cues
+                }
+            }
+
+            let ratePerMin = modelId.lowercased().contains("mini") ? 0.003 : 0.006
+            let chunkCost = (chunk.durationSeconds / 60.0) * ratePerMin
+            finalChunkWords = ForcedAligner.boundedWords(finalChunkWords, durationMs: chunkDurMs)
+            finalChunkCues = boundedCues(finalChunkCues, durationMs: chunkDurMs)
+            try store?.saveASRCheckpoint(
+                hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues,
+                words: finalChunkWords, costUSD: chunkCost,
+                usage: usage(usageProject, engine: "openai_whisper", model: modelId, cost: chunkCost)
+            )
+
+            let shiftedWords = shiftWords(finalChunkWords, byOffsetMs: chunk.offsetMs)
+            allWords.append(contentsOf: shiftedWords)
+            allCues.append(contentsOf: shiftCues(finalChunkCues, byOffsetMs: chunk.offsetMs))
+            apiCalls += 1
+            totalCost += chunkCost
+        }
+
+        // Strict single-line + overlap sanitization across the entire timeline
+        var mergedCues = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
+        mergedCues = SegmentationAndQC.fixOverlaps(mergedCues, minGapMs: 40)
+
+        let alignmentLabel: String = {
+            if usedMetalAnchors && usedNativeTimestamps { return "原生时间 + Metal 补轴" }
+            if usedMetalAnchors { return "Metal 毫秒强制对轴（$0）" }
+            if usedEnergyIslands { return "声纹语段强制对轴（$0）" }
+            if usedNativeTimestamps { return "原生时间戳" }
+            return cacheHits > 0 ? "缓存复用" : ""
+        }()
+
+        var result = TranscriptionResult(
+            cues: mergedCues,
+            words: allWords,
+            engineUsed: "openai_whisper",
+            modelUsed: modelId,
+            audioDurationSeconds: totalDuration,
+            actualCostUSD: totalCost,
+            savedByCacheUSD: totalSaved,
+            cacheHitChunks: cacheHits,
+            apiCalledChunks: apiCalls,
+            rescuedIntroCueCount: 0,
+            alignmentMethod: alignmentLabel
+        )
+
+        // Automatic Mixed-Language / Japanese Opening Gap Rescue (00:00 -> firstCue.startMs)
+        if timeRangeMs == nil && settings.autoRescueIntroGap {
+            result = await attemptOpeningIntroRescue(
+                baseResult: result,
+                videoURL: videoURL,
+                energyBins: energyBins,
+                glossary: glossary,
+                settings: settings,
+                preset: preset,
+                workingDir: workingDir,
+                store: store,
+                usageProject: usageProject,
+                reviewIntro: reviewIntro,
+                keyStore: keyStore,
+                transport: transport,
+                onProgress: onProgress
+            )
+        }
+
+        let alignSuffix = result.alignmentMethod.isEmpty ? "" : " · \(result.alignmentMethod)"
+        let rescueSuffix = result.rescuedIntroCueCount > 0 ? " · 已确认补听片头 \(result.rescuedIntroCueCount) 句" : ""
+        onProgress?(1.0, String(format: "OpenAI 转写完成（%d 句%@%@ · 实花 $%.4f）", result.cues.count, alignSuffix, rescueSuffix, result.actualCostUSD))
+        return result
+    }
+
+    /// Offers a local audition for possible opening dialogue missed by ASR (e.g., 00:00–00:15.8 Japanese anime intro over loud BGM).
+    /// Prefers Gemini API when configured (~$0.001 or $0 cache); falls back to voice-isolated OpenAI retry otherwise.
+    private static func attemptOpeningIntroRescue(
+        baseResult: TranscriptionResult,
+        videoURL: URL,
+        energyBins: [Float],
+        glossary: [GlossaryEntry],
+        settings: AppSettings,
+        preset: SubtitleStylePreset,
+        workingDir: URL,
+        store: SQLiteStore?,
+        usageProject: BilineProject?,
+        reviewIntro: IntroReviewer?,
+        keyStore: APIKeyStore,
+        transport: HTTPTransport,
+        onProgress: (@Sendable (Double, String) -> Void)?
+    ) async -> TranscriptionResult {
+        guard reviewIntro != nil, !Task.isCancelled, !energyBins.isEmpty, let gap = ForcedAligner.detectOpeningSpeechGap(
+            cues: baseResult.cues,
+            energyBins: energyBins,
+            binMs: 100,
+            minGapMs: 2_500,
+            maxRescueEndMs: 45_000
+        ) else {
+            return baseResult
+        }
+
+        let firstExistingStartMs = baseResult.cues.map(\.startMs).min() ?? gap.endMs
+        let gapLabel = String(format: "00:00–00:%04.1f", Double(gap.endMs) / 1000.0)
+        var updated = baseResult
+        var rescuedCues: [SubtitleCue] = []
+
+        // Route 1: Gemini API key ready (native Japanese/English/Chinese mixed-language recognition over loud BGM)
+        if keyStore.hasKey(for: .gemini) {
+            onProgress?(0.93, "检测到片头 \(gapLabel) 有声音但没有字幕，正在准备本机试听…")
+            do {
+                let rescueDir = workingDir.appendingPathComponent("intro_rescue_gemini", isDirectory: true)
+                let gemRes = try await runGeminiAPITranscription(
+                    videoURL: videoURL,
+                    language: "auto",
+                    videoTitle: "",
+                    glossary: glossary,
+                    timeRangeMs: (startMs: 0, endMs: gap.endMs),
+                    settings: settings,
+                    preset: preset,
+                    workingDir: rescueDir,
+                    store: store,
+                    usageProject: usageProject,
+                    reviewIntro: reviewIntro,
+                    keyStore: keyStore,
+                    transport: transport,
+                    onProgress: nil
+                )
+                rescuedCues = gemRes.cues
+                updated.actualCostUSD += gemRes.actualCostUSD
+                updated.savedByCacheUSD += gemRes.savedByCacheUSD
+                updated.inputTokens += gemRes.inputTokens
+                updated.outputTokens += gemRes.outputTokens
+                updated.cacheHitChunks += gemRes.cacheHitChunks
+                updated.apiCalledChunks += gemRes.apiCalledChunks
+            } catch is IntroReviewError {
+                return updated
+            } catch {
+                // Do not cascade an ambiguous or failed cloud response to another service.
+                onProgress?(0.94, "片头补听未完成，保留正文。请核实回执后再决定是否重试。")
+                return updated
+            }
+        }
+
+        // Route 2: OpenAI-only voice-isolated rescue (bandpass 120–7500Hz + dynaudnorm + zero English prompt bias)
+        if !Task.isCancelled, rescuedCues.isEmpty, keyStore.hasKey(for: .openAI) {
+            onProgress?(0.94, "检测到片头 \(gapLabel) 有声音但没有字幕，正在准备增强版试听…")
+            do {
+                let rescueDir = workingDir.appendingPathComponent("intro_rescue_openai", isDirectory: true)
+                let (isoSlices, _) = try await extractCompressedAudioChunks(
+                    from: videoURL,
+                    chunkSeconds: 60.0,
+                    timeRangeMs: (startMs: 0, endMs: gap.endMs),
+                    customRangesMs: [(0, gap.endMs)],
+                    voiceIsolateFilter: true,
+                    outputDir: rescueDir
+                )
+                if let slice = isoSlices.first {
+                    let audioData = try Data(contentsOf: slice.url)
+                    let rescueModel = settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
+                    let hash = chunkFingerprint(audioData: audioData, engine: "openai_whisper", modelId: rescueModel,
+                                                language: "auto", glossaryHash: "", extraTag: "isolated-intro-v1")
+                    let saved = store?.lookupASRCache(hash: hash)
+                    try await confirmIntro(audio: audioData, chunk: slice, model: rescueModel, provider: .openAI,
+                                           settings: settings, cached: saved != nil, enhanced: slice.mimeType == "audio/mp3",
+                                           terms: 0, title: false, review: reviewIntro)
+                    if let saved {
+                        rescuedCues = saved.cues
+                        updated.savedByCacheUSD += saved.savedCostHintUSD
+                        updated.cacheHitChunks += 1
+                    } else {
+                        guard let openAIKey = keyStore.loadKey(for:.openAI), !openAIKey.isEmpty else { return updated }
+                        try store?.checkBudget(settings.monthlyBudgetLimitUSD)
+                        let parsed = try await callOpenAIWhisperChunk(
+                            audioData: audioData,
+                            filename: slice.url.lastPathComponent,
+                            mimeType: slice.mimeType,
+                            modelId: rescueModel,
+                            apiKey: openAIKey,
+                            baseURL: settings.openAIBaseURL,
+                            language: "auto",
+                            promptHint: "",
+                            keywords: [],
+                            chunkDurationSec: slice.durationSeconds,
+                            chunkIndex: 0,
+                            totalChunks: 1,
+                            transport: transport
+                        )
+                        let ratePerMin = rescueModel.lowercased().contains("mini") ? 0.003 : 0.006
+                        let cost = (slice.durationSeconds / 60.0) * ratePerMin
+                        updated.actualCostUSD += cost
+                        updated.apiCalledChunks += 1
+
+                        let gapDurMs = max(500, Int((slice.durationSeconds * 1000.0).rounded()))
+                        if !parsed.words.isEmpty {
+                            rescuedCues = SegmentationAndQC.segmentWordsIntoCues(words: parsed.words, maxSourceChars: preset.maxSourceCharsPerLine)
+                        } else if !parsed.fallbackCues.isEmpty {
+                            rescuedCues = SegmentationAndQC.splitAllOverlongCues(parsed.fallbackCues, preset: preset)
+                        } else if let plainText = parsed.plainText, !plainText.isEmpty {
+                            let gapBins = sliceEnergyBins(energyBins, binMs: 100, relativeStartMs: 0, durationMs: gapDurMs)
+                            let aligned = ForcedAligner.alignTranscriptToSpeechIslands(
+                                transcriptText: plainText,
+                                energyBins: gapBins,
+                                binMs: 100,
+                                chunkDurationMs: gapDurMs,
+                                maxSourceChars: preset.maxSourceCharsPerLine
+                            )
+                            rescuedCues = aligned.cues
+                        }
+                        try store?.saveASRCheckpoint(
+                            hash: hash, engine: "openai_whisper", modelId: rescueModel, cues: rescuedCues,
+                            words: parsed.words, costUSD: cost,
+                            usage: usage(usageProject, engine: "openai_whisper", model: rescueModel, cost: cost)
+                        )
+                    }
+                }
+            } catch {
+                // Non-fatal: keep main transcription intact
+            }
+        }
+
+        // Filter strictly before firstExistingStartMs and prepend cleanly
+        let filtered: [SubtitleCue] = rescuedCues.compactMap { raw in
+            guard raw.startMs < max(300, firstExistingStartMs - 150) else { return nil }
+            var copy = raw
+            copy.id = UUID()
+            copy.endMs = min(copy.endMs, max(copy.startMs + 220, firstExistingStartMs - 40))
+            return copy
+        }
+
+        guard !filtered.isEmpty else { return updated }
+
+        var combined = filtered + updated.cues
+        combined = SegmentationAndQC.splitAllOverlongCues(combined, preset: preset)
+        combined = SegmentationAndQC.fixOverlaps(combined, minGapMs: 40)
+        updated.cues = combined
+        updated.rescuedIntroCueCount = filtered.count
+        return updated
+    }
+
+    private static func sliceEnergyBins(
+        _ bins: [Float],
+        binMs: Int,
+        relativeStartMs: Int,
+        durationMs: Int
+    ) -> [Float] {
+        guard !bins.isEmpty else { return [] }
+        let safeBinMs = max(1, binMs)
+        let lo = max(0, min(bins.count - 1, relativeStartMs / safeBinMs))
+        let hi = max(lo + 1, min(bins.count, (relativeStartMs + durationMs + safeBinMs - 1) / safeBinMs))
+        return Array(bins[lo..<hi])
+    }
+
+    /// Runs local Metal `whisper-cli` ($0) on a single short audio chunk to obtain millisecond word anchors for forced alignment.
+    private static func extractLocalWhisperAnchorWords(
+        cliPath: String,
+        modelURL: URL,
+        audioURL: URL,
+        language: String,
+        workingDir: URL
+    ) async -> [WordTiming] {
+        do {
+            try FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
+            let wavURL: URL
+            if audioURL.pathExtension.lowercased() == "wav" {
+                wavURL = audioURL
+            } else {
+                wavURL = workingDir.appendingPathComponent("anchor_16k.wav")
+                _ = try await extractAudio16kWAV(from: audioURL, to: wavURL, timeRangeMs: nil)
+            }
+            let outBase = workingDir.appendingPathComponent("anchor_out").path
+            var args = [
+                "-m", modelURL.path,
+                "-f", wavURL.path,
+                "-ojf",
+                "-sow",
+                "-of", outBase,
+                "-l", language.isEmpty ? "auto" : language,
+            ]
+            let lowerModel = modelURL.lastPathComponent.lowercased()
+            if lowerModel.contains("large-v3-turbo") {
+                args.append(contentsOf: ["-dtw", "large.v3.turbo"])
+            } else if lowerModel.contains("large-v3") {
+                args.append(contentsOf: ["-dtw", "large.v3"])
+            }
+            let res = try await ShellRunner.run(executable: cliPath, arguments: args, timeoutSeconds: 180)
+            let jsonURL = URL(fileURLWithPath: outBase + ".json")
+            guard res.exitCode == 0, FileManager.default.fileExists(atPath: jsonURL.path) else {
+                return []
+            }
+            let data = try Data(contentsOf: jsonURL)
+            return parseWhisperFullJSONWords(data)
+        } catch {
+            return []
+        }
+    }
+
+    private struct OpenAIRequestProfile {
+        let responseFormat: String
+        let includeTimestampGranularities: Bool
+        let chunkingStrategyAuto: Bool
+        let includeKeywords: Bool
+    }
+
+    private static func callOpenAIWhisperChunk(
+        audioData: Data,
+        filename: String,
+        mimeType: String,
+        modelId: String,
+        apiKey: String,
+        baseURL: String,
+        language: String,
+        promptHint: String,
+        keywords: [String] = [],
+        chunkDurationSec: Double,
+        chunkIndex: Int,
+        totalChunks: Int,
+        transport: HTTPTransport
+    ) async throws -> OpenAIChunkParseResult {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard let url = URL(string: "\(cleanBase)/audio/transcriptions") else {
+            throw TranslationError.httpFailure(statusCode: 0, chunkIndex: chunkIndex, detail: "无效的 OpenAI Base URL")
+        }
+
+        let low = modelId.lowercased()
+        let profiles: [OpenAIRequestProfile]
+        if low == "whisper-1" {
+            profiles = [
+                OpenAIRequestProfile(responseFormat: "verbose_json", includeTimestampGranularities: true, chunkingStrategyAuto: false, includeKeywords: false),
+            ]
+        } else if low.hasPrefix("gpt-4o-") {
+            // Known OpenAI gpt-4o-transcribe / mini only accept json
+            profiles = [
+                OpenAIRequestProfile(responseFormat: "json", includeTimestampGranularities: false, chunkingStrategyAuto: true, includeKeywords: false),
+                OpenAIRequestProfile(responseFormat: "json", includeTimestampGranularities: false, chunkingStrategyAuto: false, includeKeywords: false),
+            ]
+        } else {
+            // gpt-transcribe & newer OpenAI models: negotiate richest timestamp format gracefully on HTTP 400 ($0 on 400!)
+            profiles = [
+                OpenAIRequestProfile(responseFormat: "verbose_json", includeTimestampGranularities: true, chunkingStrategyAuto: true, includeKeywords: !keywords.isEmpty),
+                OpenAIRequestProfile(responseFormat: "diarized_json", includeTimestampGranularities: false, chunkingStrategyAuto: true, includeKeywords: false),
+                OpenAIRequestProfile(responseFormat: "json", includeTimestampGranularities: false, chunkingStrategyAuto: true, includeKeywords: false),
+                OpenAIRequestProfile(responseFormat: "json", includeTimestampGranularities: false, chunkingStrategyAuto: false, includeKeywords: false),
+            ]
+        }
+
+        var lastError: Error?
+        for (pIdx, profile) in profiles.enumerated() {
+            let req = buildOpenAITranscriptionRequest(
+                url: url,
+                apiKey: apiKey,
+                audioData: audioData,
+                filename: filename,
+                mimeType: mimeType,
+                modelId: modelId,
+                profile: profile,
+                language: language,
+                promptHint: promptHint,
+                keywords: keywords
+            )
+            do {
+                let resp = try await sendWithTransient5xxRetry(req, transport: transport, chunkIndex: chunkIndex, totalChunks: totalChunks, providerLabel: "OpenAI")
+                return try parseOpenAITranscriptionPayload(resp.body, chunkDurationSec: chunkDurationSec, chunkIndex: chunkIndex)
+            } catch TranslationError.httpFailure(let statusCode, _, _) where statusCode == 400 && pIdx < profiles.count - 1 {
+                // Format/parameter unsupported by this model/endpoint -> fall through cleanly to next profile
+                continue
+            } catch {
+                lastError = error
+                throw error
+            }
+        }
+        throw lastError ?? TranslationError.httpFailure(statusCode: 400, chunkIndex: chunkIndex, detail: "OpenAI 音频转写参数协商失败")
+    }
+
+    private static func buildOpenAITranscriptionRequest(
+        url: URL,
+        apiKey: String,
+        audioData: Data,
+        filename: String,
+        mimeType: String,
+        modelId: String,
+        profile: OpenAIRequestProfile,
+        language: String,
+        promptHint: String,
+        keywords: [String]
+    ) -> URLRequest {
+        let boundary = "BilineBoundary-\(UUID().uuidString)"
+        var body = Data()
+
+        func appendField(_ name: String, _ value: String) {
+            body.append(Data("--\(boundary)\r\n".utf8))
+            body.append(Data("Content-Disposition: form-data; name=\"\(name)\"\r\n\r\n".utf8))
+            body.append(Data("\(value)\r\n".utf8))
+        }
+
+        appendField("model", modelId)
+        appendField("response_format", profile.responseFormat)
+        if profile.includeTimestampGranularities {
+            appendField("timestamp_granularities[]", "word")
+            appendField("timestamp_granularities[]", "segment")
+        }
+        if profile.chunkingStrategyAuto {
+            appendField("chunking_strategy", "auto")
+        }
+        if profile.includeKeywords {
+            for kw in keywords.prefix(16) {
+                appendField("keywords[]", kw)
+            }
+        }
+        if !language.isEmpty && language != "auto" {
+            let shortLang = String(language.prefix(2)).lowercased()
+            appendField("language", shortLang)
+        }
+        if !promptHint.isEmpty {
+            appendField("prompt", promptHint)
+        }
+
+        body.append(Data("--\(boundary)\r\n".utf8))
+        body.append(Data("Content-Disposition: form-data; name=\"file\"; filename=\"\(filename)\"\r\n".utf8))
+        body.append(Data("Content-Type: \(mimeType)\r\n\r\n".utf8))
+        body.append(audioData)
+        body.append(Data("\r\n--\(boundary)--\r\n".utf8))
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 180
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        req.httpBody = body
+        return req
+    }
+
+    /// Parses OpenAI `verbose_json`, `diarized_json`, or plain `json` responses without fabricating fake linear timestamps.
+    public static func parseOpenAITranscriptionPayload(_ data: Data, chunkDurationSec: Double = 60, chunkIndex: Int = 0) throws -> OpenAIChunkParseResult {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "OpenAI 音频返回 JSON 解析失败")
+        }
+        guard chunkDurationSec.isFinite, chunkDurationSec > 0,
+              chunkDurationSec < Double(Int.max / 2) / 1_000,
+              root["text"] is String || root["words"] is [[String: Any]] || root["segments"] is [[String: Any]] else {
+            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "缺少有效的转写正文或时长")
+        }
+        let durationMs = max(1, Int((chunkDurationSec * 1000).rounded()))
+        func times(_ obj: [String: Any], fallback: Int, minimum: Int) -> (Int, Int)? {
+            guard let start = obj["start"] as? Double, start.isFinite, start >= 0, start < chunkDurationSec else { return nil }
+            let s = min(durationMs - 1, Int((start * 1000).rounded()))
+            let end = obj["end"] as? Double ?? 0
+            let e = end > 0 && end.isFinite ? Int((min(end, chunkDurationSec) * 1000).rounded()) : s + fallback
+            return (s, min(durationMs, max(s + minimum, e)))
+        }
+        var words: [WordTiming] = []
+        if let rawWords = root["words"] as? [[String: Any]] {
+            for item in rawWords {
+                let text = SegmentationAndQC.sanitizeSingleLine(item["word"] as? String ?? "")
+                guard !text.isEmpty else { continue }
+                guard let (s, e) = times(item, fallback: 200, minimum: 40) else { continue }
+                words.append(WordTiming(word: text, startMs: s, endMs: e, confidence: 0.96))
+            }
+        }
+        var fallbackCues: [SubtitleCue] = []
+        if let rawSegs = root["segments"] as? [[String: Any]] {
+            for seg in rawSegs {
+                let text = SegmentationAndQC.sanitizeSingleLine(seg["text"] as? String ?? "")
+                guard !text.isEmpty else { continue }
+                guard let (s, e) = times(seg, fallback: 1000, minimum: 240) else { continue }
+                fallbackCues.append(SubtitleCue(index: fallbackCues.count + 1, startMs: s, endMs: e, sourceText: text))
+            }
+        }
+        let plainText = (root["text"] as? String).map { SegmentationAndQC.sanitizeSingleLine($0) }
+        let hasNative = !words.isEmpty || !fallbackCues.isEmpty
+        let restoredWords = restorePunctuationFromSegments(words: words, segmentTexts: fallbackCues.map(\.sourceText))
+        return OpenAIChunkParseResult(
+            words: ForcedAligner.boundedWords(restoredWords, durationMs: durationMs),
+            fallbackCues: boundedCues(fallbackCues, durationMs: durationMs),
+            plainText: (plainText?.isEmpty == false) ? plainText : nil,
+            hadNativeTimestamps: hasNative
+        )
+    }
+
+    public static func parseOpenAIVerboseJSON(_ data: Data, chunkDurationSec: Double = 60, chunkIndex: Int = 0) throws -> (words: [WordTiming], fallbackCues: [SubtitleCue]) {
+        let parsed = try parseOpenAITranscriptionPayload(data, chunkDurationSec: chunkDurationSec, chunkIndex: chunkIndex)
+        if parsed.hadNativeTimestamps {
+            return (parsed.words, parsed.fallbackCues)
+        }
+        if let plainText = parsed.plainText, !plainText.isEmpty {
+            let chunkMs = max(1000, Int((chunkDurationSec * 1000.0).rounded()))
+            let aligned = ForcedAligner.alignTranscriptToSpeechIslands(
+                transcriptText: plainText,
+                energyBins: [],
+                binMs: 100,
+                chunkDurationMs: chunkMs
+            )
+            return (aligned.words, aligned.cues)
+        }
+        return ([], [])
+    }
+
+    /// Re-attaches commas, periods, hyphens, and decimal points (e.g. "4" + "5" -> "4.5") from OpenAI's punctuated `segments` onto `words[]` while keeping millisecond word timestamps intact.
+    private static func restorePunctuationFromSegments(words: [WordTiming], segmentTexts: [String]) -> [WordTiming] {
+        guard !words.isEmpty, !segmentTexts.isEmpty else { return words }
+        let punctTokens = segmentTexts
+            .joined(separator: " ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        guard !punctTokens.isEmpty else { return words }
+
+        func norm(_ s: String) -> String {
+            s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }.map(String.init).joined()
+        }
+
+        var result: [WordTiming] = []
+        var wi = 0
+        var pi = 0
+
+        while wi < words.count {
+            let wNorm = norm(words[wi].word)
+            if pi < punctTokens.count && !wNorm.isEmpty {
+                let pTok = punctTokens[pi]
+                let pNorm = norm(pTok)
+                // Case 1: 1-to-1 match (e.g. "Itokiri" -> "Itokiri,", "myself" -> "myself,")
+                if pNorm == wNorm {
+                    var w = words[wi]
+                    w.word = pTok
+                    result.append(w)
+                    wi += 1
+                    pi += 1
+                    continue
+                }
+                // Case 2: 2 words merge into 1 punctuated token (e.g. "4" + "5" -> "4.5", "don" + "t" -> "don't")
+                if wi + 1 < words.count {
+                    let twoNorm = wNorm + norm(words[wi + 1].word)
+                    if pNorm == twoNorm {
+                        let merged = WordTiming(
+                            word: pTok,
+                            startMs: words[wi].startMs,
+                            endMs: max(words[wi].endMs, words[wi + 1].endMs),
+                            confidence: min(words[wi].confidence, words[wi + 1].confidence)
+                        )
+                        result.append(merged)
+                        wi += 2
+                        pi += 1
+                        continue
+                    }
+                }
+                // Case 3: Look ahead 1-2 punctuated tokens to resync if a standalone symbol appeared
+                var resynced = false
+                for look in 1...2 where pi + look < punctTokens.count {
+                    if norm(punctTokens[pi + look]) == wNorm {
+                        var w = words[wi]
+                        w.word = punctTokens[pi + look]
+                        result.append(w)
+                        wi += 1
+                        pi = pi + look + 1
+                        resynced = true
+                        break
+                    }
+                }
+                if resynced { continue }
+            }
+            result.append(words[wi])
+            wi += 1
+        }
+        return result
+    }
+
+    // MARK: Shared Cloud ASR Utilities (Compression, Hashing, Retry, Offset Shift)
+
+    public static func extractCompressedAudioChunks(
+        from videoURL: URL,
+        chunkSeconds: Double,
+        timeRangeMs: (startMs: Int, endMs: Int)? = nil,
+        customRangesMs: [(startMs: Int, endMs: Int)]? = nil,
+        voiceIsolateFilter: Bool = false,
+        outputDir: URL
+    ) async throws -> (chunks: [AudioChunkSlice], totalDurationSeconds: Double) {
+        try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
+        let asset = AVURLAsset(url: videoURL)
+        let durCM = try await asset.load(.duration)
+        let mediaDuration = CMTimeGetSeconds(durCM)
+        guard mediaDuration.isFinite, mediaDuration > 0 else {
+            throw NSError(domain: "Biline.ASR", code: 51, userInfo: [NSLocalizedDescriptionKey: "无法读取音视频时长。"])
+        }
+        if let requested = timeRangeMs, requested.startMs < 0 || requested.endMs <= requested.startMs ||
+            Double(requested.startMs) / 1000 >= mediaDuration {
+            throw NSError(domain: "Biline.ASR", code: 52, userInfo: [NSLocalizedDescriptionKey: "补转区间超出视频时长。"])
+        }
+        let rangeStart = max(0.0, min(mediaDuration, Double(timeRangeMs?.startMs ?? 0) / 1000.0))
+        let rangeEnd: Double = {
+            if let r = timeRangeMs, r.endMs > r.startMs {
+                return min(mediaDuration, Double(r.endMs) / 1000.0)
+            }
+            return mediaDuration
+        }()
+        let effectiveDuration = rangeEnd - rangeStart
+        let step = max(30.0, chunkSeconds)
+
+        let plannedRangesSec: [(start: Double, len: Double)] = {
+            if let custom = customRangesMs, !custom.isEmpty {
+                return custom.compactMap { r in
+                    let s = max(rangeStart, Double(r.startMs) / 1000.0)
+                    let e = min(rangeEnd, Double(r.endMs) / 1000.0)
+                    guard e > s else { return nil }
+                    return (s, e - s)
+                }
+            }
+            var list: [(Double, Double)] = []
+            var cursor = rangeStart
+            while cursor < rangeEnd {
+                let remaining = rangeEnd - cursor
+                // Attach a sub-150 ms tail to the preceding chunk rather than lose or bill it separately.
+                let len = remaining <= step + 0.15 ? remaining : step
+                list.append((cursor, len))
+                if len == remaining { break }
+                cursor += len
+            }
+            return list
+        }()
+
+        guard !plannedRangesSec.isEmpty else {
+            throw NSError(domain: "Biline.ASR", code: 53, userInfo: [NSLocalizedDescriptionKey: "没有可用的分块区间。"])
+        }
+        if let ffmpeg = ShellRunner.locateBinary("ffmpeg") {
+            var slices: [AudioChunkSlice] = []
+            let isoTag = voiceIsolateFilter ? "_iso" : ""
+            for (idx, item) in plannedRangesSec.enumerated() {
+                try Task.checkCancellation()
+                let startTag = Int((item.start * 1000.0).rounded())
+                let outMP3 = outputDir.appendingPathComponent(String(format: "asr_chunk_%d_%04d%@.mp3", startTag, idx, isoTag))
+                var args: [String] = [
+                    "-y",
+                    "-ss", String(format: "%.3f", item.start),
+                    "-t", String(format: "%.3f", item.len),
+                    "-i", videoURL.path,
+                    "-vn", "-ac", "1", "-ar", "16000",
+                ]
+                if voiceIsolateFilter {
+                    // Band-pass human voice & normalize dynamic range to lift quiet anime/movie lines above loud BGM
+                    args += ["-af", "highpass=f=120,lowpass=f=7500,dynaudnorm=f=150:g=15"]
+                }
+                args += ["-b:a", "48k", outMP3.path]
+                let res = try await ShellRunner.run(
+                    executable: ffmpeg,
+                    arguments: args,
+                    timeoutSeconds: 120
+                )
+                if res.exitCode == 0 && FileManager.default.fileExists(atPath: outMP3.path) {
+                    slices.append(AudioChunkSlice(
+                        url: outMP3,
+                        offsetMs: startTag,
+                        durationSeconds: item.len,
+                        mimeType: "audio/mp3"
+                    ))
+                } else {
+                    throw NSError(domain: "Biline.ASR", code: 50, userInfo: [
+                        NSLocalizedDescriptionKey: "音频分块压缩失败（第 \(idx + 1) 块）：\(res.stderr.prefix(200))",
+                    ])
+                }
+            }
+            if !slices.isEmpty {
+                return (slices, effectiveDuration)
+            }
+        }
+
+        // Fallback to native 16k WAV slices if ffmpeg is absent
+        if let custom = customRangesMs, !custom.isEmpty {
+            var wavMapped: [AudioChunkSlice] = []
+            for (idx, r) in custom.enumerated() {
+                let outWav = outputDir.appendingPathComponent(String(format: "asr_custom_%d_%04d.wav", r.startMs, idx))
+                let d = try await extractAudio16kWAV(from: videoURL, to: outWav, timeRangeMs: r)
+                wavMapped.append(AudioChunkSlice(url: outWav, offsetMs: r.startMs, durationSeconds: d, mimeType: "audio/wav"))
+            }
+            if !wavMapped.isEmpty { return (wavMapped, effectiveDuration) }
+        }
+        let fullWav = outputDir.appendingPathComponent("full_16k.wav")
+        _ = try await extractAudio16kWAV(from: videoURL, to: fullWav, timeRangeMs: timeRangeMs)
+        let wavSlices = try sliceWAVIntoChunks(wavURL: fullWav, chunkSeconds: step, outputDir: outputDir)
+        let baseOffsetMs = Int((rangeStart * 1000.0).rounded())
+        let mapped = wavSlices.enumerated().map { _, item in
+            let remaining = max(0.5, effectiveDuration - Double(item.offsetMs) / 1000.0)
+            return AudioChunkSlice(url: item.url, offsetMs: baseOffsetMs + item.offsetMs, durationSeconds: min(step, remaining), mimeType: "audio/wav")
+        }
+        return (mapped, effectiveDuration)
+    }
+
+    private static func sendWithTransient5xxRetry(
+        _ req: URLRequest,
+        transport: HTTPTransport,
+        chunkIndex: Int,
+        totalChunks: Int,
+        providerLabel: String
+    ) async throws -> HTTPResponseData {
+        let retryDelaysNs: [UInt64] = [2_000_000_000, 4_000_000_000]
+        var attempt = 0
+        while true {
+            try Task.checkCancellation()
+            let resp = try await transport.send(req)
+            if resp.statusCode == 429 {
+                throw TranslationError.rateLimited(chunkIndex: chunkIndex, totalChunks: totalChunks, detail: "\(providerLabel) 语音转写 429 限流（已完成块已缓存）")
+            }
+            if (200..<300).contains(resp.statusCode) {
+                return resp
+            }
+            if (resp.statusCode == 500 || resp.statusCode == 502 || resp.statusCode == 503 || resp.statusCode == 504 || resp.statusCode == 529),
+               attempt < retryDelaysNs.count {
+                try await Task.sleep(nanoseconds: retryDelaysNs[attempt])
+                attempt += 1
+                continue
+            }
+            let errText = LogRedactor.redact(String(decoding: resp.body.prefix(260), as: UTF8.self))
+            throw TranslationError.httpFailure(statusCode: resp.statusCode, chunkIndex: chunkIndex, detail: errText)
+        }
+    }
+
+    private static func chunkFingerprint(
+        audioData: Data,
+        engine: String,
+        modelId: String,
+        language: String,
+        glossaryHash: String,
+        extraTag: String = ""
+    ) -> String {
+        let ver: String
+        if engine == "openai_whisper" {
+            ver = "asr-v3"
+        } else if engine == "gemini_api" {
+            ver = "asr-v2"
+        } else {
+            ver = "asr-v1"
+        }
+        var hasher = SHA256()
+        hasher.update(data: Data("\(ver)|\(engine)|\(modelId)|\(language)|\(glossaryHash)|\(extraTag)|".utf8))
+        hasher.update(data: audioData)
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func buildWhisperPromptHint(
+        videoTitle: String,
+        glossary: [GlossaryEntry],
+        language: String = "auto",
+        isOpeningChunk: Bool = false
+    ) -> String {
+        let shortLang = String(language.prefix(2)).lowercased()
+        // Never inject English prompt bias when language is CJK or auto-detecting opening mixed-language hooks (e.g. Japanese anime intro)
+        if ["ja", "zh", "ko"].contains(shortLang) {
+            return ""
+        }
+        if language.isEmpty || language == "auto" {
+            if isOpeningChunk {
+                return ""
+            }
+            let terms = glossary.prefix(25).map(\.sourceTerm).filter { !$0.isEmpty }
+            return String(terms.joined(separator: ", ").prefix(360))
+        }
+        var parts: [String] = []
+        if !videoTitle.isEmpty && !isOpeningChunk {
+            parts.append(videoTitle)
+        }
+        let terms = glossary.prefix(35).map(\.sourceTerm).filter { !$0.isEmpty }
+        if !terms.isEmpty {
+            parts.append(terms.joined(separator: ", "))
+        }
+        let joined = parts.joined(separator: ", ")
+        return String(joined.prefix(640))
+    }
+
+    /// Only replace the chosen half-open interval. Never retime adjacent manually edited cues.
+    public static func replacingCues(
+        existing: [SubtitleCue], incoming: [SubtitleCue], range: (startMs: Int, endMs: Int), wholeFile: Bool
+    ) throws -> (cues: [SubtitleCue], inserted: [SubtitleCue]) {
+        var low = range.startMs
+        var high = range.endMs
+        var preserved: [SubtitleCue] = []
+        if !wholeFile {
+            for cue in existing {
+                let mid = cue.startMs + (cue.endMs - cue.startMs) / 2
+                if mid < range.startMs {
+                    low = max(low, cue.endMs)
+                    preserved.append(cue)
+                } else if mid >= range.endMs {
+                    high = min(high, cue.startMs)
+                    preserved.append(cue)
+                }
+            }
+        }
+        let inserted = incoming.compactMap { cue -> SubtitleCue? in
+            var c = cue
+            c.startMs = max(low, c.startMs)
+            c.endMs = min(high, c.endMs)
+            guard c.startMs < c.endMs, !c.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            c.words = c.words.compactMap { word in
+                var w = word
+                w.startMs = max(low, w.startMs)
+                w.endMs = min(high, w.endMs)
+                return w.endMs > w.startMs ? w : nil
+            }
+            return c
+        }
+        guard !inserted.isEmpty else {
+            throw NSError(domain: "Biline.ASR", code: 54, userInfo: [
+                NSLocalizedDescriptionKey: "此区间没有可用的转写结果，已保留原字幕与译文。"
+            ])
+        }
+        var result = (preserved + inserted).sorted { $0.startMs < $1.startMs }
+        for i in result.indices { result[i].index = i + 1 }
+        return (result, inserted)
+    }
+
+    static func boundedCues(_ cues: [SubtitleCue], durationMs: Int) -> [SubtitleCue] {
+        guard durationMs > 0 else { return [] }
+        return cues.compactMap { cue in
+            guard cue.startMs < durationMs, cue.endMs > 0 else { return nil }
+            var copy = cue
+            copy.startMs = max(0, cue.startMs)
+            copy.endMs = min(durationMs, max(copy.startMs + 1, cue.endMs))
+            return copy
+        }
+    }
+
+    private static func shiftCues(_ cues: [SubtitleCue], byOffsetMs offsetMs: Int) -> [SubtitleCue] {
+        cues.map { c in
+            var copy = c
+            copy.id = UUID()
+            copy.startMs += offsetMs
+            copy.endMs += offsetMs
+            copy.words = shiftWords(c.words, byOffsetMs: offsetMs)
+            return copy
+        }
+    }
+
+    private static func shiftWords(_ words: [WordTiming], byOffsetMs offsetMs: Int) -> [WordTiming] {
+        words.map { w in
+            WordTiming(word: w.word, startMs: w.startMs + offsetMs, endMs: w.endMs + offsetMs, confidence: w.confidence)
+        }
+    }
+
+    // MARK: Local Whisper Model Discovery
+
+    /// Discovers downloaded ggml whisper models in standard Mac locations (including Subtitle Edit / MacWhisper / Homebrew).
+    /// Excludes small VAD models like silero.bin (< 25 MB or containing "silero" / "vad").
+    public static func discoverWhisperModels(extraPath: String? = nil) -> [URL] {
+        var dirs: [URL] = []
+        if let extraPath, !extraPath.isEmpty {
+            let u = URL(fileURLWithPath: extraPath)
+            if FileManager.default.fileExists(atPath: u.path) {
+                if u.pathExtension.lowercased() == "bin" { return [u] }
+                dirs.append(u)
+            }
+        }
+        #if !BILINE_OFFLINE_TESTS
+        if let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            dirs.append(appSup.appendingPathComponent("Biline/models", isDirectory: true))
+            dirs.append(appSup.appendingPathComponent("Subtitle Edit/SpeechToText/Cpp/Models", isDirectory: true))
+            dirs.append(appSup.appendingPathComponent("MacWhisper", isDirectory: true))
+        }
+        dirs.append(URL(fileURLWithPath: "/opt/homebrew/share/whisper-cpp/models"))
+        dirs.append(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".cache/whisper"))
+
+        #endif
+        var found: [URL] = []
+        var seenPaths = Set<String>()
+        for d in dirs {
+            guard let items = try? FileManager.default.contentsOfDirectory(
+                at: d,
+                includingPropertiesForKeys: [.fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for f in items where f.pathExtension.lowercased() == "bin" {
+                let lower = f.lastPathComponent.lowercased()
+                if lower.contains("silero") || lower.contains("vad") { continue }
+                let size = (try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+                if size < 25_000_000 { continue }
+                if seenPaths.insert(f.path).inserted {
+                    found.append(f)
+                }
+            }
+        }
+        return found.sorted { a, b in
+            let sa = (try? a.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            let sb = (try? b.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            if sa != sb { return sa > sb }
+            return a.lastPathComponent < b.lastPathComponent
+        }
+    }
+
+    // MARK: Local Audio Extraction & Offline ASR ($0)
+
+    public static func extractAudio16kWAV(from videoURL: URL, to wavURL: URL, timeRangeMs: (startMs: Int, endMs: Int)? = nil) async throws -> Double {
+        let asset = AVURLAsset(url: videoURL)
+        let duration = try await asset.load(.duration)
+        let mediaDuration = max(0, CMTimeGetSeconds(duration))
+        let rangeStart = max(0.0, Double(timeRangeMs?.startMs ?? 0) / 1000.0)
+        let rangeDur: Double? = {
+            if let r = timeRangeMs, r.endMs > r.startMs {
+                return max(0.5, min(mediaDuration - rangeStart, Double(r.endMs - r.startMs) / 1000.0))
+            }
+            return nil
+        }()
+
+        if let ffmpeg = ShellRunner.locateBinary("ffmpeg") {
+            var args = ["-y"]
+            if rangeStart > 0 { args += ["-ss", String(format: "%.3f", rangeStart)] }
+            if let d = rangeDur { args += ["-t", String(format: "%.3f", d)] }
+            args += ["-i", videoURL.path, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wavURL.path]
+            let res = try await ShellRunner.run(
+                executable: ffmpeg,
+                arguments: args,
+                timeoutSeconds: 180
+            )
+            if res.exitCode == 0 && FileManager.default.fileExists(atPath: wavURL.path) {
+                return rangeDur ?? mediaDuration
+            }
+        }
+
+        let tracks = try await asset.loadTracks(withMediaType: .audio)
+        guard let track = tracks.first else {
+            throw NSError(domain: "Biline.ASR", code: 20, userInfo: [NSLocalizedDescriptionKey: "视频不包含音轨，无法进行语音转写。"])
+        }
+        let reader = try AVAssetReader(asset: asset)
+        if let d = rangeDur {
+            reader.timeRange = CMTimeRange(
+                start: CMTime(seconds: rangeStart, preferredTimescale: 600),
+                duration: CMTime(seconds: d, preferredTimescale: 600)
+            )
+        }
+        let settings: [String: Any] = [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 16_000.0,
+            AVNumberOfChannelsKey: 1,
+            AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false,
+        ]
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        reader.add(output)
+        guard reader.startReading() else {
+            throw reader.error ?? NSError(domain: "Biline.ASR", code: 21, userInfo: [NSLocalizedDescriptionKey: "音频轨道读取失败"])
+        }
+
+        let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: true)!
+        let audioFile = try AVAudioFile(forWriting: wavURL, settings: format.settings, commonFormat: .pcmFormatInt16, interleaved: true)
+        while let sampleBuffer = output.copyNextSampleBuffer() {
+            if Task.isCancelled { reader.cancelReading(); throw CancellationError() }
+            guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
+            var length = 0
+            var ptr: UnsafeMutablePointer<Int8>?
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
+                  let ptr, length > 0 else { continue }
+            let frameCount = AVAudioFrameCount(length / 2)
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { continue }
+            pcm.frameLength = frameCount
+            if let dst = pcm.int16ChannelData?[0] {
+                memcpy(dst, ptr, length)
+                try audioFile.write(from: pcm)
+            }
+        }
+        return rangeDur ?? mediaDuration
+    }
+
+    public static func transcribeLocal(
+        videoURL: URL,
+        language: String = "auto",
+        glossary: [GlossaryEntry] = [],
+        timeRangeMs: (startMs: Int, endMs: Int)? = nil,
+        settings: AppSettings,
+        preset: SubtitleStylePreset,
+        workingDir: URL,
+        onProgress: (@Sendable (Double, String) -> Void)? = nil
+    ) async throws -> TranscriptionResult {
+        try FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
+        onProgress?(0.08, timeRangeMs == nil ? "正在提取 16kHz 单声道人声轨…" : "正在提取区间 16kHz 人声轨…")
+        let wavName = timeRangeMs.map { "audio_16k_\($0.startMs)_\($0.endMs).wav" } ?? "audio_16k.wav"
+        let wavURL = workingDir.appendingPathComponent(wavName)
+        let durationSec = try await extractAudio16kWAV(from: videoURL, to: wavURL, timeRangeMs: timeRangeMs)
+        let offsetMs = max(0, timeRangeMs?.startMs ?? 0)
+
+        var res: TranscriptionResult
+        if settings.localASREngine == .whisperCLI,
+           let cli = ShellRunner.locateBinary("whisper-cli", preferred: settings.whisperCLIPath),
+           let modelURL = discoverWhisperModels(extraPath: settings.whisperModelPath).first {
+            onProgress?(0.20, "Whisper Metal (\(modelURL.lastPathComponent)) 离线转写中（$0）…")
+            res = try await runWhisperCLI(
+                cliPath: cli,
+                modelURL: modelURL,
+                wavURL: wavURL,
+                language: language,
+                glossary: glossary,
+                preset: preset,
+                durationSec: durationSec,
+                workingDir: workingDir,
+                onProgress: onProgress
+            )
+        } else {
+            onProgress?(0.15, "Apple 离线语音分段转写中（$0）…")
+            res = try await runAppleOnDeviceSpeechChunked(
+                wavURL: wavURL,
+                language: language,
+                preset: preset,
+                durationSec: durationSec,
+                workingDir: workingDir,
+                onProgress: onProgress
+            )
+        }
+        if offsetMs > 0 {
+            res.cues = shiftCues(res.cues, byOffsetMs: offsetMs)
+            res.words = shiftWords(res.words, byOffsetMs: offsetMs)
+        }
+        return res
+    }
+
+    private static func runWhisperCLI(
+        cliPath: String,
+        modelURL: URL,
+        wavURL: URL,
+        language: String,
+        glossary: [GlossaryEntry],
+        preset: SubtitleStylePreset,
+        durationSec: Double,
+        workingDir: URL,
+        onProgress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> TranscriptionResult {
+        let outBase = workingDir.appendingPathComponent("whisper_out").path
+        var args = [
+            "-m", modelURL.path,
+            "-f", wavURL.path,
+            "-ojf",
+            "-sow",
+            "-of", outBase,
+            "-l", language.isEmpty ? "auto" : language,
+        ]
+        let promptHint = buildWhisperPromptHint(videoTitle: "", glossary: glossary, language: language, isOpeningChunk: true)
+        if !promptHint.isEmpty {
+            args.append(contentsOf: ["--prompt", promptHint])
+        }
+        let lowerModel = modelURL.lastPathComponent.lowercased()
+        if lowerModel.contains("large-v3-turbo") {
+            args.append(contentsOf: ["-dtw", "large.v3.turbo"])
+        } else if lowerModel.contains("large-v3") {
+            args.append(contentsOf: ["-dtw", "large.v3"])
+        }
+
+        let res = try await ShellRunner.run(executable: cliPath, arguments: args, timeoutSeconds: 1800)
+        let jsonURL = URL(fileURLWithPath: outBase + ".json")
+        guard res.exitCode == 0, FileManager.default.fileExists(atPath: jsonURL.path) else {
+            throw NSError(domain: "Biline.ASR", code: 30, userInfo: [
+                NSLocalizedDescriptionKey: "whisper-cli 转写失败：\(res.stderr.prefix(240))",
+            ])
+        }
+
+        onProgress?(0.92, "正在执行词级对齐与单行智能断句…")
+        let data = try Data(contentsOf: jsonURL)
+        let words = parseWhisperFullJSONWords(data)
+        let cues = SegmentationAndQC.segmentWordsIntoCues(
+            words: words,
+            maxSourceChars: preset.maxSourceCharsPerLine
+        )
+        onProgress?(1.0, "完成 \(cues.count) 句离线转写")
+        return TranscriptionResult(
+            cues: cues,
+            words: words,
+            engineUsed: "local_whisper",
+            modelUsed: modelURL.lastPathComponent,
+            audioDurationSeconds: durationSec
+        )
+    }
+
+    /// Parses whisper-cli `-ojf` full JSON and cleanly stitches BPE subword tokens into whole words.
+    public static func parseWhisperFullJSONWords(_ data: Data) -> [WordTiming] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let segments = root["transcription"] as? [[String: Any]] else {
+            return []
+        }
+        var words: [WordTiming] = []
+        for seg in segments {
+            if let tokens = seg["tokens"] as? [[String: Any]], !tokens.isEmpty {
+                var segStart = true
+                for tok in tokens {
+                    guard let rawText = tok["text"] as? String else { continue }
+                    let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmed.isEmpty { continue }
+                    if trimmed.hasPrefix("[_") || (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) { continue }
+
+                    let offsets = tok["offsets"] as? [String: Any]
+                    let s = (offsets?["from"] as? Int) ?? 0
+                    let e = (offsets?["to"] as? Int) ?? (s + 120)
+                    let prob = (tok["p"] as? Double) ?? 0.95
+
+                    let startsWithSpace = rawText.first?.isWhitespace == true
+                    let isCJKToken = SegmentationAndQC.usesUnspacedScript(trimmed)
+
+                    if !segStart, !startsWithSpace, !isCJKToken, let lastIdx = words.indices.last {
+                        let gapMs = s - words[lastIdx].endMs
+                        if gapMs <= 250 {
+                            words[lastIdx].word += trimmed
+                            words[lastIdx].endMs = max(words[lastIdx].endMs, e)
+                            words[lastIdx].confidence = min(words[lastIdx].confidence, prob)
+                            continue
+                        }
+                    }
+
+                    words.append(WordTiming(word: trimmed, startMs: s, endMs: max(s + 40, e), confidence: prob))
+                    segStart = false
+                }
+            } else if let text = seg["text"] as? String {
+                let offsets = seg["offsets"] as? [String: Any]
+                let s = (offsets?["from"] as? Int) ?? 0
+                let e = (offsets?["to"] as? Int) ?? (s + 1000)
+                let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleaned.isEmpty {
+                    words.append(WordTiming(word: cleaned, startMs: s, endMs: max(s + 120, e), confidence: 0.9))
+                }
+            }
+        }
+        return words
+    }
+
+    // MARK: Chunked Apple On-Device Speech Fallback
+
+    private static func runAppleOnDeviceSpeechChunked(
+        wavURL: URL,
+        language: String,
+        preset: SubtitleStylePreset,
+        durationSec: Double,
+        workingDir: URL,
+        onProgress: (@Sendable (Double, String) -> Void)?
+    ) async throws -> TranscriptionResult {
+        let localeId: String
+        switch language.lowercased() {
+        case "zh", "zh-cn", "zh-hans": localeId = "zh-CN"
+        case "ja": localeId = "ja-JP"
+        case "ko": localeId = "ko-KR"
+        default: localeId = "en-US"
+        }
+        let auth = await withCheckedContinuation { cont in
+            SFSpeechRecognizer.requestAuthorization { status in
+                cont.resume(returning: status)
+            }
+        }
+        guard auth == .authorized else {
+            throw NSError(domain: "Biline.ASR", code: 40, userInfo: [
+                NSLocalizedDescriptionKey: "需要开启系统「语音识别」权限，或在「转写」中切换 Gemini / OpenAI API 转写。",
+            ])
+        }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
+              recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
+            throw NSError(domain: "Biline.ASR", code: 41, userInfo: [
+                NSLocalizedDescriptionKey: "当前语言的 Apple 原生语音识别暂不可用（\(localeId)）。建议使用 Gemini 或 OpenAI API 转写。",
+            ])
+        }
+
+        let chunkDir = workingDir.appendingPathComponent("speech_chunks", isDirectory: true)
+        try FileManager.default.createDirectory(at: chunkDir, withIntermediateDirectories: true)
+        let chunks = try sliceWAVIntoChunks(wavURL: wavURL, chunkSeconds: 45.0, outputDir: chunkDir)
+
+        var allWords: [WordTiming] = []
+        for (idx, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            let pct = 0.15 + 0.78 * (Double(idx) / Double(max(1, chunks.count)))
+            onProgress?(pct, "Apple 离线语音分段识别 \(idx + 1)/\(chunks.count)…")
+
+            let chunkWords = try await recognizeSingleWAVChunk(recognizer: recognizer, chunkURL: chunk.url, offsetMs: chunk.offsetMs)
+            allWords.append(contentsOf: chunkWords)
+        }
+
+        onProgress?(0.95, "正在执行单行智能断句…")
+        let cues = SegmentationAndQC.segmentWordsIntoCues(words: allWords, maxSourceChars: preset.maxSourceCharsPerLine)
+        onProgress?(1.0, "完成 \(cues.count) 句离线转写")
+        return TranscriptionResult(
+            cues: cues,
+            words: allWords,
+            engineUsed: "apple_speech",
+            modelUsed: "Apple On-Device Speech (\(localeId), \(chunks.count)段)",
+            audioDurationSeconds: durationSec
+        )
+    }
+
+    public static func sliceWAVIntoChunks(wavURL: URL, chunkSeconds: Double, outputDir: URL) throws -> [(url: URL, offsetMs: Int)] {
+        let inFile = try AVAudioFile(forReading: wavURL)
+        let sr = inFile.processingFormat.sampleRate
+        let totalFrames = inFile.length
+        let framesPerChunk = AVAudioFramePosition(max(1.0, chunkSeconds) * sr)
+
+        if totalFrames <= framesPerChunk {
+            return [(wavURL, 0)]
+        }
+
+        var result: [(URL, Int)] = []
+        var startFrame: AVAudioFramePosition = 0
+        var chunkIdx = 0
+        let ioFormat = inFile.processingFormat
+
+        while startFrame < totalFrames {
+            let count = AVAudioFrameCount(min(framesPerChunk, totalFrames - startFrame))
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: ioFormat, frameCapacity: count) else { break }
+            inFile.framePosition = startFrame
+            try inFile.read(into: buffer, frameCount: count)
+
+            let outURL = outputDir.appendingPathComponent(String(format: "chunk_%04d.wav", chunkIdx))
+            let outFile = try AVAudioFile(forWriting: outURL, settings: inFile.fileFormat.settings)
+            try outFile.write(from: buffer)
+
+            let offsetMs = Int((Double(startFrame) / sr * 1000.0).rounded())
+            result.append((outURL, offsetMs))
+            startFrame += AVAudioFramePosition(count)
+            chunkIdx += 1
+        }
+        return result
+    }
+
+    private static func recognizeSingleWAVChunk(recognizer: SFSpeechRecognizer, chunkURL: URL, offsetMs: Int) async throws -> [WordTiming] {
+        let request = SFSpeechURLRecognitionRequest(url: chunkURL)
+        request.shouldReportPartialResults = false
+        request.addsPunctuation = true
+        request.requiresOnDeviceRecognition = true
+
+        return try await withCheckedThrowingContinuation { cont in
+            let lock = NSLock()
+            var resumed = false
+            recognizer.recognitionTask(with: request) { result, error in
+                lock.lock()
+                if resumed {
+                    lock.unlock()
+                    return
+                }
+                if let error {
+                    resumed = true
+                    lock.unlock()
+                    cont.resume(throwing: error)
+                    return
+                }
+                guard let result, result.isFinal else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+                let list = result.bestTranscription.segments.map { seg in
+                    let s = offsetMs + Int((seg.timestamp * 1000.0).rounded())
+                    let e = offsetMs + Int(((seg.timestamp + max(0.08, seg.duration)) * 1000.0).rounded())
+                    return WordTiming(word: seg.substring, startMs: s, endMs: e, confidence: Double(seg.confidence))
+                }
+                cont.resume(returning: list)
+            }
+        }
+    }
+}

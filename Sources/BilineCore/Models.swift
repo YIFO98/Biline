@@ -1,0 +1,1558 @@
+import Foundation
+
+// MARK: - Subtitle Domain Models
+
+public struct WordTiming: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var word: String
+    public var startMs: Int
+    public var endMs: Int
+    public var confidence: Double
+
+    public init(id: UUID = UUID(), word: String, startMs: Int, endMs: Int, confidence: Double = 1.0) {
+        self.id = id
+        self.word = word
+        self.startMs = max(0, startMs)
+        self.endMs = max(self.startMs, endMs)
+        self.confidence = confidence
+    }
+}
+
+public enum CueFlag: String, Codable, Hashable, Sendable, CaseIterable {
+    case zhTooLong = "zh_too_long"
+    case srcTooLong = "src_too_long"
+    case overlap = "overlap"
+    case tooShort = "too_short"
+    case highCPS = "high_cps"
+    case glossaryAffected = "glossary_affected"
+    case needsReview = "needs_review"
+
+    public var label: String {
+        switch self {
+        case .zhTooLong: return "中文超单行"
+        case .srcTooLong: return "原文超单行"
+        case .overlap: return "时间重叠"
+        case .tooShort: return "时长过短"
+        case .highCPS: return "语速偏快"
+        case .glossaryAffected: return "术语变更待重译"
+        case .needsReview: return "待校对"
+        }
+    }
+}
+
+public struct SubtitleCue: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var index: Int
+    public var startMs: Int
+    public var endMs: Int
+    public var sourceText: String
+    public var targetText: String
+    public var words: [WordTiming]
+    public var altTranslations: [String: String]
+    public var flags: Set<CueFlag>
+    public var lastEngineUsed: String?
+    public var chunkHash: String?
+    public var isLocked: Bool
+    public var polishNote: String?
+    public var prePolishTargetText: String?
+    public var prePolishSourceText: String?
+
+    public init(
+        id: UUID = UUID(),
+        index: Int,
+        startMs: Int,
+        endMs: Int,
+        sourceText: String,
+        targetText: String = "",
+        words: [WordTiming] = [],
+        altTranslations: [String: String] = [:],
+        flags: Set<CueFlag> = [],
+        lastEngineUsed: String? = nil,
+        chunkHash: String? = nil,
+        isLocked: Bool = false,
+        polishNote: String? = nil,
+        prePolishTargetText: String? = nil,
+        prePolishSourceText: String? = nil
+    ) {
+        self.id = id
+        self.index = index
+        self.startMs = max(0, startMs)
+        self.endMs = max(self.startMs + 40, endMs)
+        self.sourceText = sourceText
+        self.targetText = targetText
+        self.words = words
+        self.altTranslations = altTranslations
+        self.flags = flags
+        self.lastEngineUsed = lastEngineUsed
+        self.chunkHash = chunkHash
+        self.isLocked = isLocked
+        self.polishNote = polishNote
+        self.prePolishTargetText = prePolishTargetText
+        self.prePolishSourceText = prePolishSourceText
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, index, startMs, endMs, sourceText, targetText, words, altTranslations, flags
+        case lastEngineUsed, chunkHash, isLocked
+        case polishNote, prePolishTargetText, prePolishSourceText
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        index = (try? c.decode(Int.self, forKey: .index)) ?? 1
+        let s = max(0, (try? c.decode(Int.self, forKey: .startMs)) ?? 0)
+        startMs = s
+        endMs = max(s + 40, (try? c.decode(Int.self, forKey: .endMs)) ?? (s + 1000))
+        sourceText = (try? c.decode(String.self, forKey: .sourceText)) ?? ""
+        targetText = (try? c.decode(String.self, forKey: .targetText)) ?? ""
+        words = (try? c.decodeIfPresent([WordTiming].self, forKey: .words)) ?? []
+        altTranslations = (try? c.decodeIfPresent([String: String].self, forKey: .altTranslations)) ?? [:]
+        flags = (try? c.decodeIfPresent(Set<CueFlag>.self, forKey: .flags)) ?? []
+        lastEngineUsed = try? c.decodeIfPresent(String.self, forKey: .lastEngineUsed)
+        chunkHash = try? c.decodeIfPresent(String.self, forKey: .chunkHash)
+        isLocked = (try? c.decodeIfPresent(Bool.self, forKey: .isLocked)) ?? false
+        polishNote = try? c.decodeIfPresent(String.self, forKey: .polishNote)
+        prePolishTargetText = try? c.decodeIfPresent(String.self, forKey: .prePolishTargetText)
+        prePolishSourceText = try? c.decodeIfPresent(String.self, forKey: .prePolishSourceText)
+    }
+
+    public var isPolished: Bool {
+        guard let note = polishNote else { return false }
+        return !note.isEmpty
+    }
+
+    public var durationMs: Int { max(0, endMs - startMs) }
+    public var durationSeconds: Double { Double(durationMs) / 1000.0 }
+    public var startSeconds: Double { Double(startMs) / 1000.0 }
+    public var endSeconds: Double { Double(endMs) / 1000.0 }
+
+    public var isBilingualReady: Bool {
+        !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+}
+
+// MARK: - Style & Presets (Default: Warm Yellow Semibold Chinese Top, White Original Bottom, No Black Box)
+
+public struct TrackStyle: Codable, Hashable, Sendable {
+    public var fontName: String
+    public var fontWeight: Int // 400 regular, 500 medium, 600 semibold, 700 bold
+    public var fontSizeAt1080p: Double
+    public var colorHex: String // #RRGGBB
+    public var outlineWidth: Double
+    public var outlineColorHex: String
+    public var shadowDepth: Double
+    public var letterSpacing: Double
+    public var enabled: Bool
+
+    public init(
+        fontName: String,
+        fontWeight: Int,
+        fontSizeAt1080p: Double,
+        colorHex: String,
+        outlineWidth: Double = 1.8,
+        outlineColorHex: String = "#161412",
+        shadowDepth: Double = 2.5,
+        letterSpacing: Double = 0.4,
+        enabled: Bool = true
+    ) {
+        self.fontName = fontName
+        self.fontWeight = fontWeight
+        self.fontSizeAt1080p = fontSizeAt1080p
+        self.colorHex = colorHex
+        self.outlineWidth = outlineWidth
+        self.outlineColorHex = outlineColorHex
+        self.shadowDepth = shadowDepth
+        self.letterSpacing = letterSpacing
+        self.enabled = enabled
+    }
+}
+
+public enum SubtitleHorizontalAlignment: String, Codable, CaseIterable, Hashable, Sendable {
+    case leading, center, trailing
+
+    public var label: String {
+        switch self {
+        case .leading: return "左对齐"
+        case .center: return "居中"
+        case .trailing: return "右对齐"
+        }
+    }
+}
+
+public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var isBuiltIn: Bool
+    public var chineseTop: TrackStyle
+    public var originalBottom: TrackStyle
+    public var hasBackgroundBox: Bool // Default false (无黑底)
+    public var backgroundOpacity: Double
+    public var lineSpacing: Double
+    public var bottomMarginAt1080p: Double
+    public var sideMarginRatio: Double
+    public var maxChineseCharsPerLine: Int
+    public var maxSourceCharsPerLine: Int
+    public var isVerticalSafeZone: Bool
+    public var horizontalAlignment: SubtitleHorizontalAlignment = .center
+    public var horizontalOffsetAt1080p: Double = 0 {
+        didSet { horizontalOffsetAt1080p = Self.clampOffset(horizontalOffsetAt1080p) }
+    }
+
+    private static func clampOffset(_ value: Double) -> Double {
+        value.isFinite ? min(300, max(-300, value)) : 0
+    }
+
+    public init(
+        id: String = UUID().uuidString,
+        name: String,
+        isBuiltIn: Bool = false,
+        chineseTop: TrackStyle,
+        originalBottom: TrackStyle,
+        hasBackgroundBox: Bool = false,
+        backgroundOpacity: Double = 0.0,
+        lineSpacing: Double = 8.0,
+        bottomMarginAt1080p: Double = 46.0,
+        sideMarginRatio: Double = 0.06,
+        maxChineseCharsPerLine: Int = 20,
+        maxSourceCharsPerLine: Int = 46,
+        isVerticalSafeZone: Bool = false,
+        horizontalAlignment: SubtitleHorizontalAlignment = .center,
+        horizontalOffsetAt1080p: Double = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.isBuiltIn = isBuiltIn
+        self.chineseTop = chineseTop
+        self.originalBottom = originalBottom
+        self.hasBackgroundBox = hasBackgroundBox
+        self.backgroundOpacity = backgroundOpacity
+        self.lineSpacing = lineSpacing
+        self.bottomMarginAt1080p = bottomMarginAt1080p
+        self.sideMarginRatio = sideMarginRatio
+        self.maxChineseCharsPerLine = maxChineseCharsPerLine
+        self.maxSourceCharsPerLine = maxSourceCharsPerLine
+        self.isVerticalSafeZone = isVerticalSafeZone
+        self.horizontalAlignment = horizontalAlignment
+        self.horizontalOffsetAt1080p = Self.clampOffset(horizontalOffsetAt1080p)
+    }
+
+    /// Old projects and saved styles predate the two horizontal fields.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            id: try c.decode(String.self, forKey: .id),
+            name: try c.decode(String.self, forKey: .name),
+            isBuiltIn: try c.decode(Bool.self, forKey: .isBuiltIn),
+            chineseTop: try c.decode(TrackStyle.self, forKey: .chineseTop),
+            originalBottom: try c.decode(TrackStyle.self, forKey: .originalBottom),
+            hasBackgroundBox: try c.decode(Bool.self, forKey: .hasBackgroundBox),
+            backgroundOpacity: try c.decode(Double.self, forKey: .backgroundOpacity),
+            lineSpacing: try c.decode(Double.self, forKey: .lineSpacing),
+            bottomMarginAt1080p: try c.decode(Double.self, forKey: .bottomMarginAt1080p),
+            sideMarginRatio: try c.decode(Double.self, forKey: .sideMarginRatio),
+            maxChineseCharsPerLine: try c.decode(Int.self, forKey: .maxChineseCharsPerLine),
+            maxSourceCharsPerLine: try c.decode(Int.self, forKey: .maxSourceCharsPerLine),
+            isVerticalSafeZone: try c.decode(Bool.self, forKey: .isVerticalSafeZone),
+            horizontalAlignment: try c.decodeIfPresent(SubtitleHorizontalAlignment.self, forKey: .horizontalAlignment) ?? .center,
+            horizontalOffsetAt1080p: try c.decodeIfPresent(Double.self, forKey: .horizontalOffsetAt1080p) ?? 0
+        )
+    }
+
+    public static let warmAmberDefault = SubtitleStylePreset(
+        id: "preset_yt_warm_amber_16x9",
+        name: "YouTube 16:9 暖黄标准（默认）",
+        isBuiltIn: true,
+        chineseTop: TrackStyle(
+            fontName: "PingFangSC-Semibold",
+            fontWeight: 600,
+            fontSizeAt1080p: 54,
+            colorHex: "#F6C95E",
+            outlineWidth: 1.8,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.5,
+            letterSpacing: 0.5,
+            enabled: true
+        ),
+        originalBottom: TrackStyle(
+            fontName: "SFProText-Medium",
+            fontWeight: 500,
+            fontSizeAt1080p: 36,
+            colorHex: "#F4F2EC",
+            outlineWidth: 1.6,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.2,
+            letterSpacing: 0.2,
+            enabled: true
+        ),
+        hasBackgroundBox: false,
+        backgroundOpacity: 0.0,
+        lineSpacing: 8,
+        bottomMarginAt1080p: 48,
+        sideMarginRatio: 0.06,
+        maxChineseCharsPerLine: 20,
+        maxSourceCharsPerLine: 46,
+        isVerticalSafeZone: false
+    )
+
+    public static let verticalShortsPreset = SubtitleStylePreset(
+        id: "preset_shorts_warm_amber_9x16",
+        name: "Shorts / 小红书 9:16 高位安全区",
+        isBuiltIn: true,
+        chineseTop: TrackStyle(
+            fontName: "PingFangSC-Semibold",
+            fontWeight: 600,
+            fontSizeAt1080p: 52,
+            colorHex: "#F6C95E",
+            outlineWidth: 2.0,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.6,
+            letterSpacing: 0.4,
+            enabled: true
+        ),
+        originalBottom: TrackStyle(
+            fontName: "SFProText-Medium",
+            fontWeight: 500,
+            fontSizeAt1080p: 32,
+            colorHex: "#F4F2EC",
+            outlineWidth: 1.6,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.2,
+            letterSpacing: 0.2,
+            enabled: true
+        ),
+        hasBackgroundBox: false,
+        backgroundOpacity: 0.0,
+        lineSpacing: 7,
+        bottomMarginAt1080p: 290,
+        sideMarginRatio: 0.10,
+        maxChineseCharsPerLine: 14,
+        maxSourceCharsPerLine: 32,
+        isVerticalSafeZone: true
+    )
+
+    public static let monoChinesePreset = SubtitleStylePreset(
+        id: "preset_mono_zh_warm",
+        name: "纯中文字幕（暖黄半粗单行）",
+        isBuiltIn: true,
+        chineseTop: TrackStyle(
+            fontName: "PingFangSC-Semibold",
+            fontWeight: 600,
+            fontSizeAt1080p: 56,
+            colorHex: "#F6C95E",
+            outlineWidth: 1.8,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.5,
+            letterSpacing: 0.6,
+            enabled: true
+        ),
+        originalBottom: TrackStyle(
+            fontName: "SFProText-Medium",
+            fontWeight: 500,
+            fontSizeAt1080p: 34,
+            colorHex: "#F4F2EC",
+            outlineWidth: 1.5,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.0,
+            letterSpacing: 0.2,
+            enabled: false
+        ),
+        hasBackgroundBox: false,
+        backgroundOpacity: 0.0,
+        lineSpacing: 6,
+        bottomMarginAt1080p: 52,
+        sideMarginRatio: 0.06,
+        maxChineseCharsPerLine: 20,
+        maxSourceCharsPerLine: 46,
+        isVerticalSafeZone: false
+    )
+
+    public static let cinemaMinimalWhite = SubtitleStylePreset(
+        id: "preset_cinema_white",
+        name: "影院极简白双语",
+        isBuiltIn: true,
+        chineseTop: TrackStyle(
+            fontName: "PingFangSC-Medium",
+            fontWeight: 500,
+            fontSizeAt1080p: 50,
+            colorHex: "#F4F2EC",
+            outlineWidth: 1.6,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.2,
+            letterSpacing: 0.8,
+            enabled: true
+        ),
+        originalBottom: TrackStyle(
+            fontName: "SFProText-Regular",
+            fontWeight: 400,
+            fontSizeAt1080p: 34,
+            colorHex: "#D5D0C6",
+            outlineWidth: 1.4,
+            outlineColorHex: "#161412",
+            shadowDepth: 2.0,
+            letterSpacing: 0.3,
+            enabled: true
+        ),
+        hasBackgroundBox: false,
+        backgroundOpacity: 0.0,
+        lineSpacing: 8,
+        bottomMarginAt1080p: 48,
+        sideMarginRatio: 0.07,
+        maxChineseCharsPerLine: 20,
+        maxSourceCharsPerLine: 46,
+        isVerticalSafeZone: false
+    )
+
+    public static let builtInPresets: [SubtitleStylePreset] = [
+        .warmAmberDefault,
+        .verticalShortsPreset,
+        .monoChinesePreset,
+        .cinemaMinimalWhite,
+    ]
+}
+
+// MARK: - Glossary
+
+public enum GlossaryPolicy: String, Codable, Hashable, Sendable, CaseIterable {
+    case keepOriginal = "keep_original"
+    case forceTranslate = "force_translate"
+    case prefer = "prefer"
+
+    public var label: String {
+        switch self {
+        case .keepOriginal: return "保留原词"
+        case .forceTranslate: return "强制统一"
+        case .prefer: return "参考词典"
+        }
+    }
+}
+
+public enum GlossaryScope: String, Codable, Hashable, Sendable, CaseIterable {
+    case global = "global"
+    case project = "project"
+
+    public var label: String {
+        switch self {
+        case .global: return "全局"
+        case .project: return "当前项目"
+        }
+    }
+}
+
+public struct GlossaryPack: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var name: String
+    public var notes: String
+    public var isBuiltIn: Bool
+    public var createdAt: Date
+
+    public static let allPacksId = "all"
+    public static let noPackId = "none"
+    public static let defaultPack = GlossaryPack(
+        id: "pack_default",
+        name: "默认创作词库",
+        notes: "AI 视频与影视常用术语",
+        isBuiltIn: true,
+        createdAt: Date(timeIntervalSince1970: 1_700_000_000)
+    )
+
+    public init(
+        id: String = "pack_" + UUID().uuidString.prefix(8).lowercased(),
+        name: String,
+        notes: String = "",
+        isBuiltIn: Bool = false,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.name = name
+        self.notes = notes
+        self.isBuiltIn = isBuiltIn
+        self.createdAt = createdAt
+    }
+}
+
+public struct GlossaryEntry: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var packId: String
+    public var sourceTerm: String
+    public var targetTerm: String
+    public var policy: GlossaryPolicy
+    public var scope: GlossaryScope
+    public var projectId: UUID?
+    public var caseSensitive: Bool
+    public var notes: String
+
+    public init(
+        id: UUID = UUID(),
+        packId: String = GlossaryPack.defaultPack.id,
+        sourceTerm: String,
+        targetTerm: String,
+        policy: GlossaryPolicy = .forceTranslate,
+        scope: GlossaryScope = .global,
+        projectId: UUID? = nil,
+        caseSensitive: Bool = false,
+        notes: String = ""
+    ) {
+        self.id = id
+        self.packId = packId
+        self.sourceTerm = sourceTerm
+        self.targetTerm = targetTerm
+        self.policy = policy
+        self.scope = scope
+        self.projectId = projectId
+        self.caseSensitive = caseSensitive
+        self.notes = notes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, packId, sourceTerm, targetTerm, policy, scope, projectId, caseSensitive, notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        packId = (try? c.decodeIfPresent(String.self, forKey: .packId)) ?? GlossaryPack.defaultPack.id
+        sourceTerm = try c.decode(String.self, forKey: .sourceTerm)
+        targetTerm = (try? c.decodeIfPresent(String.self, forKey: .targetTerm)) ?? sourceTerm
+        policy = (try? c.decodeIfPresent(GlossaryPolicy.self, forKey: .policy)) ?? .forceTranslate
+        scope = (try? c.decodeIfPresent(GlossaryScope.self, forKey: .scope)) ?? .global
+        projectId = try? c.decodeIfPresent(UUID.self, forKey: .projectId)
+        caseSensitive = (try? c.decodeIfPresent(Bool.self, forKey: .caseSensitive)) ?? false
+        notes = (try? c.decodeIfPresent(String.self, forKey: .notes)) ?? ""
+    }
+
+    public static let defaultStarterEntries: [GlossaryEntry] = DefaultGlossaries.publicStarterEntries
+}
+
+public struct DiscoveredModel: Codable, Hashable, Sendable, Identifiable {
+    public var id: String
+    public var displayName: String
+    public var provider: TranslationProvider
+    public var supportsTranslation: Bool
+    public var supportsAudioTranscription: Bool
+    public var isRecommended: Bool
+    public var tierNote: String
+
+    public init(
+        id: String,
+        displayName: String,
+        provider: TranslationProvider,
+        supportsTranslation: Bool = true,
+        supportsAudioTranscription: Bool = false,
+        isRecommended: Bool = false,
+        tierNote: String = ""
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.provider = provider
+        self.supportsTranslation = supportsTranslation
+        self.supportsAudioTranscription = supportsAudioTranscription
+        self.isRecommended = isRecommended
+        self.tierNote = tierNote
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, displayName, provider, supportsTranslation, supportsAudioTranscription, isRecommended, tierNote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        provider = try c.decode(TranslationProvider.self, forKey: .provider)
+        supportsTranslation = (try? c.decodeIfPresent(Bool.self, forKey: .supportsTranslation)) ?? true
+        supportsAudioTranscription = (try? c.decodeIfPresent(Bool.self, forKey: .supportsAudioTranscription)) ?? false
+        isRecommended = (try? c.decodeIfPresent(Bool.self, forKey: .isRecommended)) ?? false
+        tierNote = (try? c.decodeIfPresent(String.self, forKey: .tierNote)) ?? ""
+    }
+}
+
+// MARK: - Engines & 2026 Official Reference Pricing
+
+public enum TranslationProvider: String, Codable, Hashable, Sendable, CaseIterable {
+    case openAI = "openai"
+    case gemini = "gemini"
+
+    public var displayName: String {
+        switch self {
+        case .openAI: return "OpenAI"
+        case .gemini: return "Google Gemini"
+        }
+    }
+}
+
+public struct ModelPricing: Codable, Hashable, Sendable, Identifiable {
+    public var id: String { "\(provider.rawValue):\(modelId)" }
+    public var provider: TranslationProvider
+    public var modelId: String
+    public var displayName: String
+    public var inputPerMillionUSD: Double
+    public var cachedInputPerMillionUSD: Double
+    public var outputPerMillionUSD: Double
+    public var note: String
+
+    public init(
+        provider: TranslationProvider,
+        modelId: String,
+        displayName: String,
+        inputPerMillionUSD: Double,
+        cachedInputPerMillionUSD: Double,
+        outputPerMillionUSD: Double,
+        note: String = ""
+    ) {
+        self.provider = provider
+        self.modelId = modelId
+        self.displayName = displayName
+        self.inputPerMillionUSD = inputPerMillionUSD
+        self.cachedInputPerMillionUSD = cachedInputPerMillionUSD
+        self.outputPerMillionUSD = outputPerMillionUSD
+        self.note = note
+    }
+
+    public func costUSD(inputTokens: Int, cachedInputTokens: Int, outputTokens: Int) -> Double {
+        let normalIn = max(0, inputTokens - cachedInputTokens)
+        let inCost = Double(normalIn) / 1_000_000.0 * inputPerMillionUSD
+        let cacheCost = Double(max(0, cachedInputTokens)) / 1_000_000.0 * cachedInputPerMillionUSD
+        let outCost = Double(max(0, outputTokens)) / 1_000_000.0 * outputPerMillionUSD
+        return inCost + cacheCost + outCost
+    }
+
+    public static let catalog2026: [ModelPricing] = [
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-6.1-terra",
+            displayName: "GPT-6.1 Terra（推荐 · 最新主力）",
+            inputPerMillionUSD: 0.75,
+            cachedInputPerMillionUSD: 0.075,
+            outputPerMillionUSD: 4.50,
+            note: "最新均衡主力，速度与口语自然度最佳"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-6.2-sol",
+            displayName: "GPT-6.2 Sol（最新旗舰精译）",
+            inputPerMillionUSD: 2.00,
+            cachedInputPerMillionUSD: 0.10,
+            outputPerMillionUSD: 10.00,
+            note: "深度访谈/文学影视精译"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-6-luna",
+            displayName: "GPT-6 Luna（最新极省快翻）",
+            inputPerMillionUSD: 0.10,
+            cachedInputPerMillionUSD: 0.01,
+            outputPerMillionUSD: 0.50,
+            note: "批量长片超省预算"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-5.6-terra",
+            displayName: "GPT-5.6 Terra（推荐 · 均衡主力）",
+            inputPerMillionUSD: 0.75,
+            cachedInputPerMillionUSD: 0.075,
+            outputPerMillionUSD: 4.50,
+            note: "5.6 系列均衡主力，性价比极高"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-5.6-sol",
+            displayName: "GPT-5.6 Sol（5.6 旗舰精译）",
+            inputPerMillionUSD: 2.00,
+            cachedInputPerMillionUSD: 0.20,
+            outputPerMillionUSD: 10.00,
+            note: "复杂语境与影视精译"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-5.6-luna",
+            displayName: "GPT-5.6 Luna（5.6 极省快翻）",
+            inputPerMillionUSD: 0.15,
+            cachedInputPerMillionUSD: 0.02,
+            outputPerMillionUSD: 0.60,
+            note: "超快低价批量初翻"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-5.4-mini",
+            displayName: "GPT-5.4 mini（经典主力）",
+            inputPerMillionUSD: 0.75,
+            cachedInputPerMillionUSD: 0.075,
+            outputPerMillionUSD: 4.50,
+            note: "严格 json_schema，稳定可靠"
+        ),
+        ModelPricing(
+            provider: .openAI,
+            modelId: "gpt-5.4",
+            displayName: "GPT-5.4（影视精译）",
+            inputPerMillionUSD: 2.50,
+            cachedInputPerMillionUSD: 0.25,
+            outputPerMillionUSD: 15.00,
+            note: "深度访谈/文学对白"
+        ),
+        ModelPricing(
+            provider: .gemini,
+            modelId: "gemini-4-helium",
+            displayName: "Gemini 4 Helium（推荐 · 最新主力）",
+            inputPerMillionUSD: 1.50,
+            cachedInputPerMillionUSD: 0.15,
+            outputPerMillionUSD: 7.50,
+            note: "2026-12 最新日常主力，自然度与速度均衡"
+        ),
+        ModelPricing(
+            provider: .gemini,
+            modelId: "gemini-3.8-flash",
+            displayName: "Gemini 3.8 Flash（极速省钱 · 转写主力）",
+            inputPerMillionUSD: 0.75,
+            cachedInputPerMillionUSD: 0.075,
+            outputPerMillionUSD: 3.75,
+            note: "高并发响应快，音频时间轴最稳"
+        ),
+        ModelPricing(
+            provider: .gemini,
+            modelId: "gemini-4-neon",
+            displayName: "Gemini 4 Neon（最新均衡精译）",
+            inputPerMillionUSD: 3.00,
+            cachedInputPerMillionUSD: 0.30,
+            outputPerMillionUSD: 15.00,
+            note: "深度语境理解与影视长台词精译"
+        ),
+        ModelPricing(
+            provider: .gemini,
+            modelId: "gemini-4-carbon",
+            displayName: "Gemini 4 Carbon（最新旗舰精译）",
+            inputPerMillionUSD: 4.00,
+            cachedInputPerMillionUSD: 0.40,
+            outputPerMillionUSD: 20.00,
+            note: "最高理解力旗舰模型"
+        ),
+        ModelPricing(
+            provider: .gemini,
+            modelId: "gemini-2.5-flash-lite",
+            displayName: "Gemini 2.5 Flash-Lite（旧版极省）",
+            inputPerMillionUSD: 0.10,
+            cachedInputPerMillionUSD: 0.025,
+            outputPerMillionUSD: 0.40,
+            note: "旧版批量初稿超省预算"
+        ),
+    ]
+
+    public static func find(provider: TranslationProvider, modelId: String) -> ModelPricing {
+        if let exact = catalog2026.first(where: { $0.provider == provider && $0.modelId == modelId }) {
+            return exact
+        }
+        let lower = modelId.lowercased()
+        switch provider {
+        case .openAI:
+            if lower.contains("luna") || lower.contains("nano") {
+                return ModelPricing(provider: .openAI, modelId: modelId, displayName: modelId, inputPerMillionUSD: 0.15, cachedInputPerMillionUSD: 0.02, outputPerMillionUSD: 0.60, note: "自动识别模型（极省估算口径）")
+            } else if lower.contains("terra") || lower.contains("mini") {
+                return ModelPricing(provider: .openAI, modelId: modelId, displayName: modelId, inputPerMillionUSD: 0.75, cachedInputPerMillionUSD: 0.075, outputPerMillionUSD: 4.50, note: "自动识别模型（主力估算口径）")
+            } else if lower.contains("astra") {
+                return ModelPricing(provider: .openAI, modelId: modelId, displayName: modelId, inputPerMillionUSD: 8.00, cachedInputPerMillionUSD: 0.40, outputPerMillionUSD: 40.00, note: "自动识别模型（顶级旗舰估算）")
+            } else if lower.contains("sol") {
+                return ModelPricing(provider: .openAI, modelId: modelId, displayName: modelId, inputPerMillionUSD: 2.00, cachedInputPerMillionUSD: 0.10, outputPerMillionUSD: 10.00, note: "自动识别模型（精译估算口径）")
+            } else {
+                return ModelPricing(provider: .openAI, modelId: modelId, displayName: modelId, inputPerMillionUSD: 2.50, cachedInputPerMillionUSD: 0.25, outputPerMillionUSD: 15.00, note: "自动识别模型（旗舰估算口径）")
+            }
+        case .gemini:
+            if lower.contains("lite") {
+                return ModelPricing(provider: .gemini, modelId: modelId, displayName: modelId, inputPerMillionUSD: 0.10, cachedInputPerMillionUSD: 0.025, outputPerMillionUSD: 0.40, note: "自动识别模型（极省估算口径）")
+            } else if lower.contains("helium") || lower.contains("hydrogen") {
+                return ModelPricing(provider: .gemini, modelId: modelId, displayName: modelId, inputPerMillionUSD: 1.50, cachedInputPerMillionUSD: 0.15, outputPerMillionUSD: 7.50, note: "自动识别模型（Gemini 4 主力估算）")
+            } else if lower.contains("neon") || lower.contains("argon") {
+                return ModelPricing(provider: .gemini, modelId: modelId, displayName: modelId, inputPerMillionUSD: 3.00, cachedInputPerMillionUSD: 0.30, outputPerMillionUSD: 15.00, note: "自动识别模型（Gemini 4 精译估算）")
+            } else if lower.contains("carbon") {
+                return ModelPricing(provider: .gemini, modelId: modelId, displayName: modelId, inputPerMillionUSD: 4.00, cachedInputPerMillionUSD: 0.40, outputPerMillionUSD: 20.00, note: "自动识别模型（Gemini 4 旗舰估算）")
+            } else if lower.contains("flash") || lower.contains("transcribe") {
+                return ModelPricing(provider: .gemini, modelId: modelId, displayName: modelId, inputPerMillionUSD: 0.75, cachedInputPerMillionUSD: 0.075, outputPerMillionUSD: 3.75, note: "自动识别模型（Flash 估算口径）")
+            } else {
+                return ModelPricing(provider: .gemini, modelId: modelId, displayName: modelId, inputPerMillionUSD: 2.00, cachedInputPerMillionUSD: 0.20, outputPerMillionUSD: 12.00, note: "自动识别模型（Pro 估算口径）")
+            }
+        }
+    }
+}
+
+public enum LocalASREngine: String, Codable, Hashable, Sendable, CaseIterable {
+    case whisperCLI = "whisper_cli"
+    case appleSpeech = "apple_speech"
+    case whisperKitCLI = "whisperkit_cli"
+
+    public var displayName: String {
+        switch self {
+        case .whisperCLI: return "Whisper Metal (whisper-cli)"
+        case .appleSpeech: return "Apple 原生离线语音 (Speech)"
+        case .whisperKitCLI: return "WhisperKit (CoreML ANE)"
+        }
+    }
+}
+
+public enum TranscriptionEngine: String, Codable, Hashable, Sendable, CaseIterable {
+    case geminiAPI = "gemini_api"
+    case openAIWhisper = "openai_whisper"
+    case localWhisper = "local_whisper"
+    case localAppleSpeech = "local_apple"
+
+    public var displayName: String {
+        switch self {
+        case .geminiAPI: return "Gemini API 语音转写（推荐 · 懂术语）"
+        case .openAIWhisper: return "OpenAI API 语音转写（Whisper / GPT 自动对轴）"
+        case .localWhisper: return "本地 Whisper Metal（$0 离线）"
+        case .localAppleSpeech: return "本地 Apple Speech（$0 离线兜底）"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .geminiAPI: return "Gemini API"
+        case .openAIWhisper: return "OpenAI API"
+        case .localWhisper: return "本地 Whisper"
+        case .localAppleSpeech: return "Apple 离线"
+        }
+    }
+
+    public var isCloudAPI: Bool {
+        self == .geminiAPI || self == .openAIWhisper
+    }
+
+    public var requiredProvider: TranslationProvider? {
+        switch self {
+        case .geminiAPI: return .gemini
+        case .openAIWhisper: return .openAI
+        case .localWhisper, .localAppleSpeech: return nil
+        }
+    }
+
+    public var defaultChunkSeconds: Int {
+        switch self {
+        case .geminiAPI: return 180 // 3-min chunks keep LLM timestamps tight & resumable
+        case .openAIWhisper: return 600 // 10-min 48kbps MP3 chunks (~3.6 MB << 25 MB limit)
+        case .localWhisper, .localAppleSpeech: return 0
+        }
+    }
+
+    public var pricingNote: String {
+        switch self {
+        case .geminiAPI: return "约 $0.005/分钟（推荐 · 原生支持多语种混剪、动漫日语片段与术语表；2.5 Lite 约 $0.0004/分）"
+        case .openAIWhisper: return "$0.006/分钟（whisper-1 词级对轴，gpt-transcribe 自动停顿切块 + 声纹对轴，片头试听后再补听）"
+        case .localWhisper: return "$0.00（本机 Metal GPU 离线运行，支持注入术语词表）"
+        case .localAppleSpeech: return "$0.00（Apple 原生 45 秒分段离线兜底）"
+        }
+    }
+}
+
+public struct ASRCostEstimate: Codable, Hashable, Sendable {
+    public var engine: TranscriptionEngine
+    public var modelId: String
+    public var durationSeconds: Double
+    public var totalChunks: Int
+    public var cachedChunks: Int
+    public var estimatedCostUSD: Double
+    public var savedByCacheUSD: Double
+
+    public init(
+        engine: TranscriptionEngine,
+        modelId: String,
+        durationSeconds: Double,
+        totalChunks: Int,
+        cachedChunks: Int = 0,
+        estimatedCostUSD: Double,
+        savedByCacheUSD: Double = 0
+    ) {
+        self.engine = engine
+        self.modelId = modelId
+        self.durationSeconds = durationSeconds
+        self.totalChunks = totalChunks
+        self.cachedChunks = cachedChunks
+        self.estimatedCostUSD = estimatedCostUSD
+        self.savedByCacheUSD = savedByCacheUSD
+    }
+}
+
+// MARK: - Pipeline Steps, Smart Skip & Cost Gate
+
+public enum PipelineStage: String, Codable, Hashable, Sendable, CaseIterable {
+    case importMedia = "import"
+    case transcribe = "transcribe"
+    case alignSegment = "align"
+    case translate = "translate"
+    case exportBurn = "export"
+
+    public var stepNumber: Int {
+        switch self {
+        case .importMedia: return 1
+        case .transcribe: return 2
+        case .alignSegment: return 3
+        case .translate: return 4
+        case .exportBurn: return 5
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .importMedia: return "导入提取"
+        case .transcribe: return "语音转写"
+        case .alignSegment: return "对齐断句"
+        case .translate: return "双语翻译"
+        case .exportBurn: return "校对烧录"
+        }
+    }
+}
+
+public enum StageAction: Codable, Hashable, Sendable {
+    case pending
+    case running(progress: Double, detail: String)
+    case skipped(reason: String)
+    case completed(summary: String)
+    case failed(message: String, resumeFromChunk: Int?)
+
+    public var isSkipped: Bool {
+        if case .skipped = self { return true }
+        return false
+    }
+
+    public var isCompleted: Bool {
+        if case .completed = self { return true }
+        return false
+    }
+
+    public var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
+    }
+}
+
+public struct PipelinePlan: Codable, Hashable, Sendable {
+    public var steps: [PipelineStage: StageAction]
+
+    public init(steps: [PipelineStage: StageAction] = [:]) {
+        var filled = steps
+        for stage in PipelineStage.allCases where filled[stage] == nil {
+            filled[stage] = .pending
+        }
+        self.steps = filled
+    }
+
+    public subscript(stage: PipelineStage) -> StageAction {
+        get { steps[stage] ?? .pending }
+        set { steps[stage] = newValue }
+    }
+}
+
+public struct MediaProbeResult: Codable, Hashable, Sendable {
+    public var inspection: MediaInspection? = nil
+    public var sourceKind: String // "youtube" | "local"
+    public var title: String
+    public var videoPath: String?
+    public var sourceURL: String?
+    public var width: Int
+    public var height: Int
+    public var fps: Double
+    public var durationSeconds: Double
+    public var hasEmbeddedSubtitles: Bool
+    public var embeddedSubtitleStreams: [String]
+    public var externalSubtitlePath: String?
+    public var detectedSubtitleIsBilingual: Bool
+    public var youtubeManualSubs: [String]
+    public var youtubeAutoSubs: [String]
+
+    public init(
+        sourceKind: String,
+        title: String,
+        videoPath: String? = nil,
+        sourceURL: String? = nil,
+        width: Int = 1920,
+        height: Int = 1080,
+        fps: Double = 24.0,
+        durationSeconds: Double = 0,
+        hasEmbeddedSubtitles: Bool = false,
+        embeddedSubtitleStreams: [String] = [],
+        externalSubtitlePath: String? = nil,
+        detectedSubtitleIsBilingual: Bool = false,
+        youtubeManualSubs: [String] = [],
+        youtubeAutoSubs: [String] = []
+    ) {
+        self.sourceKind = sourceKind
+        self.title = title
+        self.videoPath = videoPath
+        self.sourceURL = sourceURL
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.durationSeconds = durationSeconds
+        self.hasEmbeddedSubtitles = hasEmbeddedSubtitles
+        self.embeddedSubtitleStreams = embeddedSubtitleStreams
+        self.externalSubtitlePath = externalSubtitlePath
+        self.detectedSubtitleIsBilingual = detectedSubtitleIsBilingual
+        self.youtubeManualSubs = youtubeManualSubs
+        self.youtubeAutoSubs = youtubeAutoSubs
+    }
+
+    public var isVertical: Bool { height > width }
+}
+
+public struct CostEstimate: Codable, Hashable, Sendable {
+    public var provider: TranslationProvider
+    public var modelId: String
+    public var totalCues: Int
+    public var cachedCues: Int
+    public var cuesToTranslate: Int
+    public var totalChunks: Int
+    public var cachedChunks: Int
+    public var estimatedInputTokens: Int
+    public var estimatedOutputTokens: Int
+    public var estimatedCostUSD: Double
+    public var savedByCacheUSD: Double
+
+    public init(
+        provider: TranslationProvider,
+        modelId: String,
+        totalCues: Int,
+        cachedCues: Int,
+        cuesToTranslate: Int,
+        totalChunks: Int,
+        cachedChunks: Int,
+        estimatedInputTokens: Int,
+        estimatedOutputTokens: Int,
+        estimatedCostUSD: Double,
+        savedByCacheUSD: Double
+    ) {
+        self.provider = provider
+        self.modelId = modelId
+        self.totalCues = totalCues
+        self.cachedCues = cachedCues
+        self.cuesToTranslate = cuesToTranslate
+        self.totalChunks = totalChunks
+        self.cachedChunks = cachedChunks
+        self.estimatedInputTokens = estimatedInputTokens
+        self.estimatedOutputTokens = estimatedOutputTokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.savedByCacheUSD = savedByCacheUSD
+    }
+}
+
+// MARK: - Project, Queue, Usage Ledger & Logs
+
+public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var title: String
+    public var sourceKind: String // "local" | "youtube"
+    public var sourceURL: String?
+    public var videoPath: String?
+    public var sourceSubtitlePath: String?
+    public var sourceLanguage: String
+    public var targetLanguage: String
+    public var width: Int
+    public var height: Int
+    public var fps: Double
+    public var durationSeconds: Double
+    public var stylePresetId: String
+    public var customStyle: SubtitleStylePreset
+    public var activeProvider: TranslationProvider
+    public var activeModelId: String
+    public var selectedGlossaryPackId: String
+    public var plan: PipelinePlan
+    public var videoSummary: String
+    public var createdAt: Date
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        sourceKind: String = "local",
+        sourceURL: String? = nil,
+        videoPath: String? = nil,
+        sourceSubtitlePath: String? = nil,
+        sourceLanguage: String = "auto",
+        targetLanguage: String = "zh-Hans",
+        width: Int = 1920,
+        height: Int = 1080,
+        fps: Double = 24.0,
+        durationSeconds: Double = 0,
+        stylePresetId: String = SubtitleStylePreset.warmAmberDefault.id,
+        customStyle: SubtitleStylePreset = .warmAmberDefault,
+        activeProvider: TranslationProvider = .openAI,
+        activeModelId: String = "gpt-5.4-mini",
+        selectedGlossaryPackId: String = GlossaryPack.allPacksId,
+        plan: PipelinePlan = PipelinePlan(),
+        videoSummary: String = "",
+        createdAt: Date = Date(),
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.title = title
+        self.sourceKind = sourceKind
+        self.sourceURL = sourceURL
+        self.videoPath = videoPath
+        self.sourceSubtitlePath = sourceSubtitlePath
+        self.sourceLanguage = sourceLanguage
+        self.targetLanguage = targetLanguage
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.durationSeconds = durationSeconds
+        self.stylePresetId = stylePresetId
+        self.customStyle = customStyle
+        self.activeProvider = activeProvider
+        self.activeModelId = activeModelId
+        self.selectedGlossaryPackId = selectedGlossaryPackId
+        self.plan = plan
+        self.videoSummary = videoSummary
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, sourceKind, sourceURL, videoPath, sourceSubtitlePath
+        case sourceLanguage, targetLanguage, width, height, fps, durationSeconds
+        case stylePresetId, customStyle, activeProvider, activeModelId
+        case selectedGlossaryPackId, plan, videoSummary, createdAt, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        sourceKind = (try? c.decodeIfPresent(String.self, forKey: .sourceKind)) ?? "local"
+        sourceURL = try? c.decodeIfPresent(String.self, forKey: .sourceURL)
+        videoPath = try? c.decodeIfPresent(String.self, forKey: .videoPath)
+        sourceSubtitlePath = try? c.decodeIfPresent(String.self, forKey: .sourceSubtitlePath)
+        sourceLanguage = (try? c.decodeIfPresent(String.self, forKey: .sourceLanguage)) ?? "auto"
+        targetLanguage = (try? c.decodeIfPresent(String.self, forKey: .targetLanguage)) ?? "zh-Hans"
+        width = (try? c.decodeIfPresent(Int.self, forKey: .width)) ?? 1920
+        height = (try? c.decodeIfPresent(Int.self, forKey: .height)) ?? 1080
+        fps = (try? c.decodeIfPresent(Double.self, forKey: .fps)) ?? 24.0
+        durationSeconds = (try? c.decodeIfPresent(Double.self, forKey: .durationSeconds)) ?? 0
+        stylePresetId = (try? c.decodeIfPresent(String.self, forKey: .stylePresetId)) ?? SubtitleStylePreset.warmAmberDefault.id
+        customStyle = (try? c.decodeIfPresent(SubtitleStylePreset.self, forKey: .customStyle)) ?? .warmAmberDefault
+        activeProvider = (try? c.decodeIfPresent(TranslationProvider.self, forKey: .activeProvider)) ?? .openAI
+        activeModelId = (try? c.decodeIfPresent(String.self, forKey: .activeModelId)) ?? "gpt-5.4-mini"
+        selectedGlossaryPackId = (try? c.decodeIfPresent(String.self, forKey: .selectedGlossaryPackId)) ?? GlossaryPack.allPacksId
+        plan = (try? c.decodeIfPresent(PipelinePlan.self, forKey: .plan)) ?? PipelinePlan()
+        videoSummary = (try? c.decodeIfPresent(String.self, forKey: .videoSummary)) ?? ""
+        createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+    }
+}
+
+public enum JobStatus: String, Codable, Hashable, Sendable {
+    case queued = "queued"
+    case running = "running"
+    case pausedResumable = "paused_resumable"
+    case completed = "completed"
+    case cancelled = "cancelled"
+
+    public var label: String {
+        switch self {
+        case .queued: return "排队中"
+        case .running: return "运行中"
+        case .pausedResumable: return "异常可断点续作"
+        case .completed: return "已完成"
+        case .cancelled: return "已取消"
+        }
+    }
+}
+
+public struct TaskJob: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var projectId: UUID
+    public var projectTitle: String
+    public var kind: String // "full_pipeline" | "transcribe" | "translate" | "burn"
+    public var status: JobStatus
+    public var progress: Double
+    public var currentStage: PipelineStage
+    public var completedChunks: Int
+    public var totalChunks: Int
+    public var estimatedCostUSD: Double
+    public var actualCostUSD: Double
+    public var detailMessage: String
+    public var errorMessage: String?
+    public var updatedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        projectId: UUID,
+        projectTitle: String,
+        kind: String,
+        status: JobStatus = .queued,
+        progress: Double = 0,
+        currentStage: PipelineStage = .importMedia,
+        completedChunks: Int = 0,
+        totalChunks: Int = 0,
+        estimatedCostUSD: Double = 0,
+        actualCostUSD: Double = 0,
+        detailMessage: String = "",
+        errorMessage: String? = nil,
+        updatedAt: Date = Date()
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.projectTitle = projectTitle
+        self.kind = kind
+        self.status = status
+        self.progress = progress
+        self.currentStage = currentStage
+        self.completedChunks = completedChunks
+        self.totalChunks = totalChunks
+        self.estimatedCostUSD = estimatedCostUSD
+        self.actualCostUSD = actualCostUSD
+        self.detailMessage = detailMessage
+        self.errorMessage = errorMessage
+        self.updatedAt = updatedAt
+    }
+}
+
+public struct UsageRecord: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var projectId: UUID?
+    public var projectTitle: String
+    public var provider: String // "openai" | "gemini" | "local_whisper" | "apple_speech"
+    public var modelId: String
+    public var inputTokens: Int
+    public var cachedInputTokens: Int
+    public var outputTokens: Int
+    public var costUSD: Double
+    public var savedUSD: Double
+    public var localAudioSeconds: Double
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        projectId: UUID? = nil,
+        projectTitle: String,
+        provider: String,
+        modelId: String,
+        inputTokens: Int = 0,
+        cachedInputTokens: Int = 0,
+        outputTokens: Int = 0,
+        costUSD: Double = 0,
+        savedUSD: Double = 0,
+        localAudioSeconds: Double = 0,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.projectTitle = projectTitle
+        self.provider = provider
+        self.modelId = modelId
+        self.inputTokens = inputTokens
+        self.cachedInputTokens = cachedInputTokens
+        self.outputTokens = outputTokens
+        self.costUSD = costUSD
+        self.savedUSD = savedUSD
+        self.localAudioSeconds = localAudioSeconds
+        self.createdAt = createdAt
+    }
+}
+
+public enum LogLevel: String, Codable, Hashable, Sendable {
+    case info = "INFO"
+    case success = "OK"
+    case warning = "WARN"
+    case error = "ERR"
+}
+
+public struct RunLogEntry: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var projectId: UUID?
+    public var level: LogLevel
+    public var tag: String
+    public var message: String
+    public var createdAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        projectId: UUID? = nil,
+        level: LogLevel,
+        tag: String,
+        message: String,
+        createdAt: Date = Date()
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.level = level
+        self.tag = tag
+        self.message = LogRedactor.redact(message)
+        self.createdAt = createdAt
+    }
+}
+
+public enum AppAppearanceMode: String, Codable, Hashable, Sendable, CaseIterable {
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
+
+    public var label: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light: return "浅色"
+        case .dark: return "深色"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .system: return "circle.lefthalf.filled"
+        case .light: return "sun.max.fill"
+        case .dark: return "moon.fill"
+        }
+    }
+}
+
+public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case cinemaFlow = "cinema_flow"
+    case vlogPunchy = "vlog_punchy"
+    case faithfulSmooth = "faithful_smooth"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .cinemaFlow: return "影视字幕组"
+        case .vlogPunchy: return "口语精炼"
+        case .faithfulSmooth: return "忠实微调"
+        }
+    }
+
+    public var shortTag: String? {
+        switch self {
+        case .cinemaFlow: return "推荐"
+        case .vlogPunchy: return "Vlog"
+        case .faithfulSmooth: return nil
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .cinemaFlow:
+            return "打破直译与中英倒装，按意群自然顺排进原时间槽。"
+        case .vlogPunchy:
+            return "去掉冗余口水词、节奏干脆紧凑，优先保证单行好读。"
+        case .faithfulSmooth:
+            return "贴近当前译文，仅修复断层、病句与不自然衔接。"
+        }
+    }
+}
+
+public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case translateAndPolish = "translate_and_polish"
+    case fastTranslate = "fast_translate"
+    case polishExisting = "polish_existing"
+
+    public func eligibleIndices(_ requested: [Int], in cues: [SubtitleCue]) -> [Int] {
+        SubtitleBatch.checkedIndices(requested, cues: cues).filter { index in
+            self != .polishExisting || !cues[index].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .translateAndPolish: return "边译边审"
+        case .fastTranslate: return "快速直译"
+        case .polishExisting: return "仅审校已译"
+        }
+    }
+
+    public var badge: String? {
+        switch self {
+        case .translateAndPolish: return "一步推荐"
+        case .fastTranslate: return "极速省钱"
+        case .polishExisting: return "精修原译"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .translateAndPolish:
+            return "一次请求同时翻译和顺排。修复异常回复时可能另有费用。"
+        case .fastTranslate:
+            return "用主力快模型低成本出初稿，适合长片快速过一遍。"
+        case .polishExisting:
+            return "仅对已有译文做语序精校，保留原译可一键还原。"
+        }
+    }
+}
+
+public struct AppSettings: Codable, Hashable, Sendable {
+    public var appearanceMode: AppAppearanceMode
+    public var transcriptionEngine: TranscriptionEngine
+    public var geminiASRModel: String
+    public var openAIASRModel: String
+    public var autoRescueIntroGap: Bool
+    public var strictSingleLineGuard: Bool
+    public var defaultStudioTranslationMode: StudioTranslationMode
+    public var defaultProvider: TranslationProvider
+    public var defaultOpenAIModel: String
+    public var defaultGeminiModel: String
+    public var editorialProvider: TranslationProvider
+    public var editorialOpenAIModel: String
+    public var editorialGeminiModel: String
+    public var editorialPolishStyle: EditorialPolishStyle
+    public var openAIBaseURL: String
+    public var localASREngine: LocalASREngine
+    public var whisperModelPath: String
+    public var whisperCLIPath: String
+    public var ytdlpPath: String
+    public var ffmpegPath: String
+    public var autoConfirmThresholdUSD: Double
+    public var monthlyBudgetLimitUSD: Double
+    public var chunkSizeCues: Int
+    public var defaultBurnCodec: String // "hevc" | "h264"
+    public var discoveredOpenAIModels: [DiscoveredModel]
+    public var discoveredGeminiModels: [DiscoveredModel]
+    public var modelsLastSyncedAt: Date?
+
+    public init(
+        appearanceMode: AppAppearanceMode = .system,
+        transcriptionEngine: TranscriptionEngine = .geminiAPI,
+        geminiASRModel: String = "gemini-3.8-flash",
+        openAIASRModel: String = "whisper-1",
+        autoRescueIntroGap: Bool = true,
+        strictSingleLineGuard: Bool = true,
+        defaultStudioTranslationMode: StudioTranslationMode = .translateAndPolish,
+        defaultProvider: TranslationProvider = .openAI,
+        defaultOpenAIModel: String = "gpt-6.1-terra",
+        defaultGeminiModel: String = "gemini-4-helium",
+        editorialProvider: TranslationProvider = .gemini,
+        editorialOpenAIModel: String = "gpt-6.2-sol",
+        editorialGeminiModel: String = "gemini-4-neon",
+        editorialPolishStyle: EditorialPolishStyle = .cinemaFlow,
+        openAIBaseURL: String = "https://api.openai.com/v1",
+        localASREngine: LocalASREngine = .whisperCLI,
+        whisperModelPath: String = "",
+        whisperCLIPath: String = "/opt/homebrew/bin/whisper-cli",
+        ytdlpPath: String = "",
+        ffmpegPath: String = "/opt/homebrew/bin/ffmpeg",
+        autoConfirmThresholdUSD: Double = 0.05,
+        monthlyBudgetLimitUSD: Double = 10.0,
+        chunkSizeCues: Int = 25,
+        defaultBurnCodec: String = "h264",
+        discoveredOpenAIModels: [DiscoveredModel] = [],
+        discoveredGeminiModels: [DiscoveredModel] = [],
+        modelsLastSyncedAt: Date? = nil
+    ) {
+        self.appearanceMode = appearanceMode
+        self.transcriptionEngine = transcriptionEngine
+        self.geminiASRModel = geminiASRModel
+        self.openAIASRModel = openAIASRModel
+        self.autoRescueIntroGap = autoRescueIntroGap
+        self.strictSingleLineGuard = strictSingleLineGuard
+        self.defaultStudioTranslationMode = defaultStudioTranslationMode
+        self.defaultProvider = defaultProvider
+        self.defaultOpenAIModel = defaultOpenAIModel
+        self.defaultGeminiModel = defaultGeminiModel
+        self.editorialProvider = editorialProvider
+        self.editorialOpenAIModel = editorialOpenAIModel
+        self.editorialGeminiModel = editorialGeminiModel
+        self.editorialPolishStyle = editorialPolishStyle
+        self.openAIBaseURL = openAIBaseURL
+        self.localASREngine = localASREngine
+        self.whisperModelPath = whisperModelPath
+        self.whisperCLIPath = whisperCLIPath
+        self.ytdlpPath = ytdlpPath
+        self.ffmpegPath = ffmpegPath
+        self.autoConfirmThresholdUSD = autoConfirmThresholdUSD
+        self.monthlyBudgetLimitUSD = monthlyBudgetLimitUSD
+        self.chunkSizeCues = chunkSizeCues
+        self.defaultBurnCodec = defaultBurnCodec
+        self.discoveredOpenAIModels = discoveredOpenAIModels
+        self.discoveredGeminiModels = discoveredGeminiModels
+        self.modelsLastSyncedAt = modelsLastSyncedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case appearanceMode, transcriptionEngine, geminiASRModel, openAIASRModel
+        case autoRescueIntroGap, strictSingleLineGuard, defaultStudioTranslationMode
+        case defaultProvider, defaultOpenAIModel, defaultGeminiModel
+        case editorialProvider, editorialOpenAIModel, editorialGeminiModel, editorialPolishStyle
+        case openAIBaseURL, localASREngine, whisperModelPath, whisperCLIPath
+        case ytdlpPath, ffmpegPath, autoConfirmThresholdUSD, monthlyBudgetLimitUSD
+        case chunkSizeCues, defaultBurnCodec
+        case discoveredOpenAIModels, discoveredGeminiModels, modelsLastSyncedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let d = AppSettings()
+        appearanceMode = (try? c.decodeIfPresent(AppAppearanceMode.self, forKey: .appearanceMode)) ?? d.appearanceMode
+        transcriptionEngine = (try? c.decodeIfPresent(TranscriptionEngine.self, forKey: .transcriptionEngine)) ?? d.transcriptionEngine
+        geminiASRModel = (try? c.decodeIfPresent(String.self, forKey: .geminiASRModel)) ?? d.geminiASRModel
+        openAIASRModel = (try? c.decodeIfPresent(String.self, forKey: .openAIASRModel)) ?? d.openAIASRModel
+        autoRescueIntroGap = (try? c.decodeIfPresent(Bool.self, forKey: .autoRescueIntroGap)) ?? d.autoRescueIntroGap
+        strictSingleLineGuard = (try? c.decodeIfPresent(Bool.self, forKey: .strictSingleLineGuard)) ?? d.strictSingleLineGuard
+        defaultStudioTranslationMode = (try? c.decodeIfPresent(StudioTranslationMode.self, forKey: .defaultStudioTranslationMode)) ?? d.defaultStudioTranslationMode
+        defaultProvider = (try? c.decodeIfPresent(TranslationProvider.self, forKey: .defaultProvider)) ?? d.defaultProvider
+        defaultOpenAIModel = (try? c.decodeIfPresent(String.self, forKey: .defaultOpenAIModel)) ?? d.defaultOpenAIModel
+        defaultGeminiModel = (try? c.decodeIfPresent(String.self, forKey: .defaultGeminiModel)) ?? d.defaultGeminiModel
+        editorialProvider = (try? c.decodeIfPresent(TranslationProvider.self, forKey: .editorialProvider)) ?? d.editorialProvider
+        editorialOpenAIModel = (try? c.decodeIfPresent(String.self, forKey: .editorialOpenAIModel)) ?? d.editorialOpenAIModel
+        editorialGeminiModel = (try? c.decodeIfPresent(String.self, forKey: .editorialGeminiModel)) ?? d.editorialGeminiModel
+        editorialPolishStyle = (try? c.decodeIfPresent(EditorialPolishStyle.self, forKey: .editorialPolishStyle)) ?? d.editorialPolishStyle
+        openAIBaseURL = (try? c.decodeIfPresent(String.self, forKey: .openAIBaseURL)) ?? d.openAIBaseURL
+        localASREngine = (try? c.decodeIfPresent(LocalASREngine.self, forKey: .localASREngine)) ?? d.localASREngine
+        whisperModelPath = (try? c.decodeIfPresent(String.self, forKey: .whisperModelPath)) ?? d.whisperModelPath
+        whisperCLIPath = (try? c.decodeIfPresent(String.self, forKey: .whisperCLIPath)) ?? d.whisperCLIPath
+        ytdlpPath = (try? c.decodeIfPresent(String.self, forKey: .ytdlpPath)) ?? d.ytdlpPath
+        ffmpegPath = (try? c.decodeIfPresent(String.self, forKey: .ffmpegPath)) ?? d.ffmpegPath
+        autoConfirmThresholdUSD = (try? c.decodeIfPresent(Double.self, forKey: .autoConfirmThresholdUSD)) ?? d.autoConfirmThresholdUSD
+        monthlyBudgetLimitUSD = (try? c.decodeIfPresent(Double.self, forKey: .monthlyBudgetLimitUSD)) ?? d.monthlyBudgetLimitUSD
+        chunkSizeCues = (try? c.decodeIfPresent(Int.self, forKey: .chunkSizeCues)) ?? d.chunkSizeCues
+        defaultBurnCodec = (try? c.decodeIfPresent(String.self, forKey: .defaultBurnCodec)) ?? d.defaultBurnCodec
+        discoveredOpenAIModels = (try? c.decodeIfPresent([DiscoveredModel].self, forKey: .discoveredOpenAIModels)) ?? []
+        discoveredGeminiModels = (try? c.decodeIfPresent([DiscoveredModel].self, forKey: .discoveredGeminiModels)) ?? []
+        modelsLastSyncedAt = try? c.decodeIfPresent(Date.self, forKey: .modelsLastSyncedAt)
+    }
+}
+
+public struct WaveformData: Codable, Hashable, Sendable {
+    public var durationSeconds: Double
+    public var samplesPerSecond: Double
+    public var peaks: [Float] // normalized 0.0 ... 1.0
+    public var speechRegionsMs: [(Int, Int)]
+
+    public init(durationSeconds: Double, samplesPerSecond: Double, peaks: [Float], speechRegionsMs: [(Int, Int)] = []) {
+        self.durationSeconds = durationSeconds
+        self.samplesPerSecond = samplesPerSecond
+        self.peaks = peaks
+        self.speechRegionsMs = speechRegionsMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case durationSeconds, samplesPerSecond, peaks, speechStarts, speechEnds
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        durationSeconds = try c.decode(Double.self, forKey: .durationSeconds)
+        samplesPerSecond = try c.decode(Double.self, forKey: .samplesPerSecond)
+        peaks = try c.decode([Float].self, forKey: .peaks)
+        let starts = try c.decodeIfPresent([Int].self, forKey: .speechStarts) ?? []
+        let ends = try c.decodeIfPresent([Int].self, forKey: .speechEnds) ?? []
+        speechRegionsMs = Array(zip(starts, ends))
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(durationSeconds, forKey: .durationSeconds)
+        try c.encode(samplesPerSecond, forKey: .samplesPerSecond)
+        try c.encode(peaks, forKey: .peaks)
+        try c.encode(speechRegionsMs.map(\.0), forKey: .speechStarts)
+        try c.encode(speechRegionsMs.map(\.1), forKey: .speechEnds)
+    }
+
+    public static func == (lhs: WaveformData, rhs: WaveformData) -> Bool {
+        lhs.durationSeconds == rhs.durationSeconds &&
+        lhs.samplesPerSecond == rhs.samplesPerSecond &&
+        lhs.peaks == rhs.peaks &&
+        lhs.speechRegionsMs.count == rhs.speechRegionsMs.count
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(durationSeconds)
+        hasher.combine(samplesPerSecond)
+        hasher.combine(peaks.count)
+    }
+}

@@ -1,0 +1,147 @@
+name: Release package
+
+# Builds Biline.app (Apple Silicon arm64) on GitHub's macOS runner, verifies
+# binary hygiene, publishes to GitHub Releases with docs/release-notes/<tag>.md,
+# signs `latest.json` with Ed25519 + SHA-256, and deploys the showcase site &
+# direct-download mirror to Cloudflare Pages.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 版本标签，例如 v0.1.0
+        required: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  package:
+    name: Build, sign manifest and publish Biline
+    runs-on: macos-26
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      CF_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Use tag commit when it exists
+        run: |
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            git checkout -q "refs/tags/$TAG"
+          fi
+          echo "Building $(git rev-parse --short HEAD) for $TAG"
+          test -f "docs/release-notes/$TAG.md" || { echo "Missing docs/release-notes/$TAG.md" >&2; exit 1; }
+
+      - name: Build release package (Apple Silicon)
+        env:
+          BILINE_UPDATE_BASE_URL: ${{ vars.BILINE_UPDATE_BASE_URL }}
+          BILINE_UPDATE_PUBLIC_KEY: ${{ vars.BILINE_UPDATE_PUBLIC_KEY }}
+        run: bash scripts/build-app.sh --adhoc --zip
+
+      - name: Verify bundle & binary hygiene
+        run: |
+          APP="Biline.app"
+          BIN="$APP/Contents/MacOS/Biline"
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")"
+          echo "Version: $VERSION"
+          if [[ "$VERSION" != "${TAG#v}" ]]; then
+            echo "Info.plist says $VERSION but tag is $TAG: installed copies would refuse this update" >&2
+            exit 1
+          fi
+          test "$(lipo -archs "$BIN")" = "arm64"
+          codesign --verify --deep --strict "$APP"
+          codesign -dv "$APP" 2>&1 | tee codesign.txt
+          grep -q "Signature=adhoc" codesign.txt
+          if grep -q "Authority=" codesign.txt; then echo "Signed with a personal identity" >&2; exit 1; fi
+          strings -a "$BIN" | grep -oE "/Users/[A-Za-z0-9._-]+" | sort -u > users.txt || true
+          if grep -vqx "/Users/runner" users.txt; then
+            echo "Unexpected home folder in binary" >&2
+            cat users.txt >&2
+            exit 1
+          fi
+
+      - name: Prepare archive and signed latest.json
+        env:
+          BILINE_UPDATE_PRIVATE_KEY: ${{ secrets.BILINE_UPDATE_PRIVATE_KEY }}
+          BILINE_UPDATE_PUBLIC_KEY: ${{ vars.BILINE_UPDATE_PUBLIC_KEY }}
+          BILINE_UPDATE_BASE_URL: ${{ vars.BILINE_UPDATE_BASE_URL }}
+        run: |
+          NAME="Biline-${TAG#v}.zip"
+          cp dist/Biline.zip "$NAME"
+          shasum -a 256 "$NAME" | tee "$NAME.sha256"
+          EXISTING_ARGS=()
+          if [[ -n "${BILINE_UPDATE_BASE_URL:-}" ]] && curl -fsSL "${BILINE_UPDATE_BASE_URL%/}/latest.json" -o .build/prev-latest.json 2>/dev/null; then
+            EXISTING_ARGS=(--existing-manifest .build/prev-latest.json)
+          elif curl -fsSL "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/latest.json" -o .build/prev-latest.json 2>/dev/null; then
+            EXISTING_ARGS=(--existing-manifest .build/prev-latest.json)
+          fi
+          SIGN_ARGS=()
+          if [[ -n "${BILINE_UPDATE_PUBLIC_KEY:-}" ]]; then
+            SIGN_ARGS=(--require-signature)
+          elif [[ -n "${BILINE_UPDATE_PRIVATE_KEY:-}" ]]; then
+            echo "::warning::BILINE_UPDATE_PRIVATE_KEY is set without BILINE_UPDATE_PUBLIC_KEY."
+          fi
+          swift scripts/update-tool.swift manifest \
+            --version "${TAG#v}" \
+            --zip "$NAME" \
+            --notes-file "docs/release-notes/$TAG.md" \
+            --base-url "${BILINE_UPDATE_BASE_URL:-https://biline.duyifo.com}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --output latest.json \
+            "${SIGN_ARGS[@]}" \
+            "${EXISTING_ARGS[@]}"
+          if [[ -n "${BILINE_UPDATE_PUBLIC_KEY:-}" ]]; then
+            swift scripts/update-tool.swift verify \
+              --zip "$NAME" \
+              --manifest latest.json \
+              --version "${TAG#v}" \
+              --public-key "$BILINE_UPDATE_PUBLIC_KEY"
+          fi
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          NAME="Biline-${TAG#v}.zip"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$NAME" "$NAME.sha256" latest.json --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            PRE=()
+            [[ "$TAG" == *-* ]] && PRE=(--prerelease)
+            gh release create "$TAG" "$NAME" "$NAME.sha256" latest.json \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$(git rev-parse HEAD)" \
+              --title "Biline ${TAG#v}" \
+              --notes-file "docs/release-notes/$TAG.md" \
+              "${PRE[@]}"
+          fi
+
+      - name: Deploy showcase and direct mirror to Cloudflare Pages
+        if: ${{ env.CF_PROJECT != '' }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [[ -z "${CLOUDFLARE_API_TOKEN:-}" || -z "${CLOUDFLARE_ACCOUNT_ID:-}" ]]; then
+            echo "Cloudflare secrets are not set: skipping Pages deploy."
+            exit 0
+          fi
+          NAME="Biline-${TAG#v}.zip"
+          rm -rf .build/pages-dist
+          mkdir -p .build/pages-dist
+          cp Packaging/site/index.html .build/pages-dist/index.html
+          if [[ -d Packaging/site/assets ]]; then
+            cp -R Packaging/site/assets .build/pages-dist/assets
+          fi
+          cp latest.json .build/pages-dist/latest.json
+          cp "$NAME" ".build/pages-dist/$NAME"
+          cp "$NAME" .build/pages-dist/Biline-latest.zip
+          npx --yes wrangler@4.173.1 pages deploy .build/pages-dist --project-name="$CF_PROJECT" --branch=main
