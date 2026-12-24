@@ -1302,7 +1302,7 @@
           <a class="brand" href="#">
             <img src="./assets/app-icon.png" alt="Biline icon" />
             <span>Biline · 字轨</span>
-            <span class="brand-ver" id="nav-ver">v0.1.2</span>
+            <span class="brand-ver" id="nav-ver">v0.2.0</span>
           </a>
 
           <button type="button" class="live-tc-pill" id="top-tc-pill" title="点击跳转并控制实时双语监视器">
@@ -1358,8 +1358,8 @@
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
               <path d="M12 4v11m0 0l-4.5-4.5M12 15l4.5-4.5M5 19.5h14" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
             </svg>
-            <span class="zh-only">官网直连下载（<span data-ver>v0.1.2</span>）</span>
-            <span class="en-only">Direct Download (<span data-ver>v0.1.2</span>)</span>
+            <span class="zh-only">官网直连下载（<span data-ver>v0.2.0</span>）</span>
+            <span class="en-only">Direct Download (<span data-ver>v0.2.0</span>)</span>
           </a>
           <a class="btn btn-secondary" href="https://github.com/YIFO98/Biline/releases" target="_blank" rel="noopener">
             <span>GitHub Releases</span>
@@ -1477,72 +1477,34 @@
               <div class="gloss-grid" id="gloss-list"></div>
             </div>
 
-            <!-- Dock Tab 3: Interactive Project History & Workspace Path Switcher -->
+            <!-- Dock Tab 2: Interactive Batch Pipeline & History / Recycle Bin Showcase -->
             <div class="hud-dock-pane" id="dock-pane-history">
               <div class="dock-pane-head">
                 <div>
-                  <div class="dock-pane-title"><span class="zh-only">历史工程与工作区路径管理</span><span class="en-only">Project History &amp; Workspace Storage</span></div>
-                  <div class="dock-pane-sub"><span class="zh-only">支持把工作区放在原视频同目录（Biline_Work），切换目录后自动检出旧缓存并一键移入废纸篓。</span><span class="en-only">Keep Biline_Work right alongside your source footage, with one-click Trash cleanup for old caches.</span></div>
+                  <div class="dock-pane-title"><span class="zh-only">全新「批量流水线」＋ 历史框选与两步安全「回收站」</span><span class="en-only">New Batch Pipeline + History Marquee &amp; Safe Recycle Bin</span></div>
+                  <div class="dock-pane-sub"><span class="zh-only">拖入多条横/竖屏视频自动分幅套样式、15 国与自定义语种一次边译边审、支持仅出单语译文与访达同款框选。</span><span class="en-only">Drop multiple landscape/portrait clips for auto-styled batch processing, 15+ custom languages, single-pass polish &amp; Finder-style marquee selection.</span></div>
                 </div>
-                <div class="dock-chips">
-                  <button type="button" class="dock-chip active" id="hist-mode-btn"><span class="zh-only">工作区：与原视频同目录</span><span class="en-only">Workspace: Alongside Video</span></button>
-                  <button type="button" class="dock-chip" id="hist-clean-btn"><span class="zh-only">清理旧缓存 (48 MB)</span><span class="en-only">Clean Old Cache (48 MB)</span></button>
-                </div>
-              </div>
-              <div class="hist-grid">
-                <div class="hist-card featured">
-                  <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">
-                    <div>
-                      <div style="font-size:13.5px;font-weight:700;color:#fff;">AI Anime Short Breakdown (4K Master)</div>
-                      <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-tertiary);margin-top:3px;">3840×2160 · 24fps · 20:43 · 456 句</div>
-                    </div>
-                    <span class="gloss-pack">HEVC 2.2 GB</span>
-                  </div>
-                  <div class="hist-stages">
-                    <span class="hist-stage">导入提取</span>
-                    <span class="hist-stage">语音转写</span>
-                    <span class="hist-stage">对齐断句</span>
-                    <span class="hist-stage">双语翻译</span>
-                    <span class="hist-stage">校对烧录</span>
-                  </div>
-                  <div class="hist-actions">
-                    <button type="button" class="dock-chip active js-open-studio"><span class="zh-only">进入工作台</span><span class="en-only">Open Studio</span></button>
-                    <button type="button" class="dock-chip js-hist-folder"><span class="zh-only">打开文件夹</span><span class="en-only">Open Folder</span></button>
-                  </div>
-                </div>
-                <div class="hist-card">
-                  <div style="display:flex;justify-content:space-between;gap:8px;align-items:flex-start;">
-                    <div>
-                      <div style="font-size:13.5px;font-weight:700;color:#fff;">DaVinci Resolve 调色实战 Vlog</div>
-                      <div style="font-family:var(--font-mono);font-size:11px;color:var(--text-tertiary);margin-top:3px;">1920×1080 · 30fps · 12:15 · 248 句</div>
-                    </div>
-                    <span class="gloss-pack">ProRes 422 LT</span>
-                  </div>
-                  <div class="hist-stages">
-                    <span class="hist-stage">导入提取</span>
-                    <span class="hist-stage">语音转写</span>
-                    <span class="hist-stage">对齐断句</span>
-                    <span class="hist-stage">双语翻译</span>
-                  </div>
-                  <div class="hist-actions">
-                    <button type="button" class="dock-chip js-open-studio"><span class="zh-only">进入工作台</span><span class="en-only">Open Studio</span></button>
-                    <button type="button" class="dock-chip js-hist-folder"><span class="zh-only">打开文件夹</span><span class="en-only">Open Folder</span></button>
-                  </div>
+                <div class="dock-chips" id="batch-subtabs">
+                  <button type="button" class="dock-chip active" data-bshot="./assets/batch-pipeline.webp"><span class="zh-only">批量流水线实拍</span><span class="en-only">Batch Pipeline</span></button>
+                  <button type="button" class="dock-chip" data-bshot="./assets/history-recycle.webp"><span class="zh-only">历史与安全回收站</span><span class="en-only">History &amp; Trash</span></button>
                 </div>
               </div>
-              <div class="dock-toast" id="hist-toast"></div>
+              <div class="settings-shot-wrap" id="batch-shot-box">
+                <img src="./assets/batch-pipeline.webp" id="batch-shot-img" alt="Biline v0.2.0 Batch Pipeline Screenshot" />
+              </div>
             </div>
 
             <!-- Dock Tab 4: Interactive Settings Center Showcase -->
             <div class="hud-dock-pane" id="dock-pane-settings">
               <div class="dock-pane-head">
                 <div>
-                  <div class="dock-pane-title"><span class="zh-only">「快速开始」独立整页设置中心</span><span class="en-only">Quick-Start Standalone Settings Center</span></div>
-                  <div class="dock-pane-sub"><span class="zh-only">30 秒依次填好 ① API 密钥 → ② 工作区与默认导出路径 → ③ 默认模型，并开放第三方兼容接口。</span><span class="en-only">3-step onboarding: ① API Keys → ② Workspace &amp; Export Paths → ③ Default Models.</span></div>
+                  <div class="dock-pane-title"><span class="zh-only">「快速开始」独立整页设置中心 ＋ 远端安全更新</span><span class="en-only">Quick-Start Standalone Settings Center &amp; Remote Updates</span></div>
+                  <div class="dock-pane-sub"><span class="zh-only">30 秒填好 API 密钥、工作区与回收站路径、本地 Whisper 一键下模型，以及 Ed25519 验签无打扰更新。</span><span class="en-only">3-step setup, custom Trash path, one-click local Whisper downloads &amp; Ed25519 remote updates.</span></div>
                 </div>
                 <div class="dock-chips" id="settings-subtabs">
                   <button type="button" class="dock-chip active" data-sshot="./assets/settings-api.webp"><span class="zh-only">快速开始（API + 路径）</span><span class="en-only">Quick Start (API &amp; Paths)</span></button>
-                  <button type="button" class="dock-chip" data-sshot="./assets/settings-tools.webp"><span class="zh-only">外观与本机工具链</span><span class="en-only">Theme &amp; Toolchain</span></button>
+                  <button type="button" class="dock-chip" data-sshot="./assets/settings-tools.webp"><span class="zh-only">工具链与 Whisper</span><span class="en-only">Toolchain &amp; Whisper</span></button>
+                  <button type="button" class="dock-chip" data-sshot="./assets/settings-updates.webp"><span class="zh-only">软件更新 v0.2.0</span><span class="en-only">Updates v0.2.0</span></button>
                 </div>
               </div>
               <div class="settings-shot-wrap" id="settings-shot-box">
@@ -1550,18 +1512,18 @@
               </div>
             </div>
 
-            <!-- Unified Interactive Bottom Dock Bar -->
+            <!-- Unified Interactive Bottom Dock Bar (Matches Real v0.2.0 4-Tab Order) -->
             <div class="hud-dock-bar" role="tablist" aria-label="Biline App Sections">
               <div class="hud-dock-track">
                 <button type="button" class="hud-dock-pill active" data-dock="studio" role="tab" aria-selected="true">
                   <span class="zh-only">工作台</span><span class="en-only">Studio</span>
                 </button>
+                <button type="button" class="hud-dock-pill" data-dock="history" role="tab" aria-selected="false">
+                  <span class="zh-only">批量与记录</span><span class="en-only">Batch &amp; History</span>
+                </button>
                 <button type="button" class="hud-dock-pill" data-dock="glossary" role="tab" aria-selected="false">
                   <span class="zh-only">术语词库</span><span class="en-only">Glossary</span>
                   <span class="hud-dock-badge">122</span>
-                </button>
-                <button type="button" class="hud-dock-pill" data-dock="history" role="tab" aria-selected="false">
-                  <span class="zh-only">历史记录</span><span class="en-only">History</span>
                 </button>
                 <button type="button" class="hud-dock-pill" data-dock="settings" role="tab" aria-selected="false">
                   <span class="zh-only">设置</span><span class="en-only">Settings</span>
@@ -1571,8 +1533,8 @@
           </div>
 
           <p class="stage-caption" id="stage-caption">
-            <span class="zh-only">可直接拖动「X 偏移」滑杆体验实时对轴，也可点击底部「工作台 / 术语词库 / 历史记录 / 设置」真实切换四大模块。</span>
-            <span class="en-only">Drag X Offset to test live alignment, or click Studio / Glossary / History / Settings in the bottom dock to explore every module.</span>
+            <span class="zh-only">可直接拖动「X 偏移」滑杆体验实时对轴，也可点击底部「工作台 / 批量与记录 / 术语词库 / 设置」真实切换四大模块。</span>
+            <span class="en-only">Drag X Offset to test live alignment, or click Studio / Batch &amp; History / Glossary / Settings in the bottom dock to explore every module.</span>
           </p>
         </div>
       </section>
@@ -1587,39 +1549,39 @@
 
         <div class="grid-3">
           <article class="frosted-card feature-card reveal">
-            <span class="card-num">01 · ONE WORKFLOW</span>
-            <h3><span class="zh-only">一条工作流打通，告别繁琐强制对齐</span><span class="en-only">One Seamless Flow, Zero Forced-Align Hassle</span></h3>
-            <p><span class="zh-only">拖入视频后，语音转写自动按停顿切块与本机声纹对轴，紧接着直通翻译与可选智能审校——全程<strong>不破坏原始时间轴</strong>，小白不用在三四个软件之间来回导 SRT。</span><span class="en-only">Drop a video and go straight from word-timed transcription to translation and optional polish — keeping every original timecode locked without juggling multiple apps.</span></p>
+            <span class="card-num">01 · BATCH + STUDIO</span>
+            <h3><span class="zh-only">单条精修 ＋ 多视频批量流水线一条龙</span><span class="en-only">Studio Polish + Multi-Video Batch Pipeline</span></h3>
+            <p><span class="zh-only">单条拖入直进达芬奇式工作台；拖入 2 条及以上自动编组进<strong>批量流水线</strong>——智能分幅自动套横/竖屏样式、逐项小票式费用预估与实时阶段步骤条，跑完访达直选 `.mp4` 成片。</span><span class="en-only">Drop one clip for Studio or 2+ clips for the Batch Pipeline with smart aspect-ratio styling, itemized cost receipts, live stage progress, and instant Finder reveal.</span></p>
           </article>
 
           <article class="frosted-card feature-card reveal">
-            <span class="card-num">02 · API FIRST</span>
-            <h3><span class="zh-only">强烈推荐自带 API，盘活 OpenAI / Gemini 额度</span><span class="en-only">API-First BYOK: Use Your Own Credits Directly</span></h3>
-            <p><span class="zh-only">天生为手头已有 OpenAI 或 Gemini API 额度的创作者打造：直连官方按量实付、零订阅抽成、自动免费探测最新模型（$0.00）；同时开放 Base URL，无缝接入 DeepSeek、OpenRouter 或本机 Ollama。</span><span class="en-only">Designed for creators who already hold OpenAI or Gemini API credits: zero markup, $0.00 model auto-discovery, plus an open Base URL for DeepSeek, OpenRouter, or local Ollama.</span></p>
+            <span class="card-num">02 · 15+ LANGUAGES &amp; BYOK</span>
+            <h3><span class="zh-only">15 国与自定义任意语种，盘活自有 API 额度</span><span class="en-only">15+ &amp; Custom Languages, BYOK First</span></h3>
+            <p><span class="zh-only">自由选择「原片语言」与「翻译成」，支持合并双语或仅出译文单轨（自带中字片源可直接只烧英文不压原字）；直连 OpenAI / Gemini 按量实付，也内置本地 Whisper 一键下模型（$0 离线）。</span><span class="en-only">Translate between 15+ or any custom language, toggle bilingual or single-track output, bring your own OpenAI/Gemini/compatible keys, or download local Whisper models ($0 offline).</span></p>
           </article>
 
           <article class="frosted-card feature-card reveal">
-            <span class="card-num">03 · HUMAN POLISH</span>
-            <h3><span class="zh-only">边译边审更人性化，严格单行锁时间轴</span><span class="en-only">Contextual Polish &amp; Single-Line Guard</span></h3>
-            <p><span class="zh-only">翻译过程中可自由勾选「边译边审 / 快速直译 / 仅审校已译」：结合上下文把生硬倒装理顺成地道中文，按真实画幅压进单行安全宽，且 100% 锁死原句入出点。</span><span class="en-only">Choose Translate + Polish, Fast Literal, or Polish-Only: smooths awkward phrasing across surrounding cues into crisp single lines without shifting timecodes.</span></p>
+            <span class="card-num">03 · HUMAN POLISH &amp; PUNCTUATION</span>
+            <h3><span class="zh-only">一次「边译边审」＋ 广电级字幕标点净化</span><span class="en-only">Single-Pass Polish &amp; Punctuation Cleanup</span></h3>
+            <p><span class="zh-only">一次 AI 调用同时修原文听写错字并译成地道单行字幕（绝不重复扣费），100% 锁死时间轴；新增非破坏性「去句号逗号 / 全去标点」，智能保护 <code>?!</code>、小数点与品牌名。</span><span class="en-only">Fix ASR typos and translate in a single AI call with locked timecodes, plus non-destructive broadcast punctuation cleanup preserving decimals, brands, and <code>?!</code>.</span></p>
           </article>
 
           <article class="frosted-card feature-card reveal">
-            <span class="card-num">04 · ALL MAC FONTS</span>
-            <h3><span class="zh-only">全本机字体、自建预设与五处像素同步</span><span class="en-only">All Installed Mac Fonts &amp; Reusable Presets</span></h3>
-            <p><span class="zh-only">自动识别 Mac 已安装的全部字体，字号、字重、颜色、描边、投影、底板、水平对齐与 X 偏移高自由度可调，五处渲染误差 0 px；调好一键「存为预设」本机持久化，跨工程复用。</span><span class="en-only">Automatically lists every font installed on your Mac with full control over size, weight, color, outline, backdrop, and 5-way 0 px alignment — save any look as a reusable preset.</span></p>
+            <span class="card-num">04 · OPTICAL GLASS &amp; FONTS</span>
+            <h3><span class="zh-only">全本机字体、光学玻璃滑块与五处像素同步</span><span class="en-only">All Mac Fonts, Optical Glass &amp; 5-Way Parity</span></h3>
+            <p><span class="zh-only">自动识别 Mac 全部字体，可拖拽透明光学玻璃滑块调节水平对齐、双语上下顺序与标点，五处渲染误差 0 px；支持一键存为或原地更新预设，跨工程与批量通用。</span><span class="en-only">Every installed Mac font, draggable optical-glass sliders for alignment, track order &amp; punctuation, 0 px parity across 5 outputs, and reusable presets.</span></p>
           </article>
 
           <article class="frosted-card feature-card reveal">
-            <span class="card-num">05 · MULTI-GLOSSARY</span>
-            <h3><span class="zh-only">默认联合全部词库，也支持多词库自由勾选</span><span class="en-only">All-Packs Default &amp; Multi-Glossary Mixing</span></h3>
-            <p><span class="zh-only">内置 122 条影视与 AI 开源基础术语，默认自动调用你的全部词库参与语音转写与双语翻译，也支持在顶栏与任务面板中同时勾选多个专题词库联合参考。</span><span class="en-only">Ships with 122 film &amp; AI terms; references all your glossaries by default or lets you check any combination of specialized packs together for both ASR and translation.</span></p>
+            <span class="card-num">05 · SAFE RECYCLE BIN &amp; MARQUEE</span>
+            <h3><span class="zh-only">两步安全「回收站」、空白框选与鼠标侧键返回</span><span class="en-only">Two-Step Recycle Bin, Marquee &amp; Mouse Back</span></h3>
+            <p><span class="zh-only">历史与批量删除、烧完替换原片均先无损进可自选目录的内置「回收站」随时还原；历史记录支持访达同款左键拖拽框选、空白处点取消、鼠标侧键与 <code>⌘[</code> 极速回退。</span><span class="en-only">Non-destructive built-in Recycle Bin with custom folder &amp; one-click restore, Finder-style marquee box selection, instant blank-click deselect, and mouse back/forward navigation.</span></p>
           </article>
 
           <article class="frosted-card feature-card reveal">
-            <span class="card-num">06 · PRO DELIVERY</span>
-            <h3><span class="zh-only">多格式硬件烧录直进达芬奇，零残留清缓存</span><span class="en-only">Multi-Format Hardware Burn &amp; Clean Cache</span></h3>
-            <p><span class="zh-only">Apple Silicon 原生 VideoToolbox 支持 H.264 MP4、HEVC 4K MP4 与 ProRes 422 LT MOV 直进达芬奇；开跑前并排预估耗时与费用，独立设置页支持一键安全清理临时缓存（永不误删原片）。</span><span class="en-only">Hardware H.264, HEVC, and ProRes 422 LT MOV for DaVinci Resolve, side-by-side ETA &amp; cost previews, and Trash-safe cache cleanup that never touches source footage.</span></p>
+            <span class="card-num">06 · PRO DELIVERY &amp; QUIET UPDATES</span>
+            <h3><span class="zh-only">硬件烧录直进达芬奇 ＋ 无打扰右上角更新</span><span class="en-only">Resolve-Ready Burn-In &amp; Non-Intrusive Updates</span></h3>
+            <p><span class="zh-only">VideoToolbox 支持 H.264、4K HEVC 与 ProRes 422 LT MOV 直进达芬奇；发现新版时右上角柔和提示「可更新」，点击看完整日志并支持后台下载、Ed25519 验签重启升级。</span><span class="en-only">Hardware H.264, 4K HEVC &amp; ProRes 422 LT MOV for Resolve, plus a calm top-right update pill with full changelog modal and background Ed25519-verified self-updating.</span></p>
           </article>
         </div>
 
@@ -1719,12 +1681,12 @@
 
         <div class="grid-2">
           <div class="frosted-card feature-card reveal">
-            <h3><span class="zh-only">应用内一键检查与安全升级</span><span class="en-only">One-Click In-App Check &amp; Upgrade</span></h3>
-            <p><span class="zh-only">点击菜单栏 <code>Biline &gt; 检查更新…</code> 或底部「设置 → 更新与关于」，优先直连官网拉取清单（失败自动回退 GitHub Releases），校验 Ed25519 签名、字节数、SHA-256、Bundle ID 与代码签名后，将旧版安全移入废纸篓并替换重启。</span><span class="en-only">Choose <code>Biline &gt; Check for Updates…</code> or Settings. Verifies Ed25519 signature, exact size, SHA-256, Bundle ID, and codesign before safely moving the old bundle to Trash.</span></p>
+            <h3><span class="zh-only">无打扰右上角更新提示 ＋ 后台安全升级</span><span class="en-only">Non-Intrusive Update Pill &amp; Background Upgrade</span></h3>
+            <p><span class="zh-only">开启自动检查后，发现新版不会弹窗打断剪辑，只在主界面右上角柔和显示 <code>✨ vX.Y.Z 可更新</code>；点击即可阅读完整更新日志并选「<strong>后台下载并更新</strong>」（也可随时通过 <code>Biline &gt; 检查更新…</code> 或「设置 → 更新与关于」检查）。经 Ed25519 + SHA-256 双重验签后将旧版安全移入废纸篓并平滑重启。</span><span class="en-only">Background checks surface a subtle top-right <code>✨ Update</code> pill without interrupting your edit. Click to view full release notes and download in the background with Ed25519 + SHA-256 verification and Trash-safe replacement.</span></p>
             <div class="badge-row">
               <span class="badge">Ed25519</span>
               <span class="badge">SHA-256</span>
-              <span class="badge">HTTPS Only</span>
+              <span class="badge">Background DL</span>
               <span class="badge">Trash Rollback</span>
             </div>
           </div>
@@ -2068,31 +2030,19 @@
       glossSearch.addEventListener('input', renderGlossary);
       renderGlossary();
 
-      // Interactive History Dock Controls
-      var histModes = ['工作区：与原视频同目录', '工作区：自定义统一目录', '工作区：系统默认缓存'];
-      var histModeIdx = 0;
-      var histToast = document.getElementById('hist-toast');
-      function showHistToast(msg) {
-        histToast.textContent = msg;
-        histToast.classList.add('show');
-      }
-      document.getElementById('hist-mode-btn').addEventListener('click', function (e) {
-        histModeIdx = (histModeIdx + 1) % histModes.length;
-        e.currentTarget.textContent = histModes[histModeIdx];
-        showHistToast('✓ 已切换为「' + histModes[histModeIdx] + '」，旧目录残留缓存可一键安全移入废纸篓。');
-      });
-      document.getElementById('hist-clean-btn').addEventListener('click', function (e) {
-        e.currentTarget.textContent = '✓ 已清理 (0 B)';
-        showHistToast('✓ 已将旧目录 48 MB 临时音频缓存移入废纸篓并移除空 Biline_Work 目录，原视频与字幕完全保留。');
-      });
-      document.querySelectorAll('.js-open-studio').forEach(function (btn) {
-        btn.addEventListener('click', function () { setHudMode('live'); });
-      });
-      document.querySelectorAll('.js-hist-folder').forEach(function (btn) {
+      // Interactive Batch & History Sub-Tabs
+      var batchImg = document.getElementById('batch-shot-img');
+      document.querySelectorAll('#batch-subtabs .dock-chip').forEach(function (btn) {
         btn.addEventListener('click', function () {
-          showHistToast('📁 软件内点击可直接用访达定位原片与 Biline_Work 工作区目录。');
+          var src = btn.getAttribute('data-bshot');
+          if (src && batchImg) batchImg.src = src;
+          document.querySelectorAll('#batch-subtabs .dock-chip').forEach(function (b) { b.classList.toggle('active', b === btn); });
         });
       });
+      var batchShotBox = document.getElementById('batch-shot-box');
+      if (batchShotBox && batchImg) {
+        batchShotBox.addEventListener('click', function () { openLightbox(batchImg.src); });
+      }
 
       // Interactive Settings Dock Sub-Tabs
       var settingsImg = document.getElementById('settings-shot-img');
@@ -2128,6 +2078,8 @@
       document.getElementById('hud-zoom-btn').addEventListener('click', function () {
         if (activeDock === 'settings') {
           openLightbox(settingsImg.src);
+        } else if (activeDock === 'history' && batchImg) {
+          openLightbox(batchImg.src);
         } else {
           openLightbox(activeMode === 'light' ? './assets/hero-light.webp' : './assets/hero-dark.webp');
         }

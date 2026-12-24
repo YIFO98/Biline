@@ -82,6 +82,12 @@ public final class SQLiteStore: @unchecked Sendable {
             json TEXT NOT NULL
         );
 
+        CREATE TABLE IF NOT EXISTS trash_items (
+            id TEXT PRIMARY KEY,
+            deleted_at REAL NOT NULL,
+            json TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS project_cues (
             project_id TEXT PRIMARY KEY,
             updated_at REAL NOT NULL,
@@ -348,6 +354,55 @@ public final class SQLiteStore: @unchecked Sendable {
             DELETE FROM project_cues;
             DELETE FROM task_jobs;
             """)
+        }
+    }
+
+    // MARK: - Biline Two-Step Trash Bin Persistence
+
+    public func saveTrashItem(_ item: BilineTrashItem) throws {
+        let json = try encodeJSON(item)
+        try serialized {
+            let sql = "INSERT OR REPLACE INTO trash_items (id, deleted_at, json) VALUES (?, ?, ?)"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, item.id.uuidString)
+            sqlite3_bind_double(stmt, 2, item.deletedAt.timeIntervalSince1970)
+            bindText(stmt, 3, json)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    public func loadTrashItems() -> [BilineTrashItem] {
+        queue.sync {
+            let sql = "SELECT json FROM trash_items ORDER BY deleted_at DESC"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var out: [BilineTrashItem] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let ptr = sqlite3_column_text(stmt, 0),
+                   let item = try? decodeJSON(String(cString: ptr), as: BilineTrashItem.self) {
+                    out.append(item)
+                }
+            }
+            return out
+        }
+    }
+
+    public func deleteTrashItem(id: UUID) throws {
+        try serialized {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM trash_items WHERE id = ?", -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            bindText(stmt, 1, id.uuidString)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+        }
+    }
+
+    public func deleteAllTrashItems() throws {
+        try serialized {
+            try execute("DELETE FROM trash_items;")
         }
     }
 

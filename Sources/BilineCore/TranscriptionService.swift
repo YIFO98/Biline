@@ -412,9 +412,8 @@ public enum TranscriptionService {
             throw TranslationError.httpFailure(statusCode: 0, chunkIndex: chunkIndex, detail: "无效的 Gemini 模型 ID")
         }
 
-        let glossaryHint = glossary.prefix(40).map { g in
-            g.notes.isEmpty ? g.sourceTerm : "\(g.sourceTerm) (\(g.notes))"
-        }.joined(separator: ", ")
+        let prioritizedTerms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: language, limit: 40)
+        let glossaryHint = prioritizedTerms.joined(separator: ", ")
 
         let langInstruction: String
         if language.isEmpty || language == "auto" {
@@ -625,10 +624,12 @@ public enum TranscriptionService {
         )
 
         let gHash = TranslationPipeline.glossaryFingerprint(glossary)
-        let glossaryKeywords = glossary
-            .prefix(16)
-            .map { $0.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
+        let glossaryKeywords = prioritizedGlossaryTerms(
+            for: videoTitle,
+            glossary: glossary,
+            language: language,
+            limit: 16
+        )
 
         // Check once if local Metal whisper-cli is ready for $0 millisecond anchor alignment
         let localCLI = settings.whisperCLIPath == "__disabled__" || isWhisper1 ? nil
@@ -734,7 +735,11 @@ public enum TranscriptionService {
                 let shiftedWords = shiftWords(cached.words, byOffsetMs: chunk.offsetMs)
                 allWords.append(contentsOf: shiftedWords)
                 if !shiftedWords.isEmpty {
-                    let built = SegmentationAndQC.segmentWordsIntoCues(words: shiftedWords, maxSourceChars: preset.maxSourceCharsPerLine)
+                    let built = SegmentationAndQC.segmentWordsIntoCues(
+                        words: shiftedWords,
+                        maxSourceChars: preset.maxSourceCharsPerLine,
+                        maxChineseChars: preset.maxChineseCharsPerLine
+                    )
                     allCues.append(contentsOf: built)
                 } else {
                     allCues.append(contentsOf: shiftCues(cached.cues, byOffsetMs: chunk.offsetMs))
@@ -787,7 +792,8 @@ public enum TranscriptionService {
                 if !finalChunkWords.isEmpty {
                     finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
                         words: finalChunkWords,
-                        maxSourceChars: preset.maxSourceCharsPerLine
+                        maxSourceChars: preset.maxSourceCharsPerLine,
+                        maxChineseChars: preset.maxChineseCharsPerLine
                     )
                 } else if !finalChunkCues.isEmpty {
                     finalChunkCues = SegmentationAndQC.splitAllOverlongCues(finalChunkCues, preset: preset)
@@ -830,7 +836,8 @@ public enum TranscriptionService {
                     )
                     finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
                         words: finalChunkWords,
-                        maxSourceChars: preset.maxSourceCharsPerLine
+                        maxSourceChars: preset.maxSourceCharsPerLine,
+                        maxChineseChars: preset.maxChineseCharsPerLine
                     )
                 } else {
                     usedEnergyIslands = true
@@ -839,7 +846,8 @@ public enum TranscriptionService {
                         energyBins: chunkEnergyBins,
                         binMs: energyBinMs,
                         chunkDurationMs: chunkDurMs,
-                        maxSourceChars: preset.maxSourceCharsPerLine
+                        maxSourceChars: preset.maxSourceCharsPerLine,
+                        maxChineseChars: preset.maxChineseCharsPerLine
                     )
                     finalChunkWords = aligned.words
                     finalChunkCues = aligned.cues
@@ -867,7 +875,8 @@ public enum TranscriptionService {
                         finalChunkWords = ForcedAligner.boundedWords(fallbackWords, durationMs: chunkDurMs)
                         finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
                             words: finalChunkWords,
-                            maxSourceChars: preset.maxSourceCharsPerLine
+                            maxSourceChars: preset.maxSourceCharsPerLine,
+                            maxChineseChars: preset.maxChineseCharsPerLine
                         )
                     }
                 }
@@ -1210,6 +1219,9 @@ public enum TranscriptionService {
                     "-of", outBase,
                     "-l", language.isEmpty ? "auto" : language,
                 ]
+                if language.lowercased().hasPrefix("zh") {
+                    args.append(contentsOf: ["--prompt", "以下是普通话简体中文字幕，请使用标准简体中文。"])
+                }
                 if let dtwPreset = detectWhisperDTWPreset(modelURL: modelURL) {
                     args.append(contentsOf: ["-dtw", dtwPreset])
                 }
@@ -1843,7 +1855,128 @@ public enum TranscriptionService {
         return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func buildWhisperPromptHint(
+    /// Prioritizes glossary & title terms so large 180+ term glossaries never drop domain terms (like `抖加` / `DOU+`)
+    /// past OpenAI/Gemini prompt caps. Matches against `videoTitle` and hashtags first, then CJK/user-pack terms.
+    public static func prioritizedGlossaryTerms(
+        for videoTitle: String,
+        glossary: [GlossaryEntry],
+        language: String = "auto",
+        limit: Int = 35
+    ) -> [String] {
+        guard limit > 0 else { return [] }
+        let shortLang = String(language.prefix(2)).lowercased()
+        let isZh = (shortLang == "zh")
+        let lowerTitle = videoTitle.lowercased()
+
+        // Extract crisp hashtag & brand tokens directly from videoTitle (e.g. `#抖加小助手`, `DOU+`, `抖+`)
+        var titleHints: [String] = []
+        if !videoTitle.isEmpty {
+            let cleanedTitle = videoTitle
+                .replacingOccurrences(of: "展开", with: "")
+                .replacingOccurrences(of: "　", with: " ")
+            // Extract `#hashtag` tokens
+            for piece in cleanedTitle.split(whereSeparator: { $0.isWhitespace }) {
+                let s = String(piece)
+                if s.hasPrefix("#") {
+                    let tag = s.dropFirst().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespaces))
+                    if tag.count >= 2 && tag.count <= 14 {
+                        titleHints.append(tag)
+                    }
+                }
+            }
+            // Extract ASCII/mixed brand tokens with `+` or uppercase letters (e.g. DOU+, 抖+, Kling, CapCut)
+            if let regex = try? NSRegularExpression(pattern: "([\\p{Han}]{1,4}\\+|[A-Za-z][A-Za-z0-9\\+\\.-]{1,16})") {
+                let ns = cleanedTitle as NSString
+                for m in regex.matches(in: cleanedTitle, range: NSRange(location: 0, length: ns.length)) {
+                    let tok = ns.substring(with: m.range)
+                    if tok.count >= 2 { titleHints.append(tok) }
+                }
+            }
+        }
+
+        // Score glossary entries: title-overlapping entries jump straight to #1!
+        let scored: [(entry: GlossaryEntry, score: Int, idx: Int)] = glossary.enumerated().map { idx, g in
+            let src = g.sourceTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            let tgt = g.targetTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+            var score = 0
+            if !lowerTitle.isEmpty {
+                let srcLow = src.lowercased()
+                let tgtLow = tgt.lowercased()
+                if !srcLow.isEmpty && lowerTitle.contains(srcLow) { score += 120 }
+                if !tgtLow.isEmpty && lowerTitle.contains(tgtLow) { score += 120 }
+                // Cross-alias boost (e.g. title has "DOU+" or "抖+" and glossary has "抖加" or "DOU+")
+                if (lowerTitle.contains("dou+") || lowerTitle.contains("dou") || lowerTitle.contains("抖+") || lowerTitle.contains("抖＋") || lowerTitle.contains("抖加"))
+                    && (srcLow.contains("dou") || srcLow.contains("抖") || tgtLow.contains("dou") || tgtLow.contains("抖")) {
+                    score += 110
+                }
+                if !g.notes.isEmpty && !lowerTitle.isEmpty {
+                    let nLow = g.notes.lowercased()
+                    if titleHints.contains(where: { nLow.contains($0.lowercased()) }) {
+                        score += 60
+                    }
+                }
+            }
+            if isZh {
+                if SubtitleCodec.containsCJK(src) || SubtitleCodec.containsCJK(tgt) {
+                    score += 30
+                }
+                if g.packId != GlossaryPack.defaultPack.id || g.scope == .project {
+                    score += 20
+                }
+            } else if g.scope == .project {
+                score += 25
+            }
+            return (g, score, idx)
+        }
+        .sorted { a, b in
+            if a.score != b.score { return a.score > b.score }
+            return a.idx < b.idx
+        }
+
+        var result: [String] = []
+        var seen: Set<String> = []
+        func appendUnique(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            let key = clean.lowercased()
+            guard !seen.contains(key) else { return }
+            seen.insert(key)
+            result.append(clean)
+        }
+
+        // First: high-relevance glossary matches (score >= 60)
+        for item in scored where item.score >= 60 {
+            if isZh {
+                appendUnique(item.entry.targetTerm)
+                appendUnique(item.entry.sourceTerm)
+            } else {
+                appendUnique(item.entry.sourceTerm)
+            }
+            if result.count >= limit { return Array(result.prefix(limit)) }
+        }
+
+        // Second: title-extracted hashtag/brand terms (critical even when a creator hasn't added a term to glossary yet!)
+        if isZh {
+            for hint in titleHints {
+                appendUnique(hint)
+                if result.count >= limit { return Array(result.prefix(limit)) }
+            }
+        }
+
+        // Third: remaining glossary entries in priority order
+        for item in scored where item.score < 60 {
+            if isZh {
+                appendUnique(item.entry.targetTerm)
+                appendUnique(item.entry.sourceTerm)
+            } else {
+                appendUnique(item.entry.sourceTerm)
+            }
+            if result.count >= limit { break }
+        }
+        return Array(result.prefix(limit))
+    }
+
+    public static func buildWhisperPromptHint(
         videoTitle: String,
         glossary: [GlossaryEntry],
         language: String = "auto",
@@ -1853,9 +1986,40 @@ public enum TranscriptionService {
         let shortLang = String(language.prefix(2)).lowercased()
         let isGPTTranscribe = modelId.lowercased().contains("gpt-")
 
+        // Explicit Chinese transcription (e.g. 中文直出 / Douyin / Mandarin):
+        // ALWAYS include Simplified Chinese instruction + video title + prioritized glossary terms on ALL chunks including Chunk #0!
+        // Short clips (<60s) only have Chunk #0; suppressing title/glossary there caused homophone errors like 抖加 -> 偷偷加 / 豆家.
+        if shortLang == "zh" {
+            let cleanTitle = videoTitle
+                .replacingOccurrences(of: "展开", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let terms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: "zh", limit: 32)
+            if isGPTTranscribe {
+                var parts: [String] = [
+                    "请使用简体中文逐字准确转写全部口播内容，保留准确中文标点与专有名词，避免同音错别字。"
+                ]
+                if !cleanTitle.isEmpty {
+                    parts.append("视频标题：\(String(cleanTitle.prefix(120)))。")
+                }
+                if !terms.isEmpty {
+                    parts.append("重点术语与准确写法（请优先采用）：\(terms.joined(separator: "、"))。")
+                }
+                return String(parts.joined(separator: " ").prefix(640))
+            } else {
+                var parts: [String] = ["以下是普通话简体中文字幕，请使用标准简体中文和自然标点。"]
+                if !cleanTitle.isEmpty {
+                    parts.append(String(cleanTitle.prefix(100)))
+                }
+                if !terms.isEmpty {
+                    parts.append(terms.joined(separator: "，"))
+                }
+                return String(parts.joined(separator: " ").prefix(420))
+            }
+        }
+
         if isGPTTranscribe {
             // gpt-transcribe / gpt-4o-transcribe treat `prompt` as an explicit transcription instruction rather than Whisper token continuation.
-            if isOpeningChunk && (language.isEmpty || language == "auto" || ["ja", "zh", "ko"].contains(shortLang)) {
+            if isOpeningChunk && (language.isEmpty || language == "auto" || ["ja", "ko"].contains(shortLang)) {
                 return "Transcribe every spoken line verbatim in its original spoken language (such as Japanese, English, Chinese, or Korean), even quiet voices over music or sound effects. Never skip or translate non-English speech."
             }
             var parts: [String] = [
@@ -1864,29 +2028,29 @@ public enum TranscriptionService {
             if !videoTitle.isEmpty && !isOpeningChunk {
                 parts.append("Title: \(videoTitle).")
             }
-            let terms = glossary.prefix(28).map(\.sourceTerm).filter { !$0.isEmpty }
+            let terms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: language, limit: 28)
             if !terms.isEmpty {
                 parts.append("Spell terms accurately: \(terms.joined(separator: ", ")).")
             }
             return String(parts.joined(separator: " ").prefix(640))
         }
 
-        // Classic Whisper (`whisper-1` / `whisper-cli`): never inject English prompt bias on CJK or auto-detected opening hooks
-        if ["ja", "zh", "ko"].contains(shortLang) {
+        // Classic Whisper (`whisper-1` / `whisper-cli`): never inject English prompt bias on Japanese/Korean or auto-detected opening hooks
+        if ["ja", "ko"].contains(shortLang) {
             return ""
         }
         if language.isEmpty || language == "auto" {
             if isOpeningChunk {
                 return ""
             }
-            let terms = glossary.prefix(25).map(\.sourceTerm).filter { !$0.isEmpty }
+            let terms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: language, limit: 25)
             return String(terms.joined(separator: ", ").prefix(360))
         }
         var parts: [String] = []
         if !videoTitle.isEmpty && !isOpeningChunk {
             parts.append(videoTitle)
         }
-        let terms = glossary.prefix(35).map(\.sourceTerm).filter { !$0.isEmpty }
+        let terms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: language, limit: 35)
         if !terms.isEmpty {
             parts.append(terms.joined(separator: ", "))
         }
@@ -2114,6 +2278,7 @@ public enum TranscriptionService {
                 cliPath: cli,
                 modelURL: modelURL,
                 wavURL: wavURL,
+                videoTitle: videoURL.deletingPathExtension().lastPathComponent,
                 language: language,
                 glossary: glossary,
                 preset: preset,
@@ -2132,6 +2297,15 @@ public enum TranscriptionService {
                 onProgress: onProgress
             )
         }
+        if settings.autoConvertTraditionalToSimplified && SimplifiedChineseConverter.isPredominantlyChinese(res.cues) {
+            let conv = SimplifiedChineseConverter.convertASRCuesToSimplified(res.cues)
+            res.cues = conv.cues
+            res.words = res.words.map { w in
+                var wc = w
+                wc.word = SimplifiedChineseConverter.toSimplified(w.word)
+                return wc
+            }
+        }
         if offsetMs > 0 {
             res.cues = shiftCues(res.cues, byOffsetMs: offsetMs)
             res.words = shiftWords(res.words, byOffsetMs: offsetMs)
@@ -2143,6 +2317,7 @@ public enum TranscriptionService {
         cliPath: String,
         modelURL: URL,
         wavURL: URL,
+        videoTitle: String = "",
         language: String,
         glossary: [GlossaryEntry],
         preset: SubtitleStylePreset,
@@ -2159,7 +2334,7 @@ public enum TranscriptionService {
             "-of", outBase,
             "-l", language.isEmpty ? "auto" : language,
         ]
-        let promptHint = buildWhisperPromptHint(videoTitle: "", glossary: glossary, language: language, modelId: "whisper-cli", isOpeningChunk: true)
+        let promptHint = buildWhisperPromptHint(videoTitle: videoTitle, glossary: glossary, language: language, modelId: "whisper-cli", isOpeningChunk: true)
         if !promptHint.isEmpty {
             args.append(contentsOf: ["--prompt", promptHint])
         }
@@ -2180,7 +2355,8 @@ public enum TranscriptionService {
         let words = parseWhisperFullJSONWords(data)
         let cues = SegmentationAndQC.segmentWordsIntoCues(
             words: words,
-            maxSourceChars: preset.maxSourceCharsPerLine
+            maxSourceChars: preset.maxSourceCharsPerLine,
+            maxChineseChars: preset.maxChineseCharsPerLine
         )
         onProgress?(1.0, "完成 \(cues.count) 句离线转写")
         return TranscriptionResult(
@@ -2614,7 +2790,7 @@ public enum TranscriptionService {
                 )
                 if !recoveredWords.isEmpty {
                     let bounded = ForcedAligner.boundedWords(recoveredWords, durationMs: winDurMs)
-                    let localCues = SegmentationAndQC.segmentWordsIntoCues(words: bounded, maxSourceChars: preset.maxSourceCharsPerLine)
+                    let localCues = SegmentationAndQC.segmentWordsIntoCues(words: bounded, maxSourceChars: preset.maxSourceCharsPerLine, maxChineseChars: preset.maxChineseCharsPerLine)
                     outputCues.append(contentsOf: shiftCues(localCues, byOffsetMs: win.startMs))
                 }
                 continue
@@ -2667,7 +2843,7 @@ public enum TranscriptionService {
                         maxSourceChars: preset.maxSourceCharsPerLine
                     ).words
                 }
-                let localCues = SegmentationAndQC.segmentWordsIntoCues(words: alignedWords, maxSourceChars: preset.maxSourceCharsPerLine)
+                let localCues = SegmentationAndQC.segmentWordsIntoCues(words: alignedWords, maxSourceChars: preset.maxSourceCharsPerLine, maxChineseChars: preset.maxChineseCharsPerLine)
                 outputCues.append(contentsOf: shiftCues(localCues, byOffsetMs: win.startMs))
             } else {
                 // Preserve 1-to-1 translated cues while updating each cue's startMs/endMs from aligned tokens!
@@ -2845,7 +3021,7 @@ public enum TranscriptionService {
         }
 
         onProgress?(0.95, "正在执行单行智能断句…")
-        let cues = SegmentationAndQC.segmentWordsIntoCues(words: allWords, maxSourceChars: preset.maxSourceCharsPerLine)
+        let cues = SegmentationAndQC.segmentWordsIntoCues(words: allWords, maxSourceChars: preset.maxSourceCharsPerLine, maxChineseChars: preset.maxChineseCharsPerLine)
         onProgress?(1.0, "完成 \(cues.count) 句离线转写")
         return TranscriptionResult(
             cues: cues,

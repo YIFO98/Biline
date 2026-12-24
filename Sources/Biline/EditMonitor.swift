@@ -145,68 +145,92 @@ private struct MonitorHeader: View {
 
     var body: some View {
         GeometryReader { geo in
-            let narrow = geo.size.width < 640
+            let narrow = geo.size.width < 600
             let tiny = geo.size.width < 390
-            let full = geo.size.width >= 945
-            HStack(spacing: tiny ? 2 : 6) {
-                HStack(spacing: 5) {
-                    if geo.size.width < 770 {
-                        VStack(alignment: .leading, spacing: 0) {
-                            HStack(spacing: 3) {
-                                Text(verbatim: "\(input.width)×\(input.height)").opacity(0.82)
-                                Text(narrow && !options.sample ? (cue.map { "#\($0.index)" } ?? "空隙") : label)
-                                    .foregroundStyle(Color(hex: "#FFD377"))
-                            }
-                            if !sizes.isEmpty {
-                                Text(narrow ? sizes.replacingOccurrences(of: " px", with: "") + " px" : sizes)
-                                    .monospacedDigit()
-                            }
-                        }
-                    } else {
-                        Text(verbatim: "\(input.width)×\(input.height)").opacity(0.8)
-                        Text(label).foregroundStyle(Color(hex: "#FFD377")).fontWeight(.medium)
-                        if !sizes.isEmpty { Text(sizes).monospacedDigit() }
-                        if input.placement.offset != 0 {
-                            Text(String(format: "X %+.1f", input.placement.offset)).monospacedDigit()
-                        }
+            HStack(spacing: tiny ? 3 : 8) {
+                HStack(spacing: 6) {
+                    Text(narrow && !options.sample ? (cue.map { "#\($0.index)" } ?? "空隙") : label)
+                        .foregroundStyle(Color(hex: "#FFD377"))
+                        .fontWeight(.medium)
+                    if input.placement.offset != 0 {
+                        Text(String(format: "X %+.0f", input.placement.offset))
+                            .monospacedDigit()
+                            .opacity(0.75)
                     }
                     if let image, image.overflows || image.wasReduced {
                         let warning = image.overflows
-                        Label(warning ? "超安全区" : "已缩小",
-                              systemImage: warning ? "exclamationmark.triangle.fill" : "arrow.down.right.and.arrow.up.left")
-                            .labelStyle(.iconOnly)
-                            .foregroundStyle(Color(hex: warning ? "#FF8D83" : "#FFCE74"))
-                        if !narrow {
-                            Text(warning ? "超安全区" : "已缩小")
-                                .foregroundStyle(Color(hex: warning ? "#FF8D83" : "#FFCE74"))
+                        HStack(spacing: 3) {
+                            Image(systemName: warning ? "exclamationmark.triangle.fill" : "arrow.down.right.and.arrow.up.left")
+                            if !narrow { Text(warning ? "超安全区" : "已缩小") }
                         }
+                        .foregroundStyle(Color(hex: warning ? "#FF8D83" : "#FFCE74"))
                     }
                 }
                 .lineLimit(1).minimumScaleFactor(0.85)
-                .help("\(input.width)×\(input.height) · \(label) · \(sizes)")
+                .help("\(input.width)×\(input.height) · \(label)\(sizes.isEmpty ? "" : " · \(sizes)")")
                 Spacer(minLength: 0)
+
+                // Calm 3 Primary Monitor Controls + Overflow `⋯` Menu for Pro Zoom / Sample / Detached Float
                 HStack(spacing: 1) {
-                    ForEach([StyleZoom.picture, .captions, .actual, .double]) { zoom in
+                    ForEach([StyleZoom.picture, .captions]) { zoom in
                         Button { options.zoom = zoom } label: {
-                            Text(narrow && zoom == .captions ? "特写" : zoom.rawValue)
+                            Text(zoom == .captions ? "特写" : "适应")
                                 .fixedSize()
-                                .padding(.horizontal, tiny ? 4 : 6)
+                                .padding(.horizontal, 7)
                                 .frame(height: 21)
                                 .background(options.zoom == zoom ? Color(hex: "#94571F") : .clear,
                                             in: RoundedRectangle(cornerRadius: 4))
                         }
                         .accessibilityLabel(zoom.rawValue)
-                        .help(zoom == .captions ? "放大字幕区域，双击取景复位" : "查看倍率 · \(zoom.rawValue)")
+                        .help(zoom == .captions ? "放大字幕区域，双击复位" : "完整画面适应视口")
                     }
                 }
                 .padding(1)
                 .background(.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 5))
-                tool("样字", "text.quote", active: options.sample, text: full) { options.sample.toggle() }
-                tool("安全线", "rectangle.dashed", active: state.showSafeZone, text: full,
-                     tip: "字幕安全区参考线（仅预览辅助，不会烧录进成片）：提醒字幕避开进度条、水印与竖屏底部文案遮挡") { state.showSafeZone.toggle() }
-                tool(preview.detached ? "收回浮窗" : "弹出浮窗", "macwindow.on.rectangle",
-                     active: preview.detached, text: full) { preview.toggle(for: state) }
-                tool(full ? "影院放大 (P)" : "放大 P", "arrow.up.left.and.arrow.down.right", text: !tiny) { state.toggleCinemaPreview() }
+
+                tool("安全线", "rectangle.dashed", active: state.showSafeZone, text: !narrow,
+                     tip: "字幕安全区参考线（仅预览辅助，不会烧录进成片）") { state.showSafeZone.toggle() }
+
+                tool("放大 P", "arrow.up.left.and.arrow.down.right", text: !tiny) { state.toggleCinemaPreview() }
+
+                Menu {
+                    Section("查看倍率") {
+                        ForEach(StyleZoom.allCases) { zoom in
+                            Button {
+                                options.zoom = zoom
+                            } label: {
+                                HStack {
+                                    Text(zoom.rawValue)
+                                    if options.zoom == zoom { Image(systemName: "checkmark") }
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button {
+                        options.sample.toggle()
+                    } label: {
+                        HStack {
+                            Text("样字预览（空隙时看效果）")
+                            if options.sample { Image(systemName: "checkmark") }
+                        }
+                    }
+                    Button {
+                        preview.toggle(for: state)
+                    } label: {
+                        Label(preview.detached ? "收回独立浮窗" : "弹出独立预览浮窗", systemImage: "macwindow.on.rectangle")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle((options.zoom == .actual || options.zoom == .double || options.sample || preview.detached) ? Color(hex: "#FFCD71") : BilineTheme.cinemaText)
+                        .frame(width: 24, height: 22)
+                        .background(.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 5))
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("更多预览工具：100% / 200% 倍率、样字预览、弹出独立浮窗")
             }
             .buttonStyle(.plain)
             .font(.system(size: narrow ? 10 : 11))

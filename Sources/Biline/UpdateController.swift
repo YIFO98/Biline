@@ -79,6 +79,8 @@ final class UpdateController: ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var pendingRelease: UpdateRelease?
+    @Published var showUpdateSheet: Bool = false
+    @Published var upToDateFeedbackNonce: Int = 0
 
     private let defaults: UserDefaults
     private let bundle: Bundle
@@ -168,7 +170,7 @@ final class UpdateController: ObservableObject {
         #endif
     }
 
-    func checkNow() {
+    func checkNow(presentSheetIfAvailable: Bool = false) {
         #if BILINE_OFFLINE_TESTS
         state = .offlineDisabled
         return
@@ -179,15 +181,23 @@ final class UpdateController: ObservableObject {
         }
         switch state {
         case .downloading, .installing:
+            if presentSheetIfAvailable {
+                showUpdateSheet = true
+            }
             return
         default:
             break
         }
         activeTask?.cancel()
         activeTask = Task { [weak self] in
-            await self?.performCheck(quiet: false)
+            await self?.performCheck(quiet: false, presentSheetIfAvailable: presentSheetIfAvailable)
         }
         #endif
+    }
+
+    func openUpdateSheet() {
+        guard pendingRelease != nil || unskippedAvailableRelease != nil || isBusy else { return }
+        showUpdateSheet = true
     }
 
     func skipCurrentRelease() {
@@ -196,6 +206,7 @@ final class UpdateController: ObservableObject {
         } else if let pendingRelease {
             skippedVersion = pendingRelease.version
         }
+        showUpdateSheet = false
     }
 
     func cancelDownload() {
@@ -209,7 +220,7 @@ final class UpdateController: ObservableObject {
         }
     }
 
-    func downloadAndInstall() {
+    func downloadAndInstall(runInBackground: Bool = false) {
         #if BILINE_OFFLINE_TESTS
         state = .offlineDisabled
         return
@@ -220,6 +231,7 @@ final class UpdateController: ObservableObject {
         }
         switch state {
         case .downloading, .installing:
+            if runInBackground { showUpdateSheet = false }
             return
         default:
             break
@@ -231,10 +243,13 @@ final class UpdateController: ObservableObject {
             targetRelease = pendingRelease
         }
         guard let release = targetRelease else {
-            checkNow()
+            checkNow(presentSheetIfAvailable: !runInBackground)
             return
         }
         pendingRelease = release
+        if runInBackground {
+            showUpdateSheet = false
+        }
         activeTask?.cancel()
         activeTask = Task { [weak self] in
             await self?.performDownloadAndInstall(release: release)
@@ -284,7 +299,7 @@ final class UpdateController: ObservableObject {
 
     // MARK: - Feed Check
 
-    private func performCheck(quiet: Bool) async {
+    private func performCheck(quiet: Bool, presentSheetIfAvailable: Bool = false) async {
         let preflightResult = UpdateFeedChecker.preflight(
             customBaseURL: customBaseURL,
             configuredBaseURL: effectiveConfiguredBaseURL,
@@ -333,10 +348,16 @@ final class UpdateController: ObservableObject {
                 lastCheckedAt = Date()
                 pendingRelease = candidate
                 state = .available(candidate)
+                if presentSheetIfAvailable {
+                    showUpdateSheet = true
+                }
             case .upToDate:
                 lastCheckedAt = Date()
                 pendingRelease = nil
                 state = quiet ? .idle : .upToDate
+                if presentSheetIfAvailable {
+                    upToDateFeedbackNonce += 1
+                }
             case .failed(let message):
                 if quiet {
                     if case .checking = state {

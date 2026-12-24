@@ -92,11 +92,15 @@ struct BilineMenuCommands: Commands {
             .keyboardShortcut(",", modifiers: .command)
 
             Button("检查更新…") {
-                UpdateController.shared.checkNow()
-                focusedState?.openSettings(tab: .updatesAndAbout)
+                UpdateController.shared.checkNow(presentSheetIfAvailable: true)
             }
         }
         CommandMenu("视图与外观") {
+            Button("返回上一页") { _ = focusedState?.navigateBack() }
+                .keyboardShortcut("[", modifiers: .command)
+            Button("前进下一页") { _ = focusedState?.navigateForward() }
+                .keyboardShortcut("]", modifiers: .command)
+            Divider()
             Button("展开或收起字幕索引") { focusedState?.toggleSubtitleIndex() }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
             Divider()
@@ -224,7 +228,7 @@ struct DaVinciHotkeyHost: NSViewRepresentable {
         func attach(to view: NSView) {
             self.hostView = view
             guard monitor == nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .otherMouseDown, .otherMouseUp]) { [weak self] event in
                 guard let self else { return event }
                 return self.handle(event)
             }
@@ -247,13 +251,49 @@ struct DaVinciHotkeyHost: NSViewRepresentable {
                 return event
             }
 
-            guard state.selectedSection == .studio || state.showCinemaPreview else { return event }
-            if event.type == .leftMouseDown {
-                state.studioFocus.click(in: hostWindow, at: event.locationInWindow, cinema: state.showCinemaPreview)
+            // Mouse side buttons (Button 4 = Back, Button 5 = Forward) work globally across every page
+            if event.type == .otherMouseDown {
+                if event.buttonNumber == 3 || event.buttonNumber == 4 {
+                    return nil
+                }
+                return event
+            }
+            if event.type == .otherMouseUp {
+                if event.buttonNumber == 3 {
+                    Task { @MainActor in _ = state.navigateBack() }
+                    return nil
+                }
+                if event.buttonNumber == 4 {
+                    Task { @MainActor in _ = state.navigateForward() }
+                    return nil
+                }
                 return event
             }
 
+            // Suppress accidental blue focus ring on topbar menus/buttons whenever user clicks or switches views
+            if event.type == .leftMouseDown {
+                WorkspaceAnchor.suppressNonTextFocusRings(in: hostWindow)
+                if state.selectedSection == .studio || state.showCinemaPreview {
+                    state.studioFocus.click(in: hostWindow, at: event.locationInWindow, cinema: state.showCinemaPreview)
+                }
+                return event
+            }
+
+            // Global Cmd+[ / Cmd+] page navigation back & forward (even outside Studio)
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.type == .keyDown && mods == .command {
+                let rawChar = event.charactersIgnoringModifiers?.lowercased() ?? ""
+                if rawChar == "[" && !StudioFocus.editing(hostWindow.firstResponder) {
+                    Task { @MainActor in _ = state.navigateBack() }
+                    return nil
+                }
+                if rawChar == "]" && !StudioFocus.editing(hostWindow.firstResponder) {
+                    Task { @MainActor in _ = state.navigateForward() }
+                    return nil
+                }
+            }
+
+            guard state.selectedSection == .studio || state.showCinemaPreview else { return event }
             switch state.studioFocus.route(in: hostWindow, key: event.keyCode, modifiers: mods,
                                             repeating: event.isARepeat) {
             case .consumed: return nil
@@ -370,6 +410,7 @@ struct DaVinciHotkeyHost: NSViewRepresentable {
 
 struct MainShellView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var updater = UpdateController.shared
     @Environment(\.openWindow) private var openWindow
     @Environment(\.colorScheme) private var colorScheme
     @State private var isGlobalDropTargeted = false
@@ -452,9 +493,7 @@ struct MainShellView: View {
                         Text("松手即可一键导入视频或字幕")
                             .font(.system(size: 18, weight: .bold))
                             .foregroundColor(.white)
-                        Text(state.isWelcomeSampleProject && !state.hasActiveRunningTask
-                             ? "支持同时拖入多条 MP4 / MOV / MKV 视频（自动为每条开启独立并发窗口）或 SRT / ASS 字幕"
-                             : "当前窗口不受干扰 · 拖入的新视频将自动在新独立窗口打开，支持多片并行转写 / 翻译 / 烧录")
+                        Text("单条视频直接进入工作台 · 同时拖入 2 条及以上自动进入「批量流水线」一条龙处理")
                             .font(.system(size: 12.5))
                             .foregroundColor(.white.opacity(0.82))
                             .multilineTextAlignment(.center)
@@ -515,6 +554,16 @@ struct MainShellView: View {
             }
             .preferredColorScheme(state.preferredSwiftUIScheme)
         }
+        .sheet(isPresented: $updater.showUpdateSheet) {
+            UpdateReleaseSheet(updater: updater) {
+                updater.showUpdateSheet = false
+                state.openSettings(tab: .updatesAndAbout)
+            }
+            .preferredColorScheme(state.preferredSwiftUIScheme)
+        }
+        .onChange(of: updater.upToDateFeedbackNonce) { _, _ in
+            state.showToast("当前已是最新版本 v\(updater.currentVersion)")
+        }
     }
 
     private func handleGlobalFileDrop(_ providers: [NSItemProvider]) -> Bool {
@@ -539,7 +588,7 @@ struct MainShellView: View {
                 }
             }
             guard !collected.isEmpty else { return }
-            await state.handleDroppedFileURLs(collected) { newProjectId in
+            await state.handleDroppedFileURLs(collected, allowAutoNewWindow: false) { newProjectId in
                 openWindow(id: "workspace", value: WorkspaceTarget(projectID: newProjectId))
             }
         }
@@ -561,129 +610,114 @@ struct MainShellView: View {
         let hasProject = state.activeProject != nil
         let hasVideo = state.activeProject?.videoPath != nil
         let hasCues = !state.cues.isEmpty
+        let isChineseDirect = state.isChineseDirectMode
         let translatedCount = state.translatedCueCount
         let untranslatedCount = state.untranslatedCueIndices.count
         let needTranscribe = hasVideo && !hasCues
-        let needTranslate = hasCues && untranslatedCount > 0
-        let allTranslated = hasCues && untranslatedCount == 0
+        let needTranslate = !isChineseDirect && hasCues && untranslatedCount > 0
+        let allTranslated = hasCues && (isChineseDirect || untranslatedCount == 0)
         let isTranscribing = state.liveTask?.phase == .running && state.liveTask?.kind == .transcribe
         let isTranslating = state.liveTask?.phase == .running && state.liveTask?.kind == .translate
         let isPolishing = state.liveTask?.phase == .running && state.liveTask?.kind == .editorial
         let isBurning = state.liveTask?.phase == .running && state.liveTask?.kind == .burn
         let polishedCount = state.polishedCueCount
 
-        return HStack(spacing: compact ? 6 : 10) {
-            // Left: Brand Mark + Active Project Title & Clean Translation Metric
-            Button {
-                state.selectedRecordsTab = .library
-                state.selectedSection = .records
-            } label: {
-                HStack(spacing: 9) {
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill(Color(hex: "#1E1D24"))
-                        .frame(width: 28, height: 28)
-                        .overlay(
-                            VStack(spacing: 2.5) {
-                                Capsule().fill(Color(hex: "#F6C95E")).frame(width: 14, height: 3)
-                                Capsule().fill(Color(hex: "#F4F2EC")).frame(width: 10, height: 2.2)
-                            }
-                        )
-                    VStack(alignment: .leading, spacing: 1.5) {
-                        Text(state.activeProject?.title ?? "Biline · 字轨")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundColor(BilineTheme.paperWhite)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(maxWidth: compact ? 182 : 222, alignment: .leading)
-                        if let p = state.activeProject {
-                            HStack(spacing: 5) {
-                                Text(verbatim: "\(p.width)×\(p.height)")
-                                    .foregroundColor(BilineTheme.textMuted)
-                                Text(String(format: "%.2f fps",p.fps))
-                                    .foregroundColor(BilineTheme.textSecondary)
-                                if hasCues {
-                                    Text("·").foregroundColor(BilineTheme.textMuted)
-                                    Text("已译 \(translatedCount)/\(state.cues.count)")
-                                        .foregroundColor(allTranslated ? BilineTheme.green : (translatedCount > 0 ? BilineTheme.warmGold : BilineTheme.textMuted))
-                                } else {
-                                    Text("· 待转写").foregroundColor(BilineTheme.textMuted)
-                                }
-                            }
-                            .font(.system(size: compact ? 9.5 : 10.5, design: .monospaced))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        }
-                    }
-                }
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help("查看或切换历史工程（也可直接拖入视频到任意区域）")
-
-            if let activeProj = state.activeProject, !state.isWelcomeSampleProject {
-                Menu {
-                    if let srcDir = state.activeProjectSourceDirectoryLabel(activeProj) {
-                        Text("所在目录：\(srcDir)")
-                    }
-                    Text("工作区模式：\(state.settings.workspaceStorageMode.title)")
-                    Divider()
-                    Button {
-                        state.revealProjectFolderSmart(activeProj)
-                    } label: {
-                        Label("在访达中打开工程文件夹", systemImage: "folder")
-                    }
-                    Button {
-                        state.revealProjectWorkspaceInFinder(activeProj)
-                    } label: {
-                        Label("打开临时缓存工作区 (Biline_Work)", systemImage: "tray.full")
-                    }
-                    Button {
-                        state.copyProjectSourcePath(activeProj)
-                    } label: {
-                        Label("复制原视频路径", systemImage: "doc.on.doc")
+        return HStack(spacing: compact ? 8 : 12) {
+            // Group 1 (Left): Brand + Calm Project Menu (Specs, Folder & Mode Switch Tucked Cleanly Inside)
+            Menu {
+                if let p = state.activeProject {
+                    Text(String(format: "规格：%d×%d · %.2f fps · %d 句", p.width, p.height, p.fps, state.cues.count))
+                    if let srcDir = state.activeProjectSourceDirectoryLabel(p) {
+                        Text("目录：\(srcDir)")
                     }
                     Divider()
-                    Menu("工作区存放位置") {
-                        ForEach(WorkspaceStorageMode.allCases) { mode in
+                    Menu("出片模式：\(p.workflowMode.label)") {
+                        ForEach(ProjectWorkflowMode.allCases) { mode in
                             Button {
-                                state.setWorkspaceStorageMode(mode)
+                                state.setWorkflowMode(mode)
                             } label: {
                                 HStack {
-                                    Text(mode.title)
-                                    if state.settings.workspaceStorageMode == mode {
-                                        Image(systemName: "checkmark")
-                                    }
+                                    Text("\(mode.label)（\(mode.summary)）")
+                                    if p.workflowMode == mode { Image(systemName: "checkmark") }
                                 }
                             }
                         }
+                    }
+                    if !state.isWelcomeSampleProject {
                         Divider()
-                        Button("选择自定义工作区文件夹…") {
-                            state.chooseCustomWorkspaceRoot()
+                        Button {
+                            state.revealProjectFolderSmart(p)
+                        } label: {
+                            Label("在访达中打开工程文件夹", systemImage: "folder")
+                        }
+                        Button {
+                            state.revealProjectWorkspaceInFinder(p)
+                        } label: {
+                            Label("打开缓存工作区 (Biline_Work)", systemImage: "tray.full")
+                        }
+                        Button {
+                            state.copyProjectSourcePath(p)
+                        } label: {
+                            Label("复制原视频路径", systemImage: "doc.on.doc")
                         }
                     }
-                    Button {
-                        state.openSettings(tab: .apiAndModels)
-                    } label: {
-                        Label("前往工作区与路径设置…", systemImage: "gearshape")
-                    }
-                } label: {
-                    Image(systemName: "folder")
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(BilineTheme.textSecondary)
-                        .frame(width: 26, height: 26)
-                        .background(BilineTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+                    Divider()
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .focusEffectDisabled()
-                .help("打开工程所在访达文件夹，或设置工作区存放路径（支持与原视频同目录）")
+                Button {
+                    state.selectedRecordsTab = .library
+                    state.selectedSection = .records
+                } label: {
+                    Label("查看全部历史工程…", systemImage: "clock.arrow.circlepath")
+                }
+                Button {
+                    state.selectedRecordsTab = .batch
+                    state.selectedSection = .records
+                } label: {
+                    Label("打开批量流水线…", systemImage: "square.stack.3d.up")
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    RoundedRectangle(cornerRadius: 7)
+                        .fill(Color(hex: "#1E1D24"))
+                        .frame(width: 26, height: 26)
+                        .overlay(
+                            VStack(spacing: 2.5) {
+                                Capsule().fill(Color(hex: "#F6C95E")).frame(width: 13, height: 2.8)
+                                Capsule().fill(Color(hex: "#F4F2EC")).frame(width: 9, height: 2.0)
+                            }
+                        )
+                    Text(state.activeProject?.title ?? "Biline · 字轨")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: compact ? 160 : 210, alignment: .leading)
+                    if let p = state.activeProject {
+                        Text(isChineseDirect ? "中文直出" : (hasCues ? "\(translatedCount)/\(state.cues.count)" : "待转写"))
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundColor(isChineseDirect ? BilineTheme.teal : (allTranslated ? BilineTheme.green : BilineTheme.textMuted))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((isChineseDirect ? BilineTheme.teal : BilineTheme.textMuted).opacity(0.12))
+                            .clipShape(Capsule())
+                            .help(String(format: "%d×%d · %.2f fps", p.width, p.height, p.fps))
+                    }
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .focusEffectDisabled()
+            .help("查看视频规格、切换双语/中文直出、打开工程文件夹或切换历史工程")
 
+            // Group 2: Subtitle Index Toggle (⇧⌘L)
             Button { state.toggleSubtitleIndex() } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Image(systemName: "sidebar.left")
-                    if !compact { Text("字幕索引") }
+                    if !compact { Text("字幕") }
                 }
                 .font(.system(size: 11.5, weight: .medium))
                 .foregroundStyle(state.editLayout.indexVisible ? BilineTheme.warmGold : BilineTheme.textSecondary)
@@ -695,67 +729,86 @@ struct MainShellView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .accessibilityLabel(state.editLayout.indexVisible ? "收起字幕索引" : "展开字幕索引")
-            .help("展开或收起字幕索引（⇧⌘L）")
+            .help("展开或收起左侧字幕索引（⇧⌘L）")
+
             Spacer(minLength: 4)
 
-            // Guided Sequential Creation Steps: ① 转写 › ② 翻译审校 › ③ 样式 › (④ 导出)
+            // Group 3 (Center): Calm Sequential Creation Steps (Auto-adapts for Chinese-Direct Mode!)
             if hasProject {
                 let isTranslatingOrPolishing = isTranslating || isPolishing
                 let step1Next = needTranscribe
                 let step2Next = !needTranscribe && needTranslate
                 let step3Next = allTranslated && !state.showStyleInspector
                 let translatePolishBadge: String? = {
-                    if untranslatedCount > 0 { return step2Next ? "下一步 · \(untranslatedCount)" : "\(untranslatedCount)" }
+                    if isChineseDirect { return polishedCount > 0 ? "已轻校" : nil }
+                    if untranslatedCount > 0 { return step2Next ? "\(untranslatedCount)" : "\(untranslatedCount)" }
                     if polishedCount > 0 { return "已审" }
                     return nil
                 }()
                 HStack(spacing: 3) {
                     workflowPill(
-                        title: compact ? "① 转写" : "① 转写",
+                        title: "1 转写",
                         systemImage: hasCues ? "checkmark.circle.fill" : "waveform",
                         iconTint: hasCues ? BilineTheme.green : (step1Next ? Color(hex: "#191510") : BilineTheme.textSecondary),
                         isHighlighted: step1Next || isTranscribing,
                         isPrimaryNextStep: step1Next && !isTranscribing,
                         isRunning: isTranscribing,
-                        badge: step1Next ? "下一步" : nil,
+                        badge: nil,
                         disabled: !hasVideo
                     ) {
                         state.selectedSection = .studio
                         state.openTranscribeFlow()
                     }
-                    .help("第 1 步 · 语音转文字：支持 Gemini / OpenAI API（自动对轴）或本机离线转写")
+                    .help("语音转文字：支持云端 API 或本机离线 Whisper")
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(BilineTheme.textMuted.opacity(0.65))
+                        .foregroundColor(BilineTheme.textMuted.opacity(0.6))
 
-                    workflowPill(
-                        title: compact ? "② 翻译审校" : "② 翻译审校 ⌘T",
-                        systemImage: allTranslated ? "checkmark.circle.fill" : "sparkles",
-                        iconTint: allTranslated ? BilineTheme.green : (step2Next ? Color(hex: "#191510") : BilineTheme.textSecondary),
-                        isHighlighted: step2Next || isTranslatingOrPolishing,
-                        isPrimaryNextStep: step2Next && !isTranslatingOrPolishing,
-                        isRunning: isTranslatingOrPolishing,
-                        badge: translatePolishBadge,
-                        disabled: !hasCues
-                    ) {
-                        state.selectedSection = .studio
-                        state.openTranslateSheet()
+                    if isChineseDirect {
+                        workflowPill(
+                            title: "错字轻校",
+                            systemImage: polishedCount > 0 ? "checkmark.circle.fill" : "wand.and.stars",
+                            iconTint: polishedCount > 0 ? BilineTheme.green : BilineTheme.teal,
+                            isHighlighted: isPolishing,
+                            isPrimaryNextStep: false,
+                            isRunning: isPolishing,
+                            badge: translatePolishBadge,
+                            disabled: !hasCues
+                        ) {
+                            state.selectedSection = .studio
+                            state.openEditorialSheet()
+                        }
+                        .help("中文直出已跳过翻译；可选轻量修正同音错别字与标点（不改原意）")
+                    } else {
+                        workflowPill(
+                            title: "2 翻译",
+                            systemImage: allTranslated ? "checkmark.circle.fill" : "sparkles",
+                            iconTint: allTranslated ? BilineTheme.green : (step2Next ? Color(hex: "#191510") : BilineTheme.textSecondary),
+                            isHighlighted: step2Next || isTranslatingOrPolishing,
+                            isPrimaryNextStep: step2Next && !isTranslatingOrPolishing,
+                            isRunning: isTranslatingOrPolishing,
+                            badge: translatePolishBadge,
+                            disabled: !hasCues
+                        ) {
+                            state.selectedSection = .studio
+                            state.openTranslateSheet()
+                        }
+                        .help("翻译与智能审校（⌘T）")
                     }
-                    .help("第 2 步 · 翻译与智能审校：对轴完成后点这里生成中文双语并顺排语序（⌘T）")
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 8.5, weight: .bold))
-                        .foregroundColor(BilineTheme.textMuted.opacity(0.65))
+                        .foregroundColor(BilineTheme.textMuted.opacity(0.6))
 
                     workflowPill(
-                        title: compact ? "③ 样式" : "③ 样式 ⌘Y",
+                        title: isChineseDirect ? "2 样式" : "3 样式",
                         systemImage: "textformat.size",
                         iconTint: state.showStyleInspector ? BilineTheme.warmGold : (step3Next ? BilineTheme.warmGold : BilineTheme.paperWhite.opacity(0.85)),
                         isHighlighted: state.showStyleInspector || step3Next,
                         isPrimaryNextStep: false,
                         isRunning: false,
-                        badge: state.showStyleInspector ? "开" : (step3Next ? "调排版" : nil),
+                        badge: state.showStyleInspector ? "开" : nil,
                         disabled: false
                     ) {
                         state.selectedSection = .studio
@@ -763,7 +816,7 @@ struct MainShellView: View {
                             state.showStyleInspector.toggle()
                         }
                     }
-                    .help("第 3 步 · 样式与字号排版：展开右侧样式检视器，也可按 P 放大后直接调样式（⌘Y）")
+                    .help("样式与字号排版（⌘Y）")
                 }
                 .padding(3)
                 .background(BilineTheme.cardBg)
@@ -773,138 +826,30 @@ struct MainShellView: View {
 
             Spacer(minLength: 8)
 
-            // Right: Compact Multi-Pack Glossary Menu + New Window + Theme + Import + Prominent Primary Export CTA
-            if let project = state.activeProject {
-                let allIds = state.glossaryPacks.map(\.id)
-                let chosenSet = GlossaryPack.selectedPackIds(from: project.selectedGlossaryPackId, allPackIds: allIds)
-                Menu {
-                    Button {
-                        state.setActiveProjectGlossaryPack(GlossaryPack.allPacksId)
-                    } label: {
-                        HStack {
-                            Text("全部词库（默认 · 共 \(state.glossary.count) 条）")
-                            if project.selectedGlossaryPackId == GlossaryPack.allPacksId {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                    Divider()
-                    Section("多选联合参考（点击勾选/取消）") {
-                        ForEach(state.glossaryPacks) { pack in
-                            let cnt = state.glossary.filter { $0.packId == pack.id }.count
-                            Button {
-                                state.toggleActiveProjectGlossaryPack(pack.id)
-                            } label: {
-                                HStack {
-                                    Text("\(pack.name)（\(cnt) 条）")
-                                    if chosenSet.contains(pack.id) {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button {
-                        state.setActiveProjectGlossaryPack(GlossaryPack.noPackId)
-                    } label: {
-                        HStack {
-                            Text("不使用词库")
-                            if project.selectedGlossaryPackId == GlossaryPack.noPackId {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("管理 / 导入术语词库…") {
-                        state.selectedSection = .glossary
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "book.closed")
-                            .font(.system(size: 11))
-                            .foregroundColor(BilineTheme.warmGold)
-                        Text(compactGlossaryLabel(for: project.selectedGlossaryPackId))
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundColor(BilineTheme.textSecondary)
-                            .lineLimit(1)
-                            .frame(maxWidth: 96, alignment: .leading)
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(BilineTheme.cardBg)
-                    .overlay(Capsule().stroke(BilineTheme.borderSubtle, lineWidth: 1))
-                    .clipShape(Capsule())
-                }
-                .menuStyle(.borderlessButton)
-                .fixedSize()
-                .help("当前术语词库（支持多选联合参考）：\(state.glossaryPackName(for: project.selectedGlossaryPackId))")
-            }
+            // Non-intrusive top-right update indicator (never pops uninvited modal during editing!)
+            topBarUpdateBadge
 
-            // New Concurrent Window Button (⇧⌘N)
-            Button {
-                openWindow(id: "workspace", value: WorkspaceTarget())
-            } label: {
-                Image(systemName: "macwindow.badge.plus")
-                    .font(.system(size: 12.5))
-                    .foregroundColor(BilineTheme.textSecondary)
-                    .frame(width: 28, height: 26)
-                    .background(BilineTheme.cardBg)
-                    .overlay(Circle().stroke(BilineTheme.borderSubtle, lineWidth: 1))
-                    .clipShape(Circle())
-            }
-            .buttonStyle(.plain)
-            .focusEffectDisabled()
-            .help("新建独立工作窗口，支持多条视频同时并行转写、翻译与烧录（⇧⌘N）")
-
-            // Icon-Only Clean Appearance Switcher
-            Menu {
-                ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
-                    Button {
-                        state.setAppearanceMode(mode)
-                    } label: {
-                        HStack {
-                            Text(mode.label)
-                            if state.settings.appearanceMode == mode {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Image(systemName: state.settings.appearanceMode.systemImage)
-                    .font(.system(size: 12.5))
-                    .foregroundColor(BilineTheme.textSecondary)
-                    .frame(width: 28, height: 26)
-                    .background(BilineTheme.cardBg)
-                    .overlay(Circle().stroke(BilineTheme.borderSubtle, lineWidth: 1))
-                    .clipShape(Circle())
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .help("外观模式：\(state.settings.appearanceMode.label)（点击切换浅色 / 深色 / 跟随系统）")
-
+            // Group 4 + 5 (Right): Calm Import + Primary Warm-Gold Export CTA (Demoted New-Window/Theme/Glossary clutter)
             Button {
                 state.showImportSheet = true
             } label: {
-                HStack(spacing: 4) {
+                HStack(spacing: 5) {
                     Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                     Text("导入")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(.system(size: 13, weight: .semibold))
                 }
                 .foregroundColor(BilineTheme.paperWhite)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5.5)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
                 .background(BilineTheme.cardBg)
                 .overlay(Capsule().stroke(BilineTheme.border, lineWidth: 1))
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help("导入本地视频、字幕或 YouTube 链接（⌘N），或直接将视频拖进窗口任意位置")
+            .help("导入本地视频、字幕或 YouTube 链接（⌘N）；拖入 ≥2 条视频自动进批量流水线")
 
-            // Prominent Primary Export & Burn CTA
             Button {
                 state.showExportSheet = true
             } label: {
@@ -915,13 +860,13 @@ struct MainShellView: View {
                             .tint(.white)
                     } else {
                         Image(systemName: "square.and.arrow.up.fill")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 12, weight: .semibold))
                     }
-                    Text(isBurning ? "烧录中…" : (compact ? "导出 / 烧录" : "导出 / 烧录 ⌘E"))
-                        .font(.system(size: 12, weight: .semibold))
+                    Text(isBurning ? "烧录中…" : "导出")
+                        .font(.system(size: 13, weight: .bold))
                 }
                 .foregroundColor(.white)
-                .padding(.horizontal, 13)
+                .padding(.horizontal, 14)
                 .padding(.vertical, 6)
                 .background(
                     LinearGradient(
@@ -939,7 +884,7 @@ struct MainShellView: View {
             .buttonStyle(.plain)
             .focusEffectDisabled()
             .disabled(!hasProject)
-            .help("导出 ASS / SRT / VTT 字幕，或 Apple Silicon 硬件烧录达芬奇全兼容成片（⌘E）")
+            .help("导出字幕、逐字稿或硬件烧录成片（⌘E）")
         }
         .lineLimit(1)
         .padding(.horizontal, compact ? 10 : 15)
@@ -1013,6 +958,90 @@ struct MainShellView: View {
         .disabled(disabled)
     }
 
+    @ViewBuilder
+    private var topBarUpdateBadge: some View {
+        switch updater.state {
+        case .available(let release) where !updater.isSkipped(release):
+            Button {
+                updater.openUpdateSheet()
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("v\(release.version) 可更新")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(BilineTheme.warmGold)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(BilineTheme.warmGold.opacity(0.14))
+                .overlay(Capsule().stroke(BilineTheme.warmGold.opacity(0.55), lineWidth: 0.9))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help("发现新版本 v\(release.version)，点击查看更新日志并一键后台更新")
+
+        case .downloading(let progress):
+            Button {
+                updater.openUpdateSheet()
+            } label: {
+                HStack(spacing: 5) {
+                    ProgressView()
+                        .controlSize(.mini)
+                    Text("更新中 \(Int((progress * 100).rounded()))%")
+                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                }
+                .foregroundColor(BilineTheme.warmGold)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(BilineTheme.warmGold.opacity(0.12))
+                .overlay(Capsule().stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 0.8))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help("正在后台下载更新包，你可以继续正常剪辑；点击查看详情或取消")
+
+        case .installing:
+            HStack(spacing: 5) {
+                ProgressView()
+                    .controlSize(.mini)
+                Text("验签安装中…")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .foregroundColor(BilineTheme.warmGold)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5.5)
+            .background(BilineTheme.warmGold.opacity(0.12))
+            .clipShape(Capsule())
+
+        case .installedInFinder(let url):
+            Button {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11.5))
+                    Text("更新包已就绪")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundColor(BilineTheme.green)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5.5)
+                .background(BilineTheme.green.opacity(0.14))
+                .overlay(Capsule().stroke(BilineTheme.green.opacity(0.45), lineWidth: 0.8))
+                .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .focusEffectDisabled()
+            .help("已在访达就绪，点击定位更新后的 Biline.app")
+
+        default:
+            EmptyView()
+        }
+    }
+
     private func compactGlossaryLabel(for packId: String) -> String {
         if packId == GlossaryPack.noPackId { return "无词库" }
         if packId == GlossaryPack.allPacksId { return "全部词库" }
@@ -1041,16 +1070,16 @@ struct MainShellView: View {
                     if let owner = state.workspaceHost?.window { state.studioFocus.resign(in: owner) }
                 }
             ) { section, isSelected, isHovering in
-                HStack(spacing: 5.5) {
+                HStack(spacing: 6) {
                     Image(systemName: section.systemImage)
-                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .font(.system(size: 13.5, weight: isSelected ? .bold : .medium))
                     Text(section.title)
-                        .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                        .font(.system(size: 13.5, weight: isSelected ? .bold : .semibold))
                         .lineLimit(1)
                     if section == .glossary {
                         Text("\(state.glossary.count)")
-                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
-                            .padding(.horizontal, 5)
+                            .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .padding(.horizontal, 6)
                             .padding(.vertical, 1)
                             .background(
                                 isSelected
@@ -1059,10 +1088,27 @@ struct MainShellView: View {
                             )
                             .clipShape(Capsule())
                     }
+                    if section == .records && !BatchPipelineStore.shared.items.isEmpty {
+                        Text("\(BatchPipelineStore.shared.items.count)")
+                            .font(.system(size: 11, weight: .bold).monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(
+                                BatchPipelineStore.shared.isRunning
+                                    ? BilineTheme.warmGold.opacity(0.32)
+                                    : BilineTheme.textMuted.opacity(0.18)
+                            )
+                            .clipShape(Capsule())
+                    }
                     if section == .studio, let task = state.liveTask, task.phase != .completed {
                         Circle()
                             .fill(task.phase == .failed ? BilineTheme.red : BilineTheme.warmGold)
-                            .frame(width: 6, height: 6)
+                            .frame(width: 6.5, height: 6.5)
+                    }
+                    if section == .settings && updater.unskippedAvailableRelease != nil {
+                        Circle()
+                            .fill(BilineTheme.warmGold)
+                            .frame(width: 6.5, height: 6.5)
                     }
                 }
                 .foregroundStyle(
@@ -1071,8 +1117,8 @@ struct MainShellView: View {
                         : (isHovering ? BilineTheme.paperWhite : BilineTheme.textSecondary)
                 )
             }
-            .frame(width: 452, height: 30)
-            .padding(3)
+            .frame(width: 520, height: 35)
+            .padding(3.5)
             .background {
                 trackShape.fill(
                     LinearGradient(
@@ -1099,7 +1145,7 @@ struct MainShellView: View {
             .shadow(color: Color.black.opacity(isDark ? 0.28 : 0.07), radius: 10, y: 2)
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 46)
+        .frame(height: 52)
         .overlay(alignment: .trailing) {
             HStack(spacing: 8) {
                 if let project = state.activeProject {
@@ -1113,8 +1159,8 @@ struct MainShellView: View {
                     #endif
                 }
             }
-            .font(.system(size: 10.5))
-            .foregroundStyle(BilineTheme.textMuted)
+            .font(.system(size: 12))
+            .foregroundStyle(BilineTheme.textSecondary)
             .frame(maxWidth: 216, alignment: .trailing)
             .padding(.horizontal, 16)
             .allowsHitTesting(false)
@@ -1158,5 +1204,246 @@ struct MainShellView: View {
         case .settings:
             SettingsPageView()
         }
+    }
+}
+
+// MARK: - Non-Intrusive Update Release Notes & Background Update Sheet
+
+private struct UpdateReleaseSheet: View {
+    @ObservedObject var updater: UpdateController
+    let onOpenSettings: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    private var activeRelease: UpdateRelease? {
+        if case .available(let r) = updater.state { return r }
+        return updater.pendingRelease
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            // Header
+            HStack(alignment: .center, spacing: 14) {
+                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color(hex: "#26211B"), Color(hex: "#15120F")],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 48, height: 48)
+                    .overlay(
+                        VStack(spacing: 4) {
+                            Capsule().fill(Color(hex: "#F6C95E")).frame(width: 24, height: 4.5)
+                            Capsule().fill(Color(hex: "#F4F2EC")).frame(width: 17, height: 3.5)
+                        }
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 1)
+                    )
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        Text(activeRelease.map { "发现新版本 v\($0.version)" } ?? "Biline · 字轨软件更新")
+                            .font(.system(size: 17, weight: .bold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        if updater.verifiesSignatures {
+                            PillBadge(text: "Ed25519 + SHA-256", color: BilineTheme.green)
+                        }
+                    }
+                    HStack(spacing: 8) {
+                        Text("当前版本 v\(updater.currentVersion)")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(BilineTheme.textSecondary)
+                        if let rel = activeRelease, rel.size > 0 {
+                            Text("·")
+                                .foregroundColor(BilineTheme.textMuted)
+                            Text("安装包 \(ByteCountFormatter.string(fromByteCount: Int64(rel.size), countStyle: .file))")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(BilineTheme.textSecondary)
+                        }
+                    }
+                }
+                Spacer()
+                Button {
+                    dismiss()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .frame(width: 26, height: 26)
+                        .background(BilineTheme.cardBg)
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+            }
+
+            // Release Notes Card
+            if let rel = activeRelease {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("本版更新内容")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(BilineTheme.warmGold)
+                        Spacer()
+                        Button("在浏览器查看完整发布页 ↗") {
+                            if let url = URL(string: "https://github.com/YIFO98/Biline/releases/tag/v\(rel.version)") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(BilineTheme.teal)
+                        .focusEffectDisabled()
+                    }
+
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 7) {
+                            let lines = rel.displayNotes
+                                .split(separator: "\n", omittingEmptySubsequences: false)
+                                .map(String.init)
+                            if lines.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                                Text("包含功能升级与体验优化，建议更新。")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                            } else {
+                                ForEach(Array(lines.enumerated()), id: \.offset) { _, rawLine in
+                                    let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+                                    if trimmed.isEmpty {
+                                        Spacer().frame(height: 2)
+                                    } else if trimmed.hasPrefix("![") || trimmed.hasPrefix("|") {
+                                        EmptyView()
+                                    } else if trimmed.hasPrefix("## ") || trimmed.hasPrefix("### ") {
+                                        Text(trimmed.replacingOccurrences(of: "### ", with: "").replacingOccurrences(of: "## ", with: ""))
+                                            .font(.system(size: 13.5, weight: .bold))
+                                            .foregroundColor(BilineTheme.paperWhite)
+                                            .padding(.top, 4)
+                                    } else if trimmed.hasPrefix("# ") {
+                                        EmptyView()
+                                    } else {
+                                        Text(Self.renderInlineMarkdown(trimmed))
+                                            .font(.system(size: 13))
+                                            .foregroundColor(BilineTheme.paperWhite.opacity(0.92))
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(14)
+                    }
+                    .frame(height: 240)
+                    .background(BilineTheme.panelBg)
+                    .overlay(RoundedRectangle(cornerRadius: 11).stroke(BilineTheme.borderSubtle, lineWidth: 0.9))
+                    .clipShape(RoundedRectangle(cornerRadius: 11))
+                }
+            }
+
+            // Live Progress / Status Strip
+            switch updater.state {
+            case .downloading(let progress):
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("正在后台下载更新包…")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Spacer()
+                        Text("\(Int((progress * 100).rounded()))%")
+                            .font(.system(size: 13, weight: .bold, design: .monospaced))
+                            .foregroundColor(BilineTheme.warmGold)
+                    }
+                    ProgressView(value: progress)
+                        .tint(BilineTheme.warmGold)
+                    Text("关闭本窗口即可继续剪辑，顶部右上角会持续显示下载进度。")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+                .padding(12)
+                .background(BilineTheme.warmGold.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            case .installing:
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在校验 Ed25519 签名与 SHA-256 并平滑替换重启…")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(BilineTheme.warmGold)
+                }
+                .padding(10)
+
+            case .failed(let msg):
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(BilineTheme.red)
+                    Text(msg)
+                        .font(.system(size: 12.5))
+                        .foregroundColor(BilineTheme.red)
+                }
+
+            default:
+                EmptyView()
+            }
+
+            Divider().background(BilineTheme.borderSubtle)
+
+            // Footer Actions
+            HStack(spacing: 10) {
+                if case .downloading = updater.state {
+                    Button("取消下载", role: .destructive) {
+                        updater.cancelDownload()
+                    }
+                    .buttonStyle(.bordered)
+                    Spacer()
+                    Button("后台继续下载") {
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.warmGoldDim)
+                } else {
+                    Button("跳过此版本") {
+                        updater.skipCurrentRelease()
+                        dismiss()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundColor(BilineTheme.textMuted)
+                    .focusEffectDisabled()
+
+                    Button("前往「更新与关于」") {
+                        onOpenSettings()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Spacer()
+
+                    Button("稍后提醒") {
+                        dismiss()
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
+                        updater.downloadAndInstall(runInBackground: true)
+                    } label: {
+                        Label("后台下载并更新", systemImage: "arrow.down.circle.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.warmGoldDim)
+                    .disabled(updater.isBusy || activeRelease == nil)
+                }
+            }
+        }
+        .padding(22)
+        .frame(width: 560)
+        .background(BilineTheme.canvasBg)
+    }
+
+    private static func renderInlineMarkdown(_ line: String) -> AttributedString {
+        if let attr = try? AttributedString(markdown: line) {
+            return attr
+        }
+        return AttributedString(line)
     }
 }

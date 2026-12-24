@@ -7,23 +7,98 @@ import BilineCore
 
 struct RecordsHubView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var batch = BatchPipelineStore.shared
+    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let isDark = colorScheme == .dark
+        let trackShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
         VStack(spacing: 0) {
-            HStack {
-                Picker("", selection: $state.selectedRecordsTab) {
-                    ForEach(RecordsTab.allCases) { tab in
-                        Text(tab.rawValue).tag(tab)
+            HStack(spacing: 14) {
+                BilineOpticalSlidingLensBar(
+                    options: RecordsTab.allCases,
+                    selection: $state.selectedRecordsTab,
+                    cornerRadius: 9,
+                    spacing: 5,
+                    accent: BilineTheme.warmGold,
+                    commitsLiveWhileDragging: false
+                ) { tab, isSelected, isHovering in
+                    HStack(spacing: 6) {
+                        Image(systemName: tab.systemImage)
+                            .font(.system(size: 13.5, weight: isSelected ? .bold : .medium))
+                        Text(tab.rawValue)
+                            .font(.system(size: 13.5, weight: isSelected ? .bold : .semibold))
+                            .lineLimit(1)
+                        if tab == .batch && !batch.items.isEmpty {
+                            Text("\(batch.items.count)")
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(isSelected ? BilineTheme.warmGold.opacity(0.25) : BilineTheme.textMuted.opacity(0.18))
+                                .clipShape(Capsule())
+                        }
+                        if tab == .library && !state.projects.isEmpty {
+                            Text("\(state.projects.count)")
+                                .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(BilineTheme.textMuted.opacity(0.16))
+                                .clipShape(Capsule())
+                        }
+                        if tab == .trash && !state.trashItems.isEmpty {
+                            Text("\(state.trashItems.count)")
+                                .font(.system(size: 11, weight: .bold).monospacedDigit())
+                                .foregroundColor(BilineTheme.red)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1)
+                                .background(BilineTheme.red.opacity(0.16))
+                                .clipShape(Capsule())
+                        }
                     }
+                    .foregroundStyle(
+                        isSelected
+                            ? (isDark ? Color.white : Color(hex: "#1C1610"))
+                            : (isHovering ? BilineTheme.paperWhite : BilineTheme.textSecondary)
+                    )
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 280)
+                .frame(width: 560, height: 36)
+                .padding(3.5)
+                .background {
+                    trackShape.fill(
+                        LinearGradient(
+                            colors: isDark
+                                ? [Color(hex: "#23212A"), Color(hex: "#1B1A22")]
+                                : [Color(hex: "#EAE4D8"), Color(hex: "#E2DACB")],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+                .overlay(
+                    trackShape.strokeBorder(
+                        isDark ? Color.white.opacity(0.14) : BilineTheme.border.opacity(0.95),
+                        lineWidth: 0.9
+                    )
+                )
 
                 Spacer()
 
-                Text(String(format: "本月实花 $%.4f · 缓存省 $%.4f", state.monthSpendUSD, state.totalSavedByCacheUSD))
-                    .font(.system(size: 11.5, design: .monospaced))
-                    .foregroundColor(BilineTheme.textSecondary)
+                HStack(spacing: 8) {
+                    Image(systemName: "creditcard.fill")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(BilineTheme.warmGold)
+                    Text(state.totalSavedByCacheUSD > 0.0001
+                         ? String(format: "本月实花 $%.4f · 缓存省 $%.4f", state.monthSpendUSD, state.totalSavedByCacheUSD)
+                         : String(format: "本月实花 $%.4f", state.monthSpendUSD))
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .foregroundColor(BilineTheme.paperWhite)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(BilineTheme.cardBg)
+                .overlay(Capsule().stroke(BilineTheme.borderSubtle, lineWidth: 0.8))
+                .clipShape(Capsule())
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 10)
@@ -32,10 +107,12 @@ struct RecordsHubView: View {
             Divider().background(BilineTheme.border)
 
             switch state.selectedRecordsTab {
+            case .batch:
+                BatchPipelineView()
             case .library:
                 ProjectLibraryView()
-            case .queue:
-                QueueView()
+            case .trash:
+                TrashBinView()
             case .ledger:
                 LedgerView()
             }
@@ -46,6 +123,13 @@ struct RecordsHubView: View {
 
 // MARK: - Project History & Local History File Cleanup
 
+private struct HistoryCardFrameKey: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
 struct ProjectLibraryView: View {
     @EnvironmentObject var state: AppState
     @Environment(\.openWindow) private var openWindow
@@ -53,192 +137,184 @@ struct ProjectLibraryView: View {
     @State private var historySearch = ""
     @State private var showClearAllSheet = false
     @State private var alsoTrashLocalFiles = false
+    @State private var selectedEntryIds: Set<String> = []
+    @State private var lastAnchorEntryId: String? = nil
+    @State private var activePopoverId: String? = nil
+    @State private var pendingPermanentWipe: (title: String, projects: [BilineProject])? = nil
+
+    // Instant click + Finder-style marquee drag selection state (zero 300ms double-click delay)
+    @State private var lastTapCardId: String? = nil
+    @State private var lastTapDate: Date = .distantPast
+    @State private var cardFrames: [String: CGRect] = [:]
+    @State private var marqueeRect: CGRect? = nil
+    @State private var isMarqueeDragging: Bool = false
+    @State private var marqueeInitialSelection: Set<String> = []
+
+    private enum HistoryDisplayEntry: Identifiable {
+        case batchGroup(key: String, groupId: UUID, name: String, projects: [BilineProject])
+        case single(BilineProject)
+
+        var id: String {
+            switch self {
+            case .batchGroup(let key, _, _, _): return "group:\(key)"
+            case .single(let p): return "single:\(p.id.uuidString)"
+            }
+        }
+
+        var latestUpdatedAt: Date {
+            switch self {
+            case .batchGroup(_, _, _, let list): return list.map(\.updatedAt).max() ?? .distantPast
+            case .single(let p): return p.updatedAt
+            }
+        }
+    }
 
     private var filteredProjects: [BilineProject] {
         let q = historySearch.trimmingCharacters(in: .whitespacesAndNewlines)
         if q.isEmpty { return state.projects }
         return state.projects.filter {
-            $0.title.localizedCaseInsensitiveContains(q) || ($0.videoPath ?? "").localizedCaseInsensitiveContains(q)
+            $0.title.localizedCaseInsensitiveContains(q)
+                || ($0.batchGroupName ?? "").localizedCaseInsensitiveContains(q)
+                || ($0.videoPath ?? "").localizedCaseInsensitiveContains(q)
         }
+    }
+
+    /// Groups batch-imported videos into clean folder-like Batch Group cards while keeping standalone imports individual.
+    /// Also groups legacy same-folder bursts created within 3 minutes so existing batches immediately look tidy.
+    private var displayEntries: [HistoryDisplayEntry] {
+        var explicitBuckets: [UUID: [BilineProject]] = [:]
+        var ungrouped: [BilineProject] = []
+
+        for p in filteredProjects {
+            if let gid = p.batchGroupId {
+                explicitBuckets[gid, default: []].append(p)
+            } else {
+                ungrouped.append(p)
+            }
+        }
+
+        var entries: [HistoryDisplayEntry] = []
+        for (gid, members) in explicitBuckets {
+            let sorted = members.sorted { $0.updatedAt > $1.updatedAt }
+            if sorted.count >= 2 {
+                let name = sorted.compactMap(\.batchGroupName).first { !$0.isEmpty }
+                    ?? BilineProject.deriveBatchGroupName(from: sorted.compactMap(\.videoPath).map { URL(fileURLWithPath: $0) })
+                entries.append(.batchGroup(key: gid.uuidString, groupId: gid, name: name, projects: sorted))
+            } else if let only = sorted.first {
+                entries.append(.single(only))
+            }
+        }
+
+        // Legacy fallback: cluster 2+ ungrouped local videos from the same non-generic parent folder imported within 180s
+        let genericDirs: Set<String> = ["/", "Desktop", "Downloads", "Documents", "Movies", "tmp", "private"]
+        var folderBuckets: [String: [BilineProject]] = [:]
+        var standalone: [BilineProject] = []
+        for p in ungrouped {
+            if let vPath = p.videoPath, !vPath.isEmpty {
+                let parent = URL(fileURLWithPath: vPath).deletingLastPathComponent()
+                if !genericDirs.contains(parent.lastPathComponent) {
+                    folderBuckets[parent.path, default: []].append(p)
+                    continue
+                }
+            }
+            standalone.append(p)
+        }
+
+        for (folderPath, list) in folderBuckets {
+            let byCreated = list.sorted { $0.createdAt < $1.createdAt }
+            var cluster: [BilineProject] = []
+            func flushCluster() {
+                if cluster.count >= 2 {
+                    let sorted = cluster.sorted { $0.updatedAt > $1.updatedAt }
+                    let folderName = URL(fileURLWithPath: folderPath).lastPathComponent
+                    let syntheticKey = "folder:\(folderPath):\(Int(cluster[0].createdAt.timeIntervalSince1970))"
+                    entries.append(.batchGroup(key: syntheticKey, groupId: sorted[0].id, name: folderName, projects: sorted))
+                } else {
+                    standalone.append(contentsOf: cluster)
+                }
+                cluster = []
+            }
+            for item in byCreated {
+                if let last = cluster.last, abs(item.createdAt.timeIntervalSince(last.createdAt)) <= 180 {
+                    cluster.append(item)
+                } else {
+                    flushCluster()
+                    cluster = [item]
+                }
+            }
+            flushCluster()
+        }
+
+        for p in standalone {
+            entries.append(.single(p))
+        }
+        return entries.sorted { $0.latestUpdatedAt > $1.latestUpdatedAt }
+    }
+
+    private var activeBatchGroupDetail: (key: String, groupId: UUID, name: String, projects: [BilineProject])? {
+        guard let openedKey = state.openedBatchGroupKey else { return nil }
+        for entry in displayEntries {
+            if case .batchGroup(let key, let gid, let name, let members) = entry, key == openedKey {
+                return (key, gid, name, members)
+            }
+        }
+        return nil
     }
 
     var body: some View {
         let totalCacheBytes = state.totalManagedWorkBytes()
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("工程历史与本地缓存管理")
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundColor(BilineTheme.paperWhite)
-                        Text("拖入视频或字幕导入后直接进入一体式工作台；可随时清空历史记录或将 Biline 内部工作缓存移入废纸篓（绝不删原视频）。")
-                            .font(.system(size: 12))
-                            .foregroundColor(BilineTheme.textSecondary)
-                    }
-                    Spacer()
-
-                    if !state.projects.isEmpty {
-                        Button(role: .destructive) {
-                            alsoTrashLocalFiles = false
-                            showClearAllSheet = true
-                        } label: {
-                            Label("清空全部历史…", systemImage: "trash")
-                                .font(.system(size: 12, weight: .medium))
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    Button {
-                        state.showImportSheet = true
-                    } label: {
-                        Label("新建 / 导入素材", systemImage: "plus.circle.fill")
-                            .font(.system(size: 12.5, weight: .semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(BilineTheme.warmGoldDim)
-                }
-
-                // Drag & Drop Quick Ingest Card
-                VStack(spacing: 8) {
-                    Image(systemName: "arrow.down.doc.fill")
-                        .font(.system(size: 24))
-                        .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                    Text("将 MP4 / MOV / MKV 视频，或同名字幕 SRT / VTT / ASS 拖到这里")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(BilineTheme.paperWhite)
-                    Text("导入后直接进入一体式工作台，可自由选择语音转写、词库翻译、样式排版与硬字幕烧录")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(BilineTheme.textMuted)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 20)
-                .background(isDropTargeted ? BilineTheme.warmGold.opacity(0.10) : BilineTheme.panelBg)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 12)
-                        .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
-                        .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.border)
-                )
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .onTapGesture { state.showImportSheet = true }
-                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    handleFileDrop(providers)
-                }
-
-                // Search + Storage Summary Row
-                HStack(spacing: 10) {
-                    Text("历史工程（\(filteredProjects.count)/\(state.projects.count)）")
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .foregroundColor(BilineTheme.paperWhite)
-
-                    Menu {
-                        ForEach(WorkspaceStorageMode.allCases) { mode in
-                            Button {
-                                state.setWorkspaceStorageMode(mode)
-                            } label: {
-                                HStack {
-                                    Text(mode.title)
-                                    if state.settings.workspaceStorageMode == mode {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                        Divider()
-                        Button("选择自定义工作区文件夹…") {
-                            state.chooseCustomWorkspaceRoot()
-                        }
-                        Button("前往工作区与路径设置…") {
-                            state.openSettings(tab: .apiAndModels)
-                        }
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "folder.badge.gearshape")
-                                .font(.system(size: 10))
-                            Text("工作区：\(state.settings.workspaceStorageMode.title)")
-                                .font(.system(size: 10.5, weight: .medium))
-                            Image(systemName: "chevron.down")
-                                .font(.system(size: 8.5, weight: .semibold))
-                        }
-                        .foregroundColor(BilineTheme.warmGold)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3.5)
-                        .background(BilineTheme.warmGold.opacity(0.12))
-                        .clipShape(Capsule())
-                    }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
-                    .help("设置运行工程时工作区缓存的存放位置（支持与原视频同目录，或指定固定文件夹）")
-
-                    PillBadge(
-                        text: "缓存 \(AppState.formatBytes(totalCacheBytes))",
-                        color: totalCacheBytes > 0 ? BilineTheme.teal : BilineTheme.textMuted
-                    )
-
-                    Spacer()
-
-                    HStack(spacing: 5) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11))
-                            .foregroundColor(BilineTheme.textMuted)
-                        TextField("搜索历史工程…", text: $historySearch)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12))
-                            .foregroundColor(BilineTheme.paperWhite)
-                        if !historySearch.isEmpty {
-                            Button { historySearch = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(BilineTheme.textMuted)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(BilineTheme.panelBg)
-                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(BilineTheme.borderSubtle, lineWidth: 1))
-                    .frame(width: 220)
-                }
-
-                if filteredProjects.isEmpty {
-                    Text(state.projects.isEmpty ? "暂无历史工程，点击右上「新建 / 导入素材」开始。" : "未找到匹配「\(historySearch)」的工程。")
-                        .font(.system(size: 13))
-                        .foregroundColor(BilineTheme.textMuted)
-                        .padding(.vertical, 20)
-                } else {
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 12)], spacing: 12) {
-                        ForEach(filteredProjects) { project in
-                            projectCard(project)
-                        }
+        GeometryReader { viewportGeo in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let detail = activeBatchGroupDetail {
+                        batchGroupDetailView(
+                            groupId: detail.groupId,
+                            groupName: detail.name,
+                            members: detail.projects,
+                            viewportHeight: viewportGeo.size.height
+                        )
+                    } else {
+                        historyOverviewContent(
+                            totalCacheBytes: totalCacheBytes,
+                            viewportHeight: viewportGeo.size.height
+                        )
                     }
                 }
+                .padding(20)
+                .frame(maxWidth: .infinity, minHeight: viewportGeo.size.height, alignment: .topLeading)
             }
-            .padding(20)
         }
         .background(BilineTheme.canvasBg)
+        .onChange(of: state.openedBatchGroupKey) { _, _ in
+            selectedEntryIds.removeAll()
+            lastAnchorEntryId = nil
+            activePopoverId = nil
+            cardFrames = [:]
+            marqueeRect = nil
+            isMarqueeDragging = false
+        }
         .sheet(isPresented: $showClearAllSheet) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
                     Image(systemName: "trash.circle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(BilineTheme.red)
-                    Text("清空全部工程历史记录")
+                    Text("将全部历史工程移入回收站")
                         .font(.system(size: 15.5, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                 }
 
-                Text("将清空当前全部 \(state.projects.count) 个工程的字幕记录与关联任务。你的原始桌面/本地视频文件绝对不会被删除。")
+                Text("将把当前全部 \(state.projects.count) 个工程的字幕记录先安全移入「回收站」（可随时一键还原，在回收站二次确认后才彻底清理）。原视频绝不会被删除。")
                     .font(.system(size: 12.5))
                     .foregroundColor(BilineTheme.textSecondary)
 
                 Toggle(isOn: $alsoTrashLocalFiles) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("同时将 Biline 本地工作缓存移入废纸篓（\(AppState.formatBytes(totalCacheBytes))）")
-                            .font(.system(size: 12, weight: .medium))
+                        Text("同时将内部工作缓存移入回收站（\(AppState.formatBytes(totalCacheBytes))）")
+                            .font(.system(size: 12.5, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("仅清理各工程工作区（Biline_Work / 系统缓存目录）下的音频切片与临时轨道，走废纸篓可恢复，绝不碰原视频。")
-                            .font(.system(size: 11))
+                        Text("仅搬移各工程 Biline_Work 临时切片到你指定的回收站目录，可随时还原，绝不碰原视频。")
+                            .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.textMuted)
                     }
                 }
@@ -251,8 +327,9 @@ struct ProjectLibraryView: View {
                     Spacer()
                     Button("取消") { showClearAllSheet = false }
                         .buttonStyle(.bordered)
-                    Button("确认清空", role: .destructive) {
+                    Button("移入回收站", role: .destructive) {
                         showClearAllSheet = false
+                        state.openedBatchGroupKey = nil
                         state.clearAllProjects(trashLocalFiles: alsoTrashLocalFiles)
                     }
                     .buttonStyle(.borderedProminent)
@@ -260,138 +337,896 @@ struct ProjectLibraryView: View {
                 }
             }
             .padding(20)
-            .frame(width: 470)
+            .frame(width: 480)
             .background(BilineTheme.canvasBg)
             .preferredColorScheme(state.preferredSwiftUIScheme)
         }
+        .sheet(isPresented: Binding(
+            get: { pendingPermanentWipe != nil },
+            set: { if !$0 { pendingPermanentWipe = nil } }
+        )) {
+            if let wipe = pendingPermanentWipe {
+                VStack(alignment: .leading, spacing: 14) {
+                    HStack(spacing: 9) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 22))
+                            .foregroundColor(BilineTheme.red)
+                        Text("风险确认：彻底删除记录")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                    }
+                    Text("将跳过回收站，永久清除「\(wipe.title)」的字幕与历史记录（无法在软件内还原）；你的原始本地视频绝对不会被删除。")
+                        .font(.system(size: 13))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        Spacer()
+                        Button("取消") { pendingPermanentWipe = nil }
+                            .buttonStyle(.bordered)
+                        Button("确认彻底删除", role: .destructive) {
+                            let target = wipe
+                            pendingPermanentWipe = nil
+                            selectedEntryIds.removeAll()
+                            state.permanentlyWipeProjects(target.projects, label: target.title)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.red)
+                    }
+                }
+                .padding(20)
+                .frame(width: 460)
+                .background(BilineTheme.canvasBg)
+                .preferredColorScheme(state.preferredSwiftUIScheme)
+            }
+        }
     }
 
-    private func projectCard(_ project: BilineProject) -> some View {
-        let isActive = state.activeProject?.id == project.id
+    @ViewBuilder
+    private func historyOverviewContent(totalCacheBytes: Int64, viewportHeight: CGFloat) -> some View {
+        HStack(alignment: .center, spacing: 12) {
+            HStack(spacing: 6) {
+                Text("历史记录")
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(BilineTheme.paperWhite)
+                BilineInfoTip(text: "批量导入的视频会自动归入同一个「批量组合」卡片，点开可查看全部成员或一键整批载回流水线；删除的工程会先安全进入「回收站」。")
+            }
+            Spacer()
+
+            if !state.projects.isEmpty {
+                Button(role: .destructive) {
+                    alsoTrashLocalFiles = false
+                    showClearAllSheet = true
+                } label: {
+                    Label("全部移入回收站…", systemImage: "trash")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(BilineTheme.red)
+                .controlSize(.regular)
+            }
+
+            warmGoldActionButton("新建 / 导入素材", icon: "plus.circle.fill") {
+                state.showImportSheet = true
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { clearSelectionImmediately() }
+
+        // Drag & Drop Quick Ingest Card
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.down.doc.fill")
+                .font(.system(size: 19))
+                .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.textSecondary)
+            Text("将视频或字幕拖到这里（单条进工作台 · 多条自动编组并进入批量流水线）")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundColor(BilineTheme.paperWhite)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(isDropTargeted ? BilineTheme.warmGold.opacity(0.10) : BilineTheme.panelBg)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(style: StrokeStyle(lineWidth: 1.5, dash: [6, 5]))
+                .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.border)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .onTapGesture { state.showImportSheet = true }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            handleFileDrop(providers)
+        }
+
+        // Search + Storage Summary Row
+        HStack(spacing: 10) {
+            Text("历史工程（共 \(state.projects.count) 条 · \(displayEntries.count) 组/项）")
+                .font(.system(size: 15, weight: .bold))
+                .foregroundColor(BilineTheme.paperWhite)
+
+            Menu {
+                ForEach(WorkspaceStorageMode.allCases) { mode in
+                    Button {
+                        state.setWorkspaceStorageMode(mode)
+                    } label: {
+                        HStack {
+                            Text(mode.title)
+                            if state.settings.workspaceStorageMode == mode {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+                Divider()
+                Button("选择自定义工作区文件夹…") {
+                    state.chooseCustomWorkspaceRoot()
+                }
+                Button("前往工作区与路径设置…") {
+                    state.openSettings(tab: .apiAndModels)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "folder.badge.gearshape")
+                        .font(.system(size: 11.5))
+                    Text("工作区：\(state.settings.workspaceStorageMode.title)")
+                        .font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundColor(BilineTheme.warmGold)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4.5)
+                .background(BilineTheme.warmGold.opacity(0.13))
+                .clipShape(Capsule())
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("设置运行工程时工作区缓存的存放位置")
+
+            PillBadge(
+                text: "缓存 \(AppState.formatBytes(totalCacheBytes))",
+                color: totalCacheBytes > 0 ? BilineTheme.teal : BilineTheme.textMuted
+            )
+
+            Spacer()
+
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 12))
+                    .foregroundColor(BilineTheme.textMuted)
+                TextField("搜索历史工程或批量组合…", text: $historySearch)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13))
+                    .foregroundColor(BilineTheme.paperWhite)
+                if !historySearch.isEmpty {
+                    Button { historySearch = "" } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(BilineTheme.textMuted)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(BilineTheme.panelBg)
+            .overlay(RoundedRectangle(cornerRadius: 8).stroke(BilineTheme.borderSubtle, lineWidth: 1))
+            .frame(width: 240)
+        }
+
+        if displayEntries.isEmpty {
+            Text(state.projects.isEmpty ? "暂无历史工程，点击右上「新建 / 导入素材」开始。" : "未找到匹配「\(historySearch)」的工程。")
+                .font(.system(size: 13))
+                .foregroundColor(BilineTheme.textMuted)
+                .padding(.vertical, 20)
+        } else {
+            // Fixed-height selection strip (zero layout jump & zero animation lag when selecting/deselecting!)
+            fixedSelectionActionStrip(
+                selectedCount: selectedEntryIds.count,
+                unitLabel: "项",
+                idleHint: "单击选中 · 空白处左键拖拽可框选多条 · 双击卡片直接打开 · 点空白处取消选中",
+                onLoadToBatch: nil,
+                onMoveToTrash: { moveSelectedEntriesToTrash() }
+            )
+
+            marqueeSelectableGridCanvas(minHeight: max(360, viewportHeight - 250)) {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 14, alignment: .top)], spacing: 14) {
+                    ForEach(displayEntries) { entry in
+                        switch entry {
+                        case .batchGroup(let key, let gid, let name, let members):
+                            batchGroupCard(entryId: entry.id, key: key, groupId: gid, groupName: name, members: members)
+                                .background(cardFrameReporter(id: entry.id))
+                        case .single(let project):
+                            projectCard(project, entryId: entry.id)
+                                .background(cardFrameReporter(id: entry.id))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func clearSelectionImmediately() {
+        selectedEntryIds.removeAll()
+        lastAnchorEntryId = nil
+        activePopoverId = nil
+    }
+
+    private func cardFrameReporter(id: String) -> some View {
+        GeometryReader { geo in
+            Color.clear.preference(
+                key: HistoryCardFrameKey.self,
+                value: [id: geo.frame(in: .named("historyGridCanvas"))]
+            )
+        }
+    }
+
+    @ViewBuilder
+    private func fixedSelectionActionStrip(
+        selectedCount: Int,
+        unitLabel: String,
+        idleHint: String,
+        onLoadToBatch: (() -> Void)?,
+        onMoveToTrash: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 10) {
+            if selectedCount > 0 {
+                PillBadge(text: "已选 \(selectedCount) \(unitLabel)", color: BilineTheme.warmGold)
+                Text("支持 ⇧ Shift 连选、⌘ 增减，或点击空白处取消选中")
+                    .font(.system(size: 12))
+                    .foregroundColor(BilineTheme.textSecondary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Button("取消选中") {
+                    clearSelectionImmediately()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                if let onLoadToBatch {
+                    Button {
+                        onLoadToBatch()
+                    } label: {
+                        Label("载入批量", systemImage: "square.stack.3d.up")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button {
+                    onMoveToTrash()
+                } label: {
+                    Label("移入回收站（推荐）", systemImage: "trash")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(BilineTheme.green)
+                .controlSize(.small)
+            } else {
+                Image(systemName: "cursorarrow.and.square.on.square.dashed")
+                    .font(.system(size: 12))
+                    .foregroundColor(BilineTheme.textMuted)
+                Text(idleHint)
+                    .font(.system(size: 12))
+                    .foregroundColor(BilineTheme.textMuted)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 36)
+        .background(selectedCount > 0 ? BilineTheme.warmGold.opacity(0.09) : BilineTheme.panelBg.opacity(0.55))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(selectedCount > 0 ? BilineTheme.warmGold.opacity(0.40) : BilineTheme.borderSubtle, lineWidth: 0.9)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+    }
+
+    @ViewBuilder
+    private func marqueeSelectableGridCanvas<Content: View>(
+        minHeight: CGFloat,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        ZStack(alignment: .topLeading) {
+            // Blank canvas background: instant click-to-deselect + Finder-style left-drag marquee box select!
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0, coordinateSpace: .named("historyGridCanvas"))
+                        .onChanged { value in
+                            let dx = value.location.x - value.startLocation.x
+                            let dy = value.location.y - value.startLocation.y
+                            if !isMarqueeDragging {
+                                guard hypot(dx, dy) >= 4 else { return }
+                                isMarqueeDragging = true
+                                activePopoverId = nil
+                                let flags = NSEvent.modifierFlags
+                                marqueeInitialSelection = (flags.contains(.command) || flags.contains(.shift)) ? selectedEntryIds : []
+                            }
+                            let rect = CGRect(
+                                x: min(value.startLocation.x, value.location.x),
+                                y: min(value.startLocation.y, value.location.y),
+                                width: abs(dx),
+                                height: abs(dy)
+                            )
+                            marqueeRect = rect
+                            let hits = cardFrames.compactMap { (id, frame) in
+                                frame.intersects(rect) ? id : nil
+                            }
+                            selectedEntryIds = marqueeInitialSelection.union(hits)
+                        }
+                        .onEnded { value in
+                            let dx = value.location.x - value.startLocation.x
+                            let dy = value.location.y - value.startLocation.y
+                            if !isMarqueeDragging && hypot(dx, dy) < 4 {
+                                clearSelectionImmediately()
+                            }
+                            isMarqueeDragging = false
+                            marqueeRect = nil
+                            marqueeInitialSelection = []
+                        }
+                )
+
+            content()
+
+            if let rect = marqueeRect {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(BilineTheme.warmGold.opacity(0.14))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .stroke(BilineTheme.warmGold, lineWidth: 1.2)
+                    )
+                    .frame(width: max(1, rect.width), height: max(1, rect.height))
+                    .offset(x: rect.minX, y: rect.minY)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: minHeight, alignment: .topLeading)
+        .coordinateSpace(name: "historyGridCanvas")
+        .onPreferenceChange(HistoryCardFrameKey.self) { frames in
+            cardFrames = frames
+        }
+    }
+
+    private func handleCardTap(entryId: String, orderedIds: [String], onDoubleClick: () -> Void) {
+        activePopoverId = nil
+        let now = Date()
+        let clickCount = NSApp.currentEvent?.clickCount ?? 1
+        let isDouble = clickCount >= 2
+            || (lastTapCardId == entryId && now.timeIntervalSince(lastTapDate) <= NSEvent.doubleClickInterval)
+        if isDouble {
+            lastTapCardId = nil
+            lastTapDate = .distantPast
+            onDoubleClick()
+            return
+        }
+        lastTapCardId = entryId
+        lastTapDate = now
+        handleEntryClick(entryId: entryId, orderedIds: orderedIds)
+    }
+
+    private func handleEntryClick(entryId: String, orderedIds: [String]) {
+        let flags = NSEvent.modifierFlags
+        if flags.contains(.shift), let anchor = lastAnchorEntryId,
+           let a = orderedIds.firstIndex(of: anchor),
+           let b = orderedIds.firstIndex(of: entryId) {
+            let lo = min(a, b)
+            let hi = max(a, b)
+            for id in orderedIds[lo...hi] {
+                selectedEntryIds.insert(id)
+            }
+            lastAnchorEntryId = entryId
+        } else if flags.contains(.command) {
+            if selectedEntryIds.contains(entryId) {
+                selectedEntryIds.remove(entryId)
+            } else {
+                selectedEntryIds.insert(entryId)
+            }
+            lastAnchorEntryId = entryId
+        } else {
+            if selectedEntryIds == [entryId] {
+                selectedEntryIds.removeAll()
+                lastAnchorEntryId = nil
+            } else {
+                selectedEntryIds = [entryId]
+                lastAnchorEntryId = entryId
+            }
+        }
+    }
+
+    private func moveSelectedEntriesToTrash() {
+        let targets = displayEntries.filter { selectedEntryIds.contains($0.id) }
+        selectedEntryIds.removeAll()
+        lastAnchorEntryId = nil
+        for entry in targets {
+            switch entry {
+            case .batchGroup(_, let gid, let name, let members):
+                state.deleteBatchGroup(groupId: gid, groupName: name, memberProjects: members, trashLocalFiles: true)
+            case .single(let p):
+                state.deleteProject(p, trashLocalFiles: true)
+            }
+        }
+    }
+
+    private func batchGroupCard(entryId: String, key: String, groupId: UUID, groupName: String, members: [BilineProject]) -> some View {
+        let totalDuration = members.reduce(0.0) { $0 + max(0, $1.durationSeconds) }
+        let doneCount = members.filter { $0.plan[.exportBurn].isCompleted || $0.plan[.translate].isCompleted }.count
+        let latest = members.map(\.updatedAt).max() ?? Date()
+        let isSelected = selectedEntryIds.contains(entryId)
+        let popoverKey = "group:\(key)"
+
+        return VStack(alignment: .leading, spacing: 11) {
+            HStack(alignment: .top, spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .fill(BilineTheme.warmGold.opacity(0.15))
+                        .frame(width: 36, height: 36)
+                    Image(systemName: "square.stack.3d.up.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(BilineTheme.warmGold)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(groupName)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                            .lineLimit(1)
+                        PillBadge(text: "批量组合 · \(members.count) 条", color: BilineTheme.warmGold)
+                    }
+                    Text("总时长 \(PacificTime.formatTimecode(ms: Int(totalDuration * 1000))) · 已完成 \(doneCount)/\(members.count)")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(members.prefix(3)) { p in
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(p.plan[.exportBurn].isCompleted ? BilineTheme.green : BilineTheme.warmGold.opacity(0.65))
+                            .frame(width: 5.5, height: 5.5)
+                        Text(p.title)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(BilineTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                if members.count > 3 {
+                    Text("…还有 \(members.count - 3) 条视频")
+                        .font(.system(size: 11.5))
+                        .foregroundColor(BilineTheme.textMuted)
+                        .padding(.leading, 11)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(BilineTheme.canvasBg.opacity(0.65))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
+            Spacer(minLength: 0)
+
+            HStack(spacing: 8) {
+                warmGoldActionButton("进入组合 (\(members.count))", icon: "folder.fill", fontSize: 12.5) {
+                    selectedEntryIds.removeAll()
+                    lastAnchorEntryId = nil
+                    state.openedBatchGroupKey = key
+                }
+
+                Button {
+                    loadGroupIntoBatchPipeline(groupId: groupId, groupName: groupName, members: members)
+                } label: {
+                    Text("载入批量")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.regular)
+
+                Spacer(minLength: 4)
+
+                Text(compactCardTime(latest))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(BilineTheme.textMuted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("更新于 \(PacificTime.shortTimestamp(latest))")
+
+                moreActionPopoverButton(popoverKey: popoverKey) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        popoverActionRow("整批载入批量流水线", icon: "square.stack.3d.up") {
+                            activePopoverId = nil
+                            loadGroupIntoBatchPipeline(groupId: groupId, groupName: groupName, members: members)
+                        }
+                        if let first = members.first {
+                            popoverActionRow("在访达中打开素材目录", icon: "folder") {
+                                activePopoverId = nil
+                                state.revealProjectFolderSmart(first)
+                            }
+                        }
+                        Divider().padding(.vertical, 4)
+                        popoverActionRow("整批移入回收站（推荐 · 可还原）", icon: "arrow.uturn.backward.circle.fill", tint: BilineTheme.green, weight: .semibold) {
+                            activePopoverId = nil
+                            state.deleteBatchGroup(groupId: groupId, groupName: groupName, memberProjects: members, trashLocalFiles: true)
+                        }
+                        popoverActionRow("彻底删除整批记录…", icon: "trash.fill", tint: BilineTheme.red, weight: .semibold) {
+                            activePopoverId = nil
+                            pendingPermanentWipe = (title: "批量组合「\(groupName)」", projects: members)
+                        }
+                    }
+                    .padding(8)
+                    .frame(width: 248)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, minHeight: 214, maxHeight: .infinity, alignment: .topLeading)
+        .background(isSelected ? BilineTheme.warmGold.opacity(0.09) : BilineTheme.panelBg)
+        .overlay(
+            RoundedRectangle(cornerRadius: 12)
+                .stroke(isSelected ? BilineTheme.warmGold : BilineTheme.border, lineWidth: isSelected ? 1.8 : 1.0)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            handleCardTap(entryId: entryId, orderedIds: displayEntries.map(\.id)) {
+                state.openedBatchGroupKey = key
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func batchGroupDetailView(groupId: UUID, groupName: String, members: [BilineProject], viewportHeight: CGFloat) -> some View {
+        let selectedMembers = members.filter { selectedEntryIds.contains("member:\($0.id.uuidString)") }
+
+        HStack(spacing: 10) {
+            Button {
+                selectedEntryIds.removeAll()
+                lastAnchorEntryId = nil
+                state.openedBatchGroupKey = nil
+            } label: {
+                Label("返回历史记录", systemImage: "chevron.left")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help("返回历史记录总览（也支持鼠标侧键返回或 ⌘[）")
+
+            HStack(spacing: 7) {
+                Image(systemName: "square.stack.3d.up.fill")
+                    .foregroundColor(BilineTheme.warmGold)
+                Text("批量组合 · \(groupName)")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(BilineTheme.paperWhite)
+                PillBadge(text: "\(members.count) 条视频", color: BilineTheme.warmGold)
+            }
+
+            Spacer()
+
+            warmGoldActionButton("整批载入批量流水线", icon: "play.square.stack") {
+                loadGroupIntoBatchPipeline(groupId: groupId, groupName: groupName, members: members)
+            }
+
+            Button(role: .destructive) {
+                selectedEntryIds.removeAll()
+                lastAnchorEntryId = nil
+                state.openedBatchGroupKey = nil
+                state.deleteBatchGroup(groupId: groupId, groupName: groupName, memberProjects: members, trashLocalFiles: true)
+            } label: {
+                Label("整批移入回收站", systemImage: "trash")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(BilineTheme.red)
+            .controlSize(.regular)
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { clearSelectionImmediately() }
+
+        Divider().background(BilineTheme.borderSubtle)
+
+        // Fixed-height selection bar (zero jump, zero lag)
+        fixedSelectionActionStrip(
+            selectedCount: selectedMembers.count,
+            unitLabel: "条",
+            idleHint: "单击选中 · 空白处左键拖拽框选 · 双击视频直接进工作台 · 鼠标侧键 / ⌘[ 返回上一页",
+            onLoadToBatch: {
+                let added = BatchPipelineStore.shared.enqueue(projects: selectedMembers, store: state.store)
+                clearSelectionImmediately()
+                state.selectedRecordsTab = .batch
+                state.showToast(added > 0 ? "已将所选 \(added) 条视频加入批量流水线" : "所选视频已在批量队列中")
+            },
+            onMoveToTrash: {
+                let toTrash = selectedMembers
+                clearSelectionImmediately()
+                for p in toTrash {
+                    state.deleteProject(p, trashLocalFiles: true)
+                }
+            }
+        )
+
+        marqueeSelectableGridCanvas(minHeight: max(360, viewportHeight - 170)) {
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 340), spacing: 14, alignment: .top)], spacing: 14) {
+                ForEach(members) { project in
+                    let memberEntryId = "member:\(project.id.uuidString)"
+                    projectCard(project, entryId: memberEntryId, siblingIds: members.map { "member:\($0.id.uuidString)" })
+                        .background(cardFrameReporter(id: memberEntryId))
+                }
+            }
+        }
+    }
+
+    private func loadGroupIntoBatchPipeline(groupId: UUID, groupName: String, members: [BilineProject]) {
+        let batch = BatchPipelineStore.shared
+        batch.activeBatchGroupId = groupId
+        batch.activeBatchGroupName = groupName
+        let added = batch.enqueue(projects: members, store: state.store)
+        state.selectedRecordsTab = .batch
+        state.showToast(added > 0 ? "已将「\(groupName)」中 \(added) 条视频载入批量流水线" : "该组合的视频已在批量队列中")
+    }
+
+    private func projectCard(_ project: BilineProject, entryId: String? = nil, siblingIds: [String]? = nil) -> some View {
+        let isOpenInStudio = state.activeProject?.id == project.id
+        let cardKey = entryId ?? "single:\(project.id.uuidString)"
+        let isSelected = selectedEntryIds.contains(cardKey)
         let cacheBytes = state.projectLocalFilesBytes(for: project.id)
+        let popoverKey = "proj:\(project.id.uuidString)"
+
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(project.title)
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                         .lineLimit(2)
                     Text("\(project.width)×\(project.height) · \(Int(project.fps.rounded()))fps · \(PacificTime.formatTimecode(ms: Int(project.durationSeconds * 1000)))")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(BilineTheme.textMuted)
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .lineLimit(1)
                     if let folderLabel = state.activeProjectSourceDirectoryLabel(project) {
                         HStack(spacing: 4) {
                             Image(systemName: "folder")
-                                .font(.system(size: 9.5))
+                                .font(.system(size: 11))
                             Text(folderLabel)
-                                .font(.system(size: 10.5))
+                                .font(.system(size: 12))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                         }
-                        .foregroundColor(BilineTheme.textSecondary)
+                        .foregroundColor(BilineTheme.textMuted)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 VStack(alignment: .trailing, spacing: 4) {
-                    PillBadge(
-                        text: project.sourceKind == "youtube" ? "YouTube" : "本地视频",
-                        color: project.sourceKind == "youtube" ? BilineTheme.red : BilineTheme.teal
-                    )
+                    if isOpenInStudio {
+                        HStack(spacing: 4) {
+                            Circle().fill(BilineTheme.green).frame(width: 6, height: 6)
+                            Text("工作台中")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(BilineTheme.green)
+                        }
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(BilineTheme.green.opacity(0.13))
+                        .clipShape(Capsule())
+                    } else {
+                        PillBadge(
+                            text: project.sourceKind == "youtube" ? "YouTube" : "本地视频",
+                            color: project.sourceKind == "youtube" ? BilineTheme.red : BilineTheme.teal
+                        )
+                    }
                     if cacheBytes > 0 {
                         PillBadge(text: "缓存 \(AppState.formatBytes(cacheBytes))", color: BilineTheme.warmGold)
                     }
                 }
             }
 
-            HStack(spacing: 5) {
+            // Crisp Single-Line 2-Char Stage Pills (Guaranteed Never Wraps to 2 Lines!)
+            HStack(spacing: 6) {
                 ForEach(PipelineStage.allCases, id: \.self) { st in
                     let act = project.plan[st]
-                    Text(st.title)
-                        .font(.system(size: 10, weight: .medium))
-                        .foregroundColor(stageColor(act))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(stageColor(act).opacity(0.13))
-                        .clipShape(Capsule())
+                    let col = stageColor(act)
+                    HStack(spacing: 3) {
+                        if act.isCompleted {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        Text(st.compactLabel)
+                            .font(.system(size: 11.5, weight: act.isCompleted ? .semibold : .medium))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
+                    .foregroundColor(col)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3.5)
+                    .background(col.opacity(0.13))
+                    .clipShape(Capsule())
                 }
+                Spacer(minLength: 0)
             }
 
-            HStack(spacing: 7) {
-                Text("更新于 \(PacificTime.shortTimestamp(project.updatedAt))")
-                    .font(.system(size: 10.5))
-                    .foregroundColor(BilineTheme.textMuted)
-                Spacer()
+            Spacer(minLength: 0)
 
-                Button(isActive ? "进入工作台" : "打开") {
+            // Clean Full-Width Footer Bar — Zero Truncated Buttons, Every Card Has Crisp Warm-Gold 「进工作台」!
+            HStack(spacing: 8) {
+                warmGoldActionButton("进工作台", icon: "arrow.up.right.square", fontSize: 12.5) {
                     guard state.openProject(project) else { return }
                     state.selectedSection = .studio
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(isActive ? BilineTheme.warmGoldDim : BilineTheme.cardElevated)
-                .controlSize(.small)
 
                 Button {
                     state.revealProjectFolderSmart(project)
                 } label: {
-                    Label("打开文件夹", systemImage: "folder")
-                        .font(.system(size: 11, weight: .medium))
+                    Label("访达", systemImage: "folder")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("一键在访达中打开该工程所在文件夹")
+                .controlSize(.regular)
+                .help("在访达中打开该视频所在文件夹")
 
-                Menu {
-                    Button {
-                        openWindow(id: "workspace", value: WorkspaceTarget(projectID: project.id))
-                    } label: {
-                        Label("在新窗口中打开（多片并行）", systemImage: "macwindow.badge.plus")
-                    }
-                    Divider()
-                    if project.videoPath != nil || project.sourceSubtitlePath != nil {
-                        Button("在访达中定位原视频 / 字幕") {
-                            state.revealProjectSourceInFinder(project)
+                Spacer(minLength: 4)
+
+                Text(compactCardTime(project.updatedAt))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(BilineTheme.textMuted)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .help("更新于 \(PacificTime.shortTimestamp(project.updatedAt))")
+
+                moreActionPopoverButton(popoverKey: popoverKey) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        popoverActionRow("在新窗口独立打开", icon: "macwindow.badge.plus") {
+                            activePopoverId = nil
+                            openWindow(id: "workspace", value: WorkspaceTarget(projectID: project.id))
+                        }
+                        if project.videoPath != nil {
+                            popoverActionRow("加入批量流水线", icon: "square.stack.3d.up") {
+                                activePopoverId = nil
+                                _ = BatchPipelineStore.shared.enqueue(projects: [project], store: state.store)
+                                state.selectedRecordsTab = .batch
+                                state.showToast("已将「\(project.title)」加入批量流水线")
+                            }
+                        }
+                        if project.videoPath != nil || project.sourceSubtitlePath != nil {
+                            popoverActionRow("复制原文件路径", icon: "doc.on.doc") {
+                                activePopoverId = nil
+                                state.copyProjectSourcePath(project)
+                            }
+                        }
+                        Divider().padding(.vertical, 4)
+                        popoverActionRow("移入回收站（推荐 · 可还原）", icon: "arrow.uturn.backward.circle.fill", tint: BilineTheme.green, weight: .semibold) {
+                            activePopoverId = nil
+                            state.deleteProject(project, trashLocalFiles: true)
+                        }
+                        popoverActionRow("彻底删除记录…", icon: "trash.fill", tint: BilineTheme.red, weight: .semibold) {
+                            activePopoverId = nil
+                            pendingPermanentWipe = (title: project.title, projects: [project])
                         }
                     }
-                    Button("打开工程缓存工作区 (Biline_Work)") {
-                        state.revealProjectWorkspaceInFinder(project)
-                    }
-                    Button("复制原视频路径") {
-                        state.copyProjectSourcePath(project)
-                    }
-                    Divider()
-                    if cacheBytes > 0 {
-                        Button("仅清理临时缓存（\(AppState.formatBytes(cacheBytes)) · 不删记录与原片）") {
-                            _ = state.trashProjectLocalFiles(for: project)
-                        }
-                    }
-                    Button("移除记录并清理缓存（推荐 · 不删原视频）", role: .destructive) {
-                        state.deleteProject(project, trashLocalFiles: true)
-                    }
-                    Button("仅移除历史记录（保留本地缓存）") {
-                        state.deleteProject(project, trashLocalFiles: false)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(BilineTheme.textSecondary)
-                        .frame(width: 26, height: 22)
-                        .background(BilineTheme.cardBg)
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .padding(8)
+                    .frame(width: 236)
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("更多操作：在新窗口并行打开、清理缓存或移除记录")
             }
         }
         .padding(14)
-        .background(isActive ? BilineTheme.cardSelectedBg : BilineTheme.panelBg)
+        .frame(maxWidth: .infinity, minHeight: 214, maxHeight: .infinity, alignment: .topLeading)
+        .background(isSelected ? BilineTheme.warmGold.opacity(0.09) : BilineTheme.panelBg)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(isActive ? BilineTheme.warmGold.opacity(0.7) : BilineTheme.border, lineWidth: isActive ? 1.5 : 1)
+                .stroke(isSelected ? BilineTheme.warmGold : BilineTheme.border, lineWidth: isSelected ? 1.8 : 1.0)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12))
+        .contentShape(Rectangle())
+        .onTapGesture {
+            handleCardTap(entryId: cardKey, orderedIds: siblingIds ?? displayEntries.map(\.id)) {
+                guard state.openProject(project) else { return }
+                state.selectedSection = .studio
+            }
+        }
+    }
+
+    private func warmGoldActionButton(
+        _ title: String,
+        icon: String,
+        fontSize: CGFloat = 13,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.system(size: fontSize - 0.5, weight: .semibold))
+                Text(title)
+                    .font(.system(size: fontSize, weight: .semibold))
+            }
+            .foregroundColor(.white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5.5)
+            .background(
+                LinearGradient(
+                    colors: [BilineTheme.warmGold, BilineTheme.warmGoldDim],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .stroke(Color.white.opacity(0.22), lineWidth: 0.7)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .shadow(color: BilineTheme.warmGoldDim.opacity(0.24), radius: 2, y: 1)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func compactCardTime(_ date: Date) -> String {
+        let full = PacificTime.shortTimestamp(date)
+        return full.replacingOccurrences(of: " PST", with: "")
+            .replacingOccurrences(of: " PDT", with: "")
+    }
+
+    private func moreActionPopoverButton<Content: View>(
+        popoverKey: String,
+        @ViewBuilder content: @escaping () -> Content
+    ) -> some View {
+        Button {
+            activePopoverId = (activePopoverId == popoverKey) ? nil : popoverKey
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(BilineTheme.textSecondary)
+                .frame(width: 28, height: 26)
+                .background(BilineTheme.cardBg)
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(BilineTheme.border, lineWidth: 0.9))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .help("更多操作")
+        .popover(
+            isPresented: Binding(
+                get: { activePopoverId == popoverKey },
+                set: { if !$0 && activePopoverId == popoverKey { activePopoverId = nil } }
+            ),
+            arrowEdge: .bottom
+        ) {
+            content()
+                .background(BilineTheme.panelBg)
+                .preferredColorScheme(state.preferredSwiftUIScheme)
+        }
+    }
+
+    private func popoverActionRow(
+        _ title: String,
+        icon: String,
+        tint: Color? = nil,
+        weight: Font.Weight = .medium,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(tint ?? BilineTheme.textSecondary)
+                    .frame(width: 18)
+                Text(title)
+                    .font(.system(size: 13, weight: weight))
+                    .foregroundColor(tint ?? BilineTheme.paperWhite)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color.primary.opacity(0.001))
+            .contentShape(Rectangle())
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
     }
 
     private func stageColor(_ action: StageAction) -> Color {
@@ -425,11 +1260,280 @@ struct ProjectLibraryView: View {
                 }
             }
             guard !collected.isEmpty else { return }
-            await state.handleDroppedFileURLs(collected) { newProjectId in
+            await state.handleDroppedFileURLs(collected, allowAutoNewWindow: false) { newProjectId in
                 openWindow(id: "workspace", value: WorkspaceTarget(projectID: newProjectId))
             }
         }
         return true
+    }
+}
+
+// MARK: - Biline Two-Step Safe Trash Bin View (Restore or Step-2 Confirmed Permanent Delete + Custom Path)
+
+struct TrashBinView: View {
+    @EnvironmentObject var state: AppState
+    @State private var itemPendingPermanentDelete: BilineTrashItem? = nil
+    @State private var showEmptyConfirmSheet = false
+
+    var body: some View {
+        let totalBytes = state.trashItems.reduce(Int64(0)) { $0 + $1.totalFileBytes }
+
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                // Header
+                HStack(alignment: .center, spacing: 12) {
+                    HStack(spacing: 7) {
+                        Text("回收站")
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        if !state.trashItems.isEmpty {
+                            PillBadge(text: "\(state.trashItems.count) 项待确认", color: BilineTheme.red)
+                        }
+                        BilineInfoTip(text: "两步防误删保护：删除的历史工程、批量组合或替换后的原视频会先安全暂存在这里；随时可「还原」，只有在这里二次确认「彻底删除」后才会清理。")
+                    }
+                    Spacer()
+
+                    if !state.trashItems.isEmpty {
+                        Button {
+                            state.restoreAllTrashItems()
+                        } label: {
+                            Label("全部还原", systemImage: "arrow.uturn.backward.circle")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(BilineTheme.green)
+                        .controlSize(.regular)
+
+                        Button(role: .destructive) {
+                            showEmptyConfirmSheet = true
+                        } label: {
+                            Label("清空回收站…", systemImage: "trash.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.red)
+                        .controlSize(.regular)
+                    }
+                }
+
+                // Configurable Trash Directory Card
+                HStack(spacing: 10) {
+                    Image(systemName: "externaldrive.badge.checkmark")
+                        .font(.system(size: 15))
+                        .foregroundColor(BilineTheme.warmGold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text("回收站存放位置")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(BilineTheme.paperWhite)
+                            PillBadge(
+                                text: state.settings.trashStorageMode == .customFolder ? "自定义路径" : "默认路径",
+                                color: state.settings.trashStorageMode == .customFolder ? BilineTheme.green : BilineTheme.textMuted
+                            )
+                            if totalBytes > 0 {
+                                PillBadge(text: "占用 \(AppState.formatBytes(totalBytes))", color: BilineTheme.warmGold)
+                            }
+                        }
+                        Text(state.displayTrashRootPath)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(BilineTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+                    Spacer()
+
+                    Button("更改位置…") {
+                        state.chooseCustomTrashRoot()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+
+                    if state.settings.trashStorageMode == .customFolder {
+                        Button("恢复默认") {
+                            state.setTrashStorageMode(.appDefault)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.regular)
+                    }
+
+                    Button {
+                        state.revealTrashRootInFinder()
+                    } label: {
+                        Label("访达打开", systemImage: "folder")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.regular)
+                }
+                .padding(14)
+                .background(BilineTheme.panelBg)
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(BilineTheme.border, lineWidth: 0.9))
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                if state.trashItems.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "checkmark.shield.fill")
+                            .font(.system(size: 32))
+                            .foregroundColor(BilineTheme.green.opacity(0.85))
+                        Text("回收站是空的")
+                            .font(.system(size: 15.5, weight: .bold))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        Text("以后删除历史工程、批量组合，或在烧录时选择替换原视频，都会先安全进入这里，不怕误删。")
+                            .font(.system(size: 13))
+                            .foregroundColor(BilineTheme.textSecondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 54)
+                    .background(BilineTheme.panelBg.opacity(0.6))
+                    .overlay(RoundedRectangle(cornerRadius: 14).stroke(BilineTheme.borderSubtle, lineWidth: 0.8))
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                } else {
+                    VStack(spacing: 10) {
+                        ForEach(state.trashItems) { item in
+                            trashItemRow(item)
+                        }
+                    }
+                }
+            }
+            .padding(20)
+        }
+        .background(BilineTheme.canvasBg)
+        .sheet(item: $itemPendingPermanentDelete) { item in
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 9) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 22))
+                        .foregroundColor(BilineTheme.red)
+                    Text("第二步确认：彻底删除")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                }
+
+                Text("确认彻底删除「\(item.title)」吗？\n软件内的历史记录与字幕快照将被永久清除，不再可从 Biline 回收站还原；暂存的实体文件会交由 macOS 系统废纸篓兜底。")
+                    .font(.system(size: 13))
+                    .foregroundColor(BilineTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Spacer()
+                    Button("取消") { itemPendingPermanentDelete = nil }
+                        .buttonStyle(.bordered)
+                    Button("确认彻底删除", role: .destructive) {
+                        let target = item
+                        itemPendingPermanentDelete = nil
+                        state.permanentlyDeleteTrashItem(target)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.red)
+                }
+            }
+            .padding(20)
+            .frame(width: 460)
+            .background(BilineTheme.canvasBg)
+            .preferredColorScheme(state.preferredSwiftUIScheme)
+        }
+        .sheet(isPresented: $showEmptyConfirmSheet) {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 9) {
+                    Image(systemName: "trash.circle.fill")
+                        .font(.system(size: 22))
+                        .foregroundColor(BilineTheme.red)
+                    Text("第二步确认：清空整个回收站")
+                        .font(.system(size: 16, weight: .bold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                }
+
+                Text("将永久清除回收站内全部 \(state.trashItems.count) 项记录（无法再从软件内一键还原）。暂存于回收站文件夹中的实体文件将统一移交 macOS 系统废纸篓。")
+                    .font(.system(size: 13))
+                    .foregroundColor(BilineTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Spacer()
+                    Button("取消") { showEmptyConfirmSheet = false }
+                        .buttonStyle(.bordered)
+                    Button("确认彻底清空", role: .destructive) {
+                        showEmptyConfirmSheet = false
+                        state.emptyBilineTrash()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.red)
+                }
+            }
+            .padding(20)
+            .frame(width: 470)
+            .background(BilineTheme.canvasBg)
+            .preferredColorScheme(state.preferredSwiftUIScheme)
+        }
+    }
+
+    private func trashItemRow(_ item: BilineTrashItem) -> some View {
+        let badgeColor: Color = {
+            switch item.kind {
+            case .batchGroup: return BilineTheme.warmGold
+            case .project: return BilineTheme.teal
+            case .sourceVideo: return BilineTheme.red
+            }
+        }()
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(badgeColor.opacity(0.14))
+                    .frame(width: 36, height: 36)
+                Image(systemName: item.kind == .batchGroup ? "square.stack.3d.up.fill" : (item.kind == .sourceVideo ? "film.fill" : "doc.text.fill"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(badgeColor)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 7) {
+                    Text(item.title)
+                        .font(.system(size: 14.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    PillBadge(text: item.kind.label, color: badgeColor)
+                }
+                HStack(spacing: 8) {
+                    if !item.detail.isEmpty {
+                        Text(item.detail)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(BilineTheme.textSecondary)
+                    }
+                    Text("移入于 \(PacificTime.shortTimestamp(item.deletedAt))")
+                        .font(.system(size: 12))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+            }
+            Spacer()
+
+            Button {
+                state.restoreTrashItem(item)
+            } label: {
+                Label("还原", systemImage: "arrow.uturn.backward")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(BilineTheme.green)
+            .controlSize(.regular)
+
+            Button(role: .destructive) {
+                itemPendingPermanentDelete = item
+            } label: {
+                Label("彻底删除…", systemImage: "trash")
+                    .font(.system(size: 13, weight: .semibold))
+            }
+            .buttonStyle(.bordered)
+            .tint(BilineTheme.red)
+            .controlSize(.regular)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(BilineTheme.panelBg)
+        .overlay(RoundedRectangle(cornerRadius: 11).stroke(BilineTheme.border, lineWidth: 0.9))
+        .clipShape(RoundedRectangle(cornerRadius: 11))
     }
 }
 
@@ -1315,6 +2419,16 @@ struct TranslateAndPolishSheet: View {
     @State private var fixObviousASRTypos: Bool = true
     @State private var forceBypassCache: Bool = false
     @State private var videoSummaryDraft: String = ""
+    @State private var targetLanguageChoice: TranslationTargetLanguage = .zhHans
+    @State private var customTargetLanguageDraft: String = ""
+
+    private var targetLanguage: String {
+        if targetLanguageChoice == .custom {
+            let trimmed = customTargetLanguageDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? TranslationTargetLanguage.en.rawValue : trimmed
+        }
+        return targetLanguageChoice.rawValue
+    }
 
     private var usesEditorialPipeline: Bool {
         mode == .translateAndPolish || mode == .polishExisting
@@ -1409,7 +2523,8 @@ struct TranslateAndPolishSheet: View {
                     modelId: selectedModelId,
                     style: selectedStyle,
                     fixObviousASRTypos: fixObviousASRTypos,
-                    maxZhChars: maxZh,
+                    targetLanguage: targetLanguage,
+                    maxZhChars: TranslationPipeline.isEnglishTarget(targetLanguage) ? maxSrc : maxZh,
                     windowSize: 32,
                     forceBypassCache: forceBypassCache
                 )
@@ -1421,8 +2536,8 @@ struct TranslateAndPolishSheet: View {
                     glossary: chosenGlossary,
                     provider: selectedProvider,
                     modelId: selectedModelId,
-                    targetLanguage: project.targetLanguage,
-                    maxZhChars: maxZh,
+                    targetLanguage: targetLanguage,
+                    maxZhChars: TranslationPipeline.isEnglishTarget(targetLanguage) ? maxSrc : maxZh,
                     chunkSize: state.settings.chunkSizeCues,
                     forceBypassCache: forceBypassCache
                 )
@@ -1579,6 +2694,41 @@ struct TranslateAndPolishSheet: View {
 
             // Block 3: ONE Unified macOS Settings-Style Grouped Card (Hairline Inset Dividers)
             VStack(spacing: 0) {
+                // Row 0: Target Language (15 World Languages + Custom Free-Form Language!)
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        Text("翻译成")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundColor(BilineTheme.paperWhite)
+                            .frame(width: 58, alignment: .leading)
+
+                        Picker("", selection: $targetLanguageChoice) {
+                            ForEach(TranslationTargetLanguage.translationTargets) { lang in
+                                Text(lang.displayName).tag(lang)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 148)
+
+                        if targetLanguageChoice == .custom {
+                            TextField("输入任意语言（如：粤语、荷兰语、Hindi）", text: $customTargetLanguageDraft)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 12))
+                        } else {
+                            Text("译文写入译文轨 · 原文保留在原文轨（样式中可自由切换上下顺序）")
+                                .font(.system(size: 11))
+                                .foregroundColor(BilineTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 13)
+                .padding(.vertical, 9)
+
+                Divider().opacity(0.5).padding(.leading, 13)
+
                 // Row 1: Engine + Model
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 10) {
@@ -1991,6 +3141,11 @@ struct TranslateAndPolishSheet: View {
                     if var p = state.activeProject {
                         p.videoSummary = videoSummaryDraft
                         p.selectedGlossaryPackId = selectedGlossaryPackId
+                        p.targetLanguage = targetLanguage
+                        if TranslationPipeline.isEnglishTarget(targetLanguage) {
+                            p.workflowMode = .bilingual
+                            p.customStyle = SimplifiedChineseConverter.bilingualChineseEnglishStyle(from: p.customStyle)
+                        }
                         state.activeProject = p
                         guard state.persistActiveProject() else { return }
                     }
@@ -2063,6 +3218,18 @@ struct TranslateAndPolishSheet: View {
             if let p = state.activeProject {
                 selectedGlossaryPackId = p.selectedGlossaryPackId
                 videoSummaryDraft = p.videoSummary
+                let parsed = TranslationTargetLanguage.from(code: p.targetLanguage)
+                if parsed == .custom {
+                    targetLanguageChoice = .custom
+                    customTargetLanguageDraft = p.targetLanguage
+                } else if parsed != .none && parsed != .zhHans {
+                    targetLanguageChoice = parsed
+                } else if SimplifiedChineseConverter.isPredominantlyChinese(state.cues)
+                    && state.cues.allSatisfy({ $0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || $0.targetText == $0.sourceText }) {
+                    targetLanguageChoice = .en
+                } else {
+                    targetLanguageChoice = .zhHans
+                }
             }
             switch state.translateSheetInitialScope {
             case .untranslatedOnly:
@@ -2161,12 +3328,15 @@ struct ExportBurnSheet: View {
     @State private var baseFileName: String = ""
     @State private var outputDir: URL = FileManager.default.urls(for: .desktopDirectory, in: .userDomainMask).first!
     @State private var exportMode: SubtitleExportMode = .bilingual
-    @State private var includeASS: Bool = true
+    @State private var includeASS: Bool = false
     @State private var includeSRT: Bool = true
     @State private var includeVTT: Bool = false
+    @State private var includeTXT: Bool = false
+    @State private var showMoreExportOptions: Bool = false
     @State private var deliveryPreset: BurnDeliveryPreset = .universalMP4
     @State private var qualityTier: QualityTier = .transparent
     @State private var normalizeAudioForNLE: Bool = true
+    @State private var trashOriginalAfterBurn: Bool = false
     @State private var revealInFinder: Bool = true
 
     private var burnOptions: BurnCustomOptions {
@@ -2231,6 +3401,7 @@ struct ExportBurnSheet: View {
             includeASS ? "\(sanitizedBase).ass" : nil,
             includeSRT ? "\(sanitizedBase).srt" : nil,
             includeVTT ? "\(sanitizedBase).vtt" : nil,
+            includeTXT ? "\(sanitizedBase)_逐字稿.txt" : nil,
         ].compactMap { $0 }
     }
 
@@ -2319,15 +3490,13 @@ struct ExportBurnSheet: View {
         }()
 
         VStack(alignment: .leading, spacing: 15) {
-            // 1. Clean Header + Frameless Circular Close (Zero Focus Ring)
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
+            // 1. Clean Header + Quiet Info Tip + Frameless Close
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 5) {
                     Text("导出成片与字幕")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("硬字幕输出为 SDR Rec.709。试读只检查开头，不保证整段或剪辑软件兼容。")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(BilineTheme.textSecondary)
+                    BilineInfoTip(text: "硬字幕成片统一输出为达芬奇全兼容的 SDR Rec.709 规格；如原片为 HDR，下方会自动弹出色调确认。")
                 }
                 Spacer()
                 Button { dismiss() } label: {
@@ -2421,7 +3590,7 @@ struct ExportBurnSheet: View {
 
                         Divider().opacity(0.5).padding(.leading, 13)
 
-                        // Row B: Clean Single-Row File Naming + Compact Quick Suffix Menu
+                        // Row B: Clean Single-Row File Naming
                         HStack(spacing: 8) {
                             Text("文件命名")
                                 .font(.system(size: 12, weight: .medium))
@@ -2437,90 +3606,6 @@ struct ExportBurnSheet: View {
                                 .background(BilineTheme.canvasBg)
                                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(BilineTheme.border, lineWidth: 0.7))
                                 .clipShape(RoundedRectangle(cornerRadius: 7))
-
-                            Menu {
-                                Button("恢复原片名") {
-                                    baseFileName = (state.activeProject?.title ?? "Biline_Output")
-                                        .replacingOccurrences(of: "/", with: "_")
-                                        .replacingOccurrences(of: ":", with: "-")
-                                }
-                                Divider()
-                                Button("+ _硬字幕") {
-                                    if !baseFileName.hasSuffix("_硬字幕") { baseFileName += "_硬字幕" }
-                                }
-                                Button("+ _双语") {
-                                    if !baseFileName.hasSuffix("_双语") { baseFileName += "_双语" }
-                                }
-                                Button("+ _中文字幕") {
-                                    if !baseFileName.hasSuffix("_中文字幕") { baseFileName += "_中文字幕" }
-                                }
-                                Button("+ _\(pstDateTag())") {
-                                    let tag = "_\(pstDateTag())"
-                                    if !baseFileName.hasSuffix(tag) { baseFileName += tag }
-                                }
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Text("加后缀")
-                                        .font(.system(size: 11, weight: .medium))
-                                    Image(systemName: "chevron.down")
-                                        .font(.system(size: 8.5, weight: .semibold))
-                                }
-                                .foregroundColor(BilineTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(BilineTheme.cardBg)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                            .menuStyle(.borderlessButton)
-                            .menuIndicator(.hidden)
-                            .fixedSize()
-                        }
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 8.5)
-
-                        Divider().opacity(0.5).padding(.leading, 13)
-
-                        // Row C: Language Mode + Pop-up Save Dialog Toggle + Reveal in Finder
-                        HStack(spacing: 10) {
-                            Text("导出语言")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundColor(BilineTheme.paperWhite)
-                                .frame(width: 58, alignment: .leading)
-
-                            Picker("", selection: $exportMode) {
-                                ForEach(SubtitleExportMode.allCases, id: \.self) { m in
-                                    Text(m.label).tag(m)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .controlSize(.small)
-                            .frame(maxWidth: 270)
-
-                            Spacer()
-
-                            HStack(spacing: 5) {
-                                Text("导出时弹窗选路径")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(BilineTheme.textSecondary)
-                                Toggle("", isOn: askLocationBinding)
-                                    .labelsHidden()
-                                    .toggleStyle(.switch)
-                                    .controlSize(.small)
-                                    .tint(BilineTheme.warmGoldDim)
-                            }
-                            .help("开启后，点右下角导出按钮会先弹出 macOS 保存窗口，方便随手指定位置和文件名")
-
-                            HStack(spacing: 5) {
-                                Text("完成后定位")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(BilineTheme.textSecondary)
-                                Toggle("", isOn: $revealInFinder)
-                                    .labelsHidden()
-                                    .toggleStyle(.switch)
-                                    .controlSize(.small)
-                                    .tint(BilineTheme.warmGoldDim)
-                            }
                         }
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8.5)
@@ -2539,94 +3624,43 @@ struct ExportBurnSheet: View {
                                 }
                             }
 
-                            // Unified Telemetry + Direct Quality Tier Selector (Zero Hidden Accordions!)
-                            VStack(spacing: 0) {
-                                HStack(spacing: 12) {
-                                    if let est = burnEstimate {
-                                        telemetryCell(
-                                            icon: "clock.fill",
-                                            label: "预计烧录耗时",
-                                            value: est.formattedDurationRange,
-                                            accent: BilineTheme.warmGold
-                                        )
-                                        Divider().frame(height: 24).opacity(0.5)
-                                        telemetryCell(
-                                            icon: "internaldrive.fill",
-                                            label: sourceFileBytes.map { "预计成片（原片 \(AppState.formatBytes($0))）" } ?? "按目标码率估算",
-                                            value: est.formattedFileSize,
-                                            accent: BilineTheme.paperWhite
-                                        )
-                                        Divider().frame(height: 24).opacity(0.5)
-                                        telemetryCell(
-                                            icon: "sparkles.tv.fill",
-                                            label: "目标码率",
-                                            value: deliveryPreset == .resolveProResMOV ? "ProRes 422 LT" : "\(targetBitrateMbpsText) · Rec.709",
-                                            accent: BilineTheme.green
-                                        )
-                                    }
-                                    Spacer()
-                                    Button {
-                                        dismiss()
-                                        state.selectedSection = .studio
-                                        state.showStyleInspector = true
-                                    } label: {
-                                        HStack(spacing: 4) {
-                                            Circle()
-                                                .fill(Color(hex: style.chineseTop.colorHex))
-                                                .frame(width: 8, height: 8)
-                                            Text("调样式")
-                                                .font(.system(size: 11, weight: .medium))
-                                        }
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .controlSize(.small)
-                                    .help("当前样式：\(style.name)")
+                            // Compact 1-Row Telemetry Strip (Pro Codec/Audio Options Collapsed Below)
+                            HStack(spacing: 12) {
+                                if let est = burnEstimate {
+                                    telemetryCell(
+                                        icon: "clock.fill",
+                                        label: "预计耗时",
+                                        value: est.formattedDurationRange,
+                                        accent: BilineTheme.warmGold
+                                    )
+                                    Divider().frame(height: 24).opacity(0.5)
+                                    telemetryCell(
+                                        icon: "internaldrive.fill",
+                                        label: sourceFileBytes.map { "预计成片（原片 \(AppState.formatBytes($0))）" } ?? "预计成片",
+                                        value: est.formattedFileSize,
+                                        accent: BilineTheme.paperWhite
+                                    )
                                 }
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 9)
-
-                                Divider().opacity(0.5).padding(.leading, 13)
-
-                                HStack(spacing: 12) {
-                                    if deliveryPreset != .resolveProResMOV {
-                                        HStack(spacing: 8) {
-                                            Text("画质与体积")
-                                                .font(.system(size: 11.5, weight: .medium))
-                                                .foregroundColor(BilineTheme.textSecondary)
-                                            Picker("", selection: $qualityTier) {
-                                                ForEach(QualityTier.allCases) { tier in
-                                                    Text(tier.title).tag(tier)
-                                                }
-                                            }
-                                            .pickerStyle(.segmented)
-                                            .controlSize(.small)
-                                            .frame(width: 224)
-                                        }
-                                    } else {
-                                        Text("ProRes 422 LT + 48kHz PCM（剪辑中间片标准）")
-                                            .font(.system(size: 11))
-                                            .foregroundColor(BilineTheme.textSecondary)
-                                    }
-
-                                    Spacer()
-
-                                    if deliveryPreset != .resolveProResMOV {
-                                        HStack(spacing: 5) {
-                                            Text("达芬奇音频兼容 (48kHz)")
-                                                .font(.system(size: 11))
-                                                .foregroundColor(BilineTheme.textSecondary)
-                                            Toggle("", isOn: $normalizeAudioForNLE)
-                                                .labelsHidden()
-                                                .toggleStyle(.switch)
-                                                .controlSize(.small)
-                                                .tint(BilineTheme.warmGoldDim)
-                                        }
-                                        .help("将 Opus / 44.1kHz 等音轨统一为 48kHz AAC，确保能顺利导入达芬奇")
+                                Spacer()
+                                Button {
+                                    dismiss()
+                                    state.selectedSection = .studio
+                                    state.showStyleInspector = true
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Circle()
+                                            .fill(Color(hex: style.chineseTop.colorHex))
+                                            .frame(width: 8, height: 8)
+                                        Text("调样式")
+                                            .font(.system(size: 11, weight: .medium))
                                     }
                                 }
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("当前样式：\(style.name)")
                             }
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 9)
                             .background(BilineTheme.panelBg)
                             .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
                             .clipShape(RoundedRectangle(cornerRadius: 10))
@@ -2644,16 +3678,17 @@ struct ExportBurnSheet: View {
                         }
                     }
 
-                    // 5. Compact 1-Row Subtitle Format Picker (When Exporting Subtitles)
+                    // 5. Compact 1-Row Subtitle Format Picker (Includes Plain-Text Transcript .txt!)
                     if includesSubs {
-                        HStack(spacing: 10) {
-                            Text("字幕格式")
+                        HStack(spacing: 8) {
+                            Text("导出格式")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
                                 .frame(width: 58, alignment: .leading)
-                            subFormatPill(title: "ASS 特效（含样式）", isOn: $includeASS)
-                            subFormatPill(title: "SRT 通用（剪辑/YouTube）", isOn: $includeSRT)
-                            subFormatPill(title: "VTT 网页", isOn: $includeVTT)
+                            subFormatPill(title: "SRT 通用", isOn: $includeSRT)
+                            subFormatPill(title: "ASS 样式", isOn: $includeASS)
+                            subFormatPill(title: "TXT 逐字稿", isOn: $includeTXT)
+                            subFormatPill(title: "VTT", isOn: $includeVTT)
                             Spacer(minLength: 0)
                         }
                         .padding(.horizontal, 13)
@@ -2662,6 +3697,119 @@ struct ExportBurnSheet: View {
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
+
+                    // 6. Collapsible Pro Options (Language Track, Filename Suffix, Bitrate Tier, 48kHz NLE Audio, Save Prompt)
+                    DisclosureGroup(isExpanded: $showMoreExportOptions) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack(spacing: 10) {
+                                Text("字幕轨道")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                                    .frame(width: 60, alignment: .leading)
+                                Picker("", selection: $exportMode) {
+                                    ForEach(SubtitleExportMode.allCases, id: \.self) { m in
+                                        Text(m.label).tag(m)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                                .controlSize(.small)
+                                .frame(maxWidth: 290)
+                                Spacer()
+                                Menu("加后缀") {
+                                    Button("恢复原片名") {
+                                        baseFileName = (state.activeProject?.title ?? "Biline_Output")
+                                            .replacingOccurrences(of: "/", with: "_")
+                                            .replacingOccurrences(of: ":", with: "-")
+                                    }
+                                    Divider()
+                                    Button("+ _硬字幕") { if !baseFileName.hasSuffix("_硬字幕") { baseFileName += "_硬字幕" } }
+                                    Button("+ _双语") { if !baseFileName.hasSuffix("_双语") { baseFileName += "_双语" } }
+                                    Button("+ _中文字幕") { if !baseFileName.hasSuffix("_中文字幕") { baseFileName += "_中文字幕" } }
+                                    Button("+ _\(pstDateTag())") {
+                                        let tag = "_\(pstDateTag())"
+                                        if !baseFileName.hasSuffix(tag) { baseFileName += tag }
+                                    }
+                                }
+                                .controlSize(.small)
+                                .fixedSize()
+                            }
+
+                            if includesVideo && deliveryPreset != .resolveProResMOV {
+                                HStack(spacing: 10) {
+                                    Text("码率档位")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundColor(BilineTheme.textSecondary)
+                                        .frame(width: 60, alignment: .leading)
+                                    Picker("", selection: $qualityTier) {
+                                        ForEach(QualityTier.allCases) { tier in
+                                            Text(tier.title).tag(tier)
+                                        }
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .controlSize(.small)
+                                    .frame(width: 224)
+                                    Text("\(targetBitrateMbpsText) · Rec.709")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundColor(BilineTheme.textMuted)
+                                    Spacer()
+                                }
+                            }
+
+                            if let project = state.activeProject {
+                                HStack(spacing: 10) {
+                                    Text("字幕标点")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(BilineTheme.textSecondary)
+                                        .frame(width: 60, alignment: .leading)
+                                    Picker("", selection: Binding(
+                                        get: { project.customStyle.punctuationStyle },
+                                        set: { val in state.editStyle(for: project.id) { $0.punctuationStyle = val } }
+                                    )) {
+                                        ForEach(SubtitlePunctuationStyle.allCases) { p in
+                                            Text(p.label).tag(p)
+                                        }
+                                    }
+                                    .labelsHidden()
+                                    .frame(width: 210)
+                                    Spacer()
+                                }
+                            }
+
+                            HStack(spacing: 16) {
+                                if includesVideo {
+                                    HStack(spacing: 4) {
+                                        Toggle("烧完移原片进废纸篓（沿用原名）", isOn: $trashOriginalAfterBurn)
+                                            .toggleStyle(.checkbox)
+                                            .font(.system(size: 12.5, weight: trashOriginalAfterBurn ? .semibold : .regular))
+                                            .foregroundColor(trashOriginalAfterBurn ? BilineTheme.red : BilineTheme.paperWhite)
+                                        BilineInfoTip(text: "确认新成片完整无误后，才会将原视频安全移入废纸篓，并把成片改为原文件名。")
+                                    }
+                                }
+                                if includesVideo && deliveryPreset != .resolveProResMOV {
+                                    Toggle("达芬奇音频兼容 (48kHz AAC)", isOn: $normalizeAudioForNLE)
+                                        .toggleStyle(.checkbox)
+                                        .font(.system(size: 12))
+                                }
+                                Toggle("导出时弹窗选路径", isOn: askLocationBinding)
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 12))
+                                Toggle("完成后在访达显示", isOn: $revealInFinder)
+                                    .toggleStyle(.checkbox)
+                                    .font(.system(size: 12))
+                                Spacer()
+                            }
+                        }
+                        .padding(.top, 8)
+                    } label: {
+                        Text("更多专业选项（轨道语言、快捷后缀、码率与 48kHz 音频）")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(BilineTheme.textSecondary)
+                    }
+                    .padding(.horizontal, 13)
+                    .padding(.vertical, 9)
+                    .background(BilineTheme.panelBg.opacity(0.65))
+                    .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
 
                 }
                 .padding(.trailing, 5)
@@ -2675,11 +3823,15 @@ struct ExportBurnSheet: View {
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
                         Text("将生成文件")
-                            .font(.system(size: 10.5, weight: .semibold))
+                            .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(BilineTheme.textMuted)
-                        if includesVideo && videoNameWasDisambiguated {
+                        if includesVideo && trashOriginalAfterBurn {
+                            Text("（烧录校验后原片移入废纸篓，成片沿用原名）")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(BilineTheme.red)
+                        } else if includesVideo && videoNameWasDisambiguated {
                             Text("（与原片同名，自动加 _硬字幕 防覆盖）")
-                                .font(.system(size: 10))
+                                .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.warmGold)
                         }
                     }
@@ -2750,6 +3902,7 @@ struct ExportBurnSheet: View {
             baseFileName = base + ((state.prefersCaptionExport || state.saveProblem != nil) ? "_字幕副本" : "")
             outputDir = state.defaultExportDirectory(for: state.activeProject)
             deliveryPreset = BurnDeliveryPreset.fromLegacyCodecString(state.settings.defaultBurnCodec)
+            exportMode = state.isChineseDirectMode ? .chineseOnly : .bilingual
             if state.activeProject?.videoPath == nil || state.prefersCaptionExport || state.saveProblem != nil {
                 activeTab = .subtitlesOnly
             }
@@ -2788,11 +3941,11 @@ struct ExportBurnSheet: View {
                         .lineLimit(1)
                     Spacer(minLength: 2)
                     Text(preset.badge)
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundColor(selected ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                        .padding(.horizontal, 6)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(preset == .universalMP4 ? BilineTheme.green : (selected ? BilineTheme.warmGold : BilineTheme.textSecondary))
+                        .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(selected ? BilineTheme.warmGold.opacity(0.16) : BilineTheme.canvasBg)
+                        .background(preset == .universalMP4 ? BilineTheme.green.opacity(0.14) : (selected ? BilineTheme.warmGold.opacity(0.16) : BilineTheme.canvasBg))
                         .clipShape(Capsule())
                 }
                 Text(preset.subtitle)
@@ -2893,6 +4046,7 @@ struct ExportBurnSheet: View {
                     includeASS: includeASS,
                     includeSRT: includeSRT,
                     includeVTT: includeVTT,
+                    includeTXT: includeTXT,
                     mode: mode,
                     reviewedCues: delivery.cues,
                     revealInFinder: activeTab == .subtitlesOnly ? rev : false
@@ -2903,6 +4057,7 @@ struct ExportBurnSheet: View {
             return
         }
         if activeTab == .videoBurn || activeTab == .both {
+            let trashOrig = trashOriginalAfterBurn
             dismiss()
             state.startBurnHardSubtitles(
                 to: videoURL,
@@ -2911,6 +4066,7 @@ struct ExportBurnSheet: View {
                 options: opts,
                 sdrConsent: consent,
                 reviewedCues: delivery.cues,
+                trashOriginalAfterBurn: trashOrig,
                 revealInFinder: rev
             )
         } else {
@@ -2949,6 +4105,7 @@ struct ExportBurnSheet: View {
                         includeASS: includeASS,
                         includeSRT: includeSRT,
                         includeVTT: includeVTT,
+                        includeTXT: includeTXT,
                         mode: exportMode,
                         reviewedCues: delivery.cues,
                         revealInFinder: revealInFinder
@@ -2982,6 +4139,7 @@ struct ExportBurnSheet: View {
                         includeASS: includeASS,
                         includeSRT: includeSRT,
                         includeVTT: includeVTT,
+                        includeTXT: includeTXT,
                         mode: exportMode,
                         reviewedCues: delivery.cues,
                         revealInFinder: false
@@ -2995,8 +4153,9 @@ struct ExportBurnSheet: View {
             let p = deliveryPreset
             let opts = burnOptions
             let rev = revealInFinder
+            let trashOrig = trashOriginalAfterBurn
             dismiss()
-            state.startBurnHardSubtitles(to: outURL, mode: m, preset: p, options: opts, sdrConsent: consent, reviewedCues: delivery.cues, revealInFinder: rev)
+            state.startBurnHardSubtitles(to: outURL, mode: m, preset: p, options: opts, sdrConsent: consent, reviewedCues: delivery.cues, trashOriginalAfterBurn: trashOrig, revealInFinder: rev)
         }
     }
 }
@@ -3145,32 +4304,32 @@ struct LedgerView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top) {
-                    VStack(alignment: .leading, spacing: 3) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("费用账本、缓存复用统计与脱敏日志")
-                            .font(.system(size: 18, weight: .bold))
+                            .font(.system(size: 19, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
                         Text("所有 API Key 在落盘和复制前强制脱敏；时间一律按美西太平洋时间（PST/PDT）记录。")
-                            .font(.system(size: 12))
+                            .font(.system(size: 13.5))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
                     Spacer()
 
-                    HStack(spacing: 8) {
+                    HStack(spacing: 9) {
                         Button("清空日志") { state.clearLogs() }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                             .disabled(state.logs.isEmpty)
 
                         Button("清空账单") { state.clearUsageRecords() }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .controlSize(.regular)
                             .disabled(state.usageRecords.isEmpty)
 
                         Button("清空缓存 (\(state.cacheStats.translationChunks + state.cacheStats.asrChunks))", role: .destructive) {
                             confirmClearCaches = true
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                         .disabled(state.cacheStats.translationChunks + state.cacheStats.asrChunks == 0)
 
                         Button {
@@ -3181,7 +4340,7 @@ struct LedgerView: View {
                             Label("复制日志", systemImage: "doc.on.doc")
                         }
                         .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .controlSize(.regular)
                     }
                 }
 
@@ -3194,16 +4353,16 @@ struct LedgerView: View {
                 }
 
                 // Usage Records
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
                     Text("明细账单（最近 \(state.usageRecords.count) 条）")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
 
                     if state.usageRecords.isEmpty {
                         Text("尚无真实 API 扣费记录。所有离线转写、样式精校、ASS/SRT/VTT 导出与原生硬字幕烧录均为 $0.00。")
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .foregroundColor(BilineTheme.textMuted)
-                            .padding(12)
+                            .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(BilineTheme.panelBg)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
@@ -3211,59 +4370,59 @@ struct LedgerView: View {
                         ForEach(state.usageRecords.prefix(40)) { r in
                             HStack(spacing: 10) {
                                 Text(PacificTime.shortTimestamp(r.createdAt))
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 12.5, design: .monospaced))
                                     .foregroundColor(BilineTheme.textMuted)
-                                    .frame(width: 120, alignment: .leading)
+                                    .frame(width: 132, alignment: .leading)
                                 Text(r.projectTitle)
-                                    .font(.system(size: 12))
+                                    .font(.system(size: 13.5, weight: .medium))
                                     .foregroundColor(BilineTheme.paperWhite)
                                     .lineLimit(1)
                                 Spacer()
                                 PillBadge(text: "\(r.provider):\(r.modelId)", color: BilineTheme.teal)
                                 Text("in \(r.inputTokens) / out \(r.outputTokens)")
-                                    .font(.system(size: 11, design: .monospaced))
+                                    .font(.system(size: 12, design: .monospaced))
                                     .foregroundColor(BilineTheme.textSecondary)
                                 Text(String(format: "$%.4f", r.costUSD))
-                                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 13.5, weight: .bold, design: .monospaced))
                                     .foregroundColor(BilineTheme.warmGold)
-                                    .frame(width: 68, alignment: .trailing)
+                                    .frame(width: 78, alignment: .trailing)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
                             .background(BilineTheme.panelBg)
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
                     }
                 }
 
                 // Redacted Run Logs Console
-                VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 9) {
                     Text("运行记录（自动脱敏 · 最近 \(state.logs.count) 条）")
-                        .font(.system(size: 13.5, weight: .semibold))
+                        .font(.system(size: 15, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
 
                     if state.logs.isEmpty {
                         Text("暂无运行记录。")
-                            .font(.system(size: 12))
+                            .font(.system(size: 13))
                             .foregroundColor(BilineTheme.textMuted)
-                            .padding(12)
+                            .padding(14)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(BilineTheme.panelBg)
                             .clipShape(RoundedRectangle(cornerRadius: 8))
                     } else {
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(state.logs.prefix(60)) { entry in
                                 HStack(alignment: .top, spacing: 8) {
                                     Text(PacificTime.shortTimestamp(entry.createdAt))
-                                        .font(.system(size: 10.5, design: .monospaced))
+                                        .font(.system(size: 12, design: .monospaced))
                                         .foregroundColor(BilineTheme.textMuted)
                                     Text("[\(entry.tag)]")
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                        .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                         .foregroundColor(logColor(entry.level))
-                                        .frame(width: 78, alignment: .leading)
+                                        .frame(width: 84, alignment: .leading)
                                     Text(entry.message)
-                                        .font(.system(size: 11.5, design: .monospaced))
-                                        .foregroundColor(BilineTheme.paperWhite.opacity(0.9))
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                        .foregroundColor(BilineTheme.paperWhite.opacity(0.92))
                                         .textSelection(.enabled)
                                     Spacer()
                                 }
@@ -3505,15 +4664,13 @@ struct TranscribeSheet: View {
         let chosenGlossaryCount = state.glossaryEntries(forPackId: selectedGlossaryPackId, projectId: state.activeProject?.id).count
 
         VStack(alignment: .leading, spacing: 13) {
-            // Calm Header (Frameless X Close, Zero Blue Focus Box)
-            HStack(alignment: .top, spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("语音转写设置")
+            // Calm Header (Quiet Info Tip + Frameless X Close)
+            HStack(alignment: .center, spacing: 10) {
+                HStack(spacing: 5) {
+                    Text("语音转写")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("OpenAI 按停顿切块并在本机对轴。发现片头缺口时，先试听再决定是否补听。")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(BilineTheme.textSecondary)
+                    BilineInfoTip(text: "OpenAI 自动按停顿切块并在本机对轴；识别到中文原片将自动切为「中文直出」并跳过翻译。")
                 }
                 Spacer()
                 Button {
@@ -3831,6 +4988,43 @@ struct TranscribeSheet: View {
             .background(BilineTheme.panelBg)
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.border, lineWidth: 0.5))
             .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            if selectedEngine == .localWhisper && state.discoveredWhisperModels.isEmpty {
+                let recModel = WhisperModelOption.catalog[0]
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 15))
+                        .foregroundColor(BilineTheme.warmGold)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(state.downloadingWhisperModelId != nil
+                             ? (state.whisperDownloadStatus ?? "正在下载本地 Whisper 模型…")
+                             : "尚未下载本地 Whisper 模型（需先下 1 个模型才可离线转写）")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundColor(BilineTheme.paperWhite)
+                        if state.downloadingWhisperModelId != nil {
+                            ProgressView(value: state.whisperDownloadProgress)
+                                .tint(BilineTheme.warmGold)
+                        }
+                    }
+                    Spacer()
+                    if state.downloadingWhisperModelId != nil {
+                        Button("取消") { state.cancelWhisperModelDownload() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    } else {
+                        Button("一键下载推荐模型 (\(recModel.sizeLabel))") {
+                            state.downloadWhisperModel(recModel)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(BilineTheme.warmGold.opacity(0.10))
+                .overlay(RoundedRectangle(cornerRadius: 9).stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 0.8))
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+            }
 
             if let missingKey {
                 HStack(spacing: 8) {

@@ -35,7 +35,7 @@ public struct WidthInputs: Equatable, Sendable {
         let scale = CGFloat(min(width,height)) / 1080
         let position = placement
         func inspect(_ raw: String, _ style: TrackStyle, _ isChinese: Bool) {
-            let text = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+            let text = SubtitleCodec.formatDisplayText(raw, punctuation: preset.punctuationStyle)
             guard style.enabled, !text.isEmpty else { return }
             let layout = SubtitleFrameRenderer.lineLayout(text,style:style,scale:scale,maxWidth:position.layoutWidth(fit: fit),fit:fit)
             let outline = max(0,CGFloat(style.outlineWidth)) * 2 * scale
@@ -50,8 +50,10 @@ public struct WidthInputs: Equatable, Sendable {
                 leftOverflow: rendered.left, rightOverflow: rendered.right
             ))
         }
-        if mode != .sourceOnly { inspect(cue.targetText,preset.chineseTop,true) }
-        if mode != .chineseOnly { inspect(cue.sourceText,preset.originalBottom,false) }
+        let topText = (mode == .bilingual && preset.swapTrackOrder) ? cue.sourceText : cue.targetText
+        let bottomText = (mode == .bilingual && preset.swapTrackOrder) ? cue.targetText : cue.sourceText
+        if mode != .sourceOnly { inspect(topText, preset.chineseTop, true) }
+        if mode != .chineseOnly { inspect(bottomText, preset.originalBottom, false) }
         return measurements
     }
 

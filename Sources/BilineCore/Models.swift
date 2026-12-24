@@ -169,8 +169,10 @@ public struct TrackStyle: Codable, Hashable, Sendable {
     }
 }
 
-public enum SubtitleHorizontalAlignment: String, Codable, CaseIterable, Hashable, Sendable {
+public enum SubtitleHorizontalAlignment: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
     case leading, center, trailing
+
+    public var id: String { rawValue }
 
     public var label: String {
         switch self {
@@ -178,6 +180,146 @@ public enum SubtitleHorizontalAlignment: String, Codable, CaseIterable, Hashable
         case .center: return "居中"
         case .trailing: return "右对齐"
         }
+    }
+}
+
+public enum SubtitlePunctuationStyle: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case keepAll = "keep_all"
+    case minimalClean = "minimal_clean"
+    case stripAll = "strip_all"
+
+    public var id: String { rawValue }
+
+    public var label: String {
+        switch self {
+        case .keepAll: return "保留原标点"
+        case .minimalClean: return "去句号逗号（留？！）"
+        case .stripAll: return "彻底去标点"
+        }
+    }
+
+    public var shortLabel: String {
+        switch self {
+        case .keepAll: return "保留"
+        case .minimalClean: return "去句逗号"
+        case .stripAll: return "全去除"
+        }
+    }
+}
+
+public enum TranslationTargetLanguage: String, Codable, CaseIterable, Hashable, Sendable, Identifiable {
+    case none = "none"
+    case zhHans = "zh-Hans"
+    case en = "en"
+    case zhHant = "zh-Hant"
+    case ja = "ja"
+    case ko = "ko"
+    case fr = "fr"
+    case de = "de"
+    case es = "es"
+    case pt = "pt"
+    case it = "it"
+    case ru = "ru"
+    case th = "th"
+    case vi = "vi"
+    case indonesian = "id"
+    case ar = "ar"
+    case custom = "custom"
+
+    public var id: String { rawValue }
+
+    /// Clean prefix-free display name for both Batch and Studio pickers.
+    public var displayName: String {
+        switch self {
+        case .none: return "不翻译"
+        case .zhHans: return "简体中文"
+        case .en: return "英文"
+        case .zhHant: return "繁体中文"
+        case .ja: return "日语"
+        case .ko: return "韩语"
+        case .fr: return "法语"
+        case .de: return "德语"
+        case .es: return "西班牙语"
+        case .pt: return "葡萄牙语"
+        case .it: return "意大利语"
+        case .ru: return "俄语"
+        case .th: return "泰语"
+        case .vi: return "越南语"
+        case .indonesian: return "印尼语"
+        case .ar: return "阿拉伯语"
+        case .custom: return "自定义语言…"
+        }
+    }
+
+    public var batchLabel: String { displayName }
+    public var studioLabel: String { displayName }
+
+    public var promptLanguageName: String {
+        switch self {
+        case .none: return "原语"
+        case .zhHans: return "简体中文"
+        case .en: return "英文（English）"
+        case .zhHant: return "繁体中文"
+        case .ja: return "日语（日本語）"
+        case .ko: return "韩语（한국어）"
+        case .fr: return "法语（Français）"
+        case .de: return "德语（Deutsch）"
+        case .es: return "西班牙语（Español）"
+        case .pt: return "葡萄牙语（Português）"
+        case .it: return "意大利语（Italiano）"
+        case .ru: return "俄语（Русский）"
+        case .th: return "泰语（ไทย）"
+        case .vi: return "越南语（Tiếng Việt）"
+        case .indonesian: return "印尼语（Bahasa Indonesia）"
+        case .ar: return "阿拉伯语（العربية）"
+        case .custom: return "指定目标语言"
+        }
+    }
+
+    public var isTranslationEnabled: Bool { self != .none }
+    public var isCJKCompactLimit: Bool { self == .zhHans || self == .zhHant || self == .ja || self == .ko }
+
+    public static var translationTargets: [TranslationTargetLanguage] {
+        allCases.filter { $0 != .none }
+    }
+
+    public static func from(code: String) -> TranslationTargetLanguage {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let low = trimmed.lowercased()
+        if low.isEmpty || low == "zh-hans" || low == "zh-cn" || low == "zh" { return .zhHans }
+        if low == "none" { return .none }
+        if low == "en" || low.hasPrefix("en-") || low.hasPrefix("en_") { return .en }
+        if low == "zh-hant" || low == "zh-tw" || low == "zh-hk" { return .zhHant }
+        if low == "ja" || low.hasPrefix("ja-") { return .ja }
+        if low == "ko" || low.hasPrefix("ko-") { return .ko }
+        if low == "fr" || low.hasPrefix("fr-") { return .fr }
+        if low == "de" || low.hasPrefix("de-") { return .de }
+        if low == "es" || low.hasPrefix("es-") { return .es }
+        if low == "pt" || low.hasPrefix("pt-") { return .pt }
+        if low == "it" || low.hasPrefix("it-") { return .it }
+        if low == "ru" || low.hasPrefix("ru-") { return .ru }
+        if low == "th" || low.hasPrefix("th-") { return .th }
+        if low == "vi" || low.hasPrefix("vi-") { return .vi }
+        if low == "id" || low.hasPrefix("id-") { return .indonesian }
+        if low == "ar" || low.hasPrefix("ar-") { return .ar }
+        return .custom
+    }
+
+    /// Resolves any built-in code OR free-form custom language name (e.g. "粤语", "荷兰语", "Hindi") into a prompt-ready language label.
+    public static func promptName(forCode code: String) -> String {
+        let parsed = from(code: code)
+        if parsed == .custom {
+            let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "英文（English）" : trimmed
+        }
+        return parsed.promptLanguageName
+    }
+
+    public static func isCJKCompact(forCode code: String) -> Bool {
+        let parsed = from(code: code)
+        if parsed != .custom { return parsed.isCJKCompactLimit }
+        let low = code.lowercased()
+        return low.contains("中") || low.contains("粤") || low.contains("日") || low.contains("韩") || low.contains("cantonese")
     }
 }
 
@@ -199,6 +341,8 @@ public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
     public var horizontalOffsetAt1080p: Double = 0 {
         didSet { horizontalOffsetAt1080p = Self.clampOffset(horizontalOffsetAt1080p) }
     }
+    public var punctuationStyle: SubtitlePunctuationStyle = .keepAll
+    public var swapTrackOrder: Bool = false
 
     private static func clampOffset(_ value: Double) -> Double {
         value.isFinite ? min(300, max(-300, value)) : 0
@@ -218,6 +362,8 @@ public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
             && isVerticalSafeZone == other.isVerticalSafeZone
             && horizontalAlignment == other.horizontalAlignment
             && abs(horizontalOffsetAt1080p - other.horizontalOffsetAt1080p) < 0.001
+            && punctuationStyle == other.punctuationStyle
+            && swapTrackOrder == other.swapTrackOrder
     }
 
     /// Merges saved SQLite overrides onto built-in presets (preserving order and `isBuiltIn = true`)
@@ -253,7 +399,9 @@ public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
         maxSourceCharsPerLine: Int = 46,
         isVerticalSafeZone: Bool = false,
         horizontalAlignment: SubtitleHorizontalAlignment = .center,
-        horizontalOffsetAt1080p: Double = 0
+        horizontalOffsetAt1080p: Double = 0,
+        punctuationStyle: SubtitlePunctuationStyle = .keepAll,
+        swapTrackOrder: Bool = false
     ) {
         self.id = id
         self.name = name
@@ -270,9 +418,11 @@ public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
         self.isVerticalSafeZone = isVerticalSafeZone
         self.horizontalAlignment = horizontalAlignment
         self.horizontalOffsetAt1080p = Self.clampOffset(horizontalOffsetAt1080p)
+        self.punctuationStyle = punctuationStyle
+        self.swapTrackOrder = swapTrackOrder
     }
 
-    /// Old projects and saved styles predate the two horizontal fields.
+    /// Old projects and saved styles predate horizontal & punctuation fields.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
@@ -290,7 +440,9 @@ public struct SubtitleStylePreset: Codable, Hashable, Sendable, Identifiable {
             maxSourceCharsPerLine: try c.decode(Int.self, forKey: .maxSourceCharsPerLine),
             isVerticalSafeZone: try c.decode(Bool.self, forKey: .isVerticalSafeZone),
             horizontalAlignment: try c.decodeIfPresent(SubtitleHorizontalAlignment.self, forKey: .horizontalAlignment) ?? .center,
-            horizontalOffsetAt1080p: try c.decodeIfPresent(Double.self, forKey: .horizontalOffsetAt1080p) ?? 0
+            horizontalOffsetAt1080p: try c.decodeIfPresent(Double.self, forKey: .horizontalOffsetAt1080p) ?? 0,
+            punctuationStyle: try c.decodeIfPresent(SubtitlePunctuationStyle.self, forKey: .punctuationStyle) ?? .keepAll,
+            swapTrackOrder: try c.decodeIfPresent(Bool.self, forKey: .swapTrackOrder) ?? false
         )
     }
 
@@ -968,6 +1120,16 @@ public enum PipelineStage: String, Codable, Hashable, Sendable, CaseIterable {
         case .exportBurn: return "校对烧录"
         }
     }
+
+    public var compactLabel: String {
+        switch self {
+        case .importMedia: return "导入"
+        case .transcribe: return "转写"
+        case .alignSegment: return "对轴"
+        case .translate: return "翻译"
+        case .exportBurn: return "烧录"
+        }
+    }
 }
 
 public enum StageAction: Codable, Hashable, Sendable {
@@ -1122,8 +1284,11 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
     public var activeProvider: TranslationProvider
     public var activeModelId: String
     public var selectedGlossaryPackId: String
+    public var workflowMode: ProjectWorkflowMode
     public var plan: PipelinePlan
     public var videoSummary: String
+    public var batchGroupId: UUID?
+    public var batchGroupName: String?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -1145,8 +1310,11 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         activeProvider: TranslationProvider = .openAI,
         activeModelId: String = "gpt-5.4-mini",
         selectedGlossaryPackId: String = GlossaryPack.allPacksId,
+        workflowMode: ProjectWorkflowMode = .bilingual,
         plan: PipelinePlan = PipelinePlan(),
         videoSummary: String = "",
+        batchGroupId: UUID? = nil,
+        batchGroupName: String? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -1167,8 +1335,11 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         self.activeProvider = activeProvider
         self.activeModelId = activeModelId
         self.selectedGlossaryPackId = selectedGlossaryPackId
+        self.workflowMode = workflowMode
         self.plan = plan
         self.videoSummary = videoSummary
+        self.batchGroupId = batchGroupId
+        self.batchGroupName = batchGroupName
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -1177,7 +1348,7 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         case id, title, sourceKind, sourceURL, videoPath, sourceSubtitlePath
         case sourceLanguage, targetLanguage, width, height, fps, durationSeconds
         case stylePresetId, customStyle, activeProvider, activeModelId
-        case selectedGlossaryPackId, plan, videoSummary, createdAt, updatedAt
+        case selectedGlossaryPackId, workflowMode, plan, videoSummary, batchGroupId, batchGroupName, createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1199,10 +1370,112 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         activeProvider = (try? c.decodeIfPresent(TranslationProvider.self, forKey: .activeProvider)) ?? .openAI
         activeModelId = (try? c.decodeIfPresent(String.self, forKey: .activeModelId)) ?? "gpt-5.4-mini"
         selectedGlossaryPackId = (try? c.decodeIfPresent(String.self, forKey: .selectedGlossaryPackId)) ?? GlossaryPack.allPacksId
+        workflowMode = (try? c.decodeIfPresent(ProjectWorkflowMode.self, forKey: .workflowMode)) ?? .bilingual
         plan = (try? c.decodeIfPresent(PipelinePlan.self, forKey: .plan)) ?? PipelinePlan()
         videoSummary = (try? c.decodeIfPresent(String.self, forKey: .videoSummary)) ?? ""
+        batchGroupId = try? c.decodeIfPresent(UUID.self, forKey: .batchGroupId)
+        batchGroupName = try? c.decodeIfPresent(String.self, forKey: .batchGroupName)
         createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
         updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+    }
+
+    public static func deriveBatchGroupName(from urls: [URL], date: Date = Date()) -> String {
+        let parents = Set(urls.map { $0.deletingLastPathComponent().lastPathComponent }.filter { !$0.isEmpty })
+        let genericNames: Set<String> = ["/", "Desktop", "Downloads", "Documents", "Movies", "tmp", "private"]
+        if parents.count == 1, let folder = parents.first, !genericNames.contains(folder) {
+            return folder
+        }
+        return "批量任务 · \(PacificTime.shortTimestamp(date))"
+    }
+}
+
+// MARK: - Two-Step Safe Trash Bin (User-Configurable Directory + Instant Lossless Restore)
+
+public enum TrashStorageMode: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
+    case appDefault = "app_default"
+    case customFolder = "custom_folder"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .appDefault: return "软件默认回收站"
+        case .customFolder: return "自定义回收站文件夹"
+        }
+    }
+
+    public var detail: String {
+        switch self {
+        case .appDefault: return "存于 Application Support/Biline/Trash"
+        case .customFolder: return "自由指定桌面、外置盘或任意文件夹"
+        }
+    }
+}
+
+public enum TrashItemKind: String, Codable, Hashable, Sendable {
+    case project = "project"
+    case batchGroup = "batch_group"
+    case sourceVideo = "source_video"
+
+    public var label: String {
+        switch self {
+        case .project: return "历史工程"
+        case .batchGroup: return "批量组合"
+        case .sourceVideo: return "已替换原视频"
+        }
+    }
+}
+
+public struct TrashedFileEntry: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var originalPath: String
+    public var trashedPath: String
+    public var byteSize: Int64
+
+    public init(id: UUID = UUID(), originalPath: String, trashedPath: String, byteSize: Int64 = 0) {
+        self.id = id
+        self.originalPath = originalPath
+        self.trashedPath = trashedPath
+        self.byteSize = byteSize
+    }
+}
+
+public struct BilineTrashItem: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var kind: TrashItemKind
+    public var title: String
+    public var detail: String
+    public var deletedAt: Date
+    public var projects: [BilineProject]
+    public var cuesByProjectId: [String: [SubtitleCue]]
+    public var movedFiles: [TrashedFileEntry]
+
+    public init(
+        id: UUID = UUID(),
+        kind: TrashItemKind,
+        title: String,
+        detail: String = "",
+        deletedAt: Date = Date(),
+        projects: [BilineProject] = [],
+        cuesByProjectId: [String: [SubtitleCue]] = [:],
+        movedFiles: [TrashedFileEntry] = []
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.detail = detail
+        self.deletedAt = deletedAt
+        self.projects = projects
+        self.cuesByProjectId = cuesByProjectId
+        self.movedFiles = movedFiles
+    }
+
+    public var totalCueCount: Int {
+        cuesByProjectId.values.reduce(0) { $0 + $1.count }
+    }
+
+    public var totalFileBytes: Int64 {
+        movedFiles.reduce(0) { $0 + max(0, $1.byteSize) }
     }
 }
 
@@ -1374,6 +1647,7 @@ public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseItera
     case cinemaFlow = "cinema_flow"
     case vlogPunchy = "vlog_punchy"
     case faithfulSmooth = "faithful_smooth"
+    case chineseTypoFix = "chinese_typo_fix"
 
     public var id: String { rawValue }
 
@@ -1382,6 +1656,7 @@ public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseItera
         case .cinemaFlow: return "影视字幕组"
         case .vlogPunchy: return "口语精炼"
         case .faithfulSmooth: return "忠实微调"
+        case .chineseTypoFix: return "中文错别字轻校"
         }
     }
 
@@ -1390,6 +1665,7 @@ public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseItera
         case .cinemaFlow: return "推荐"
         case .vlogPunchy: return "Vlog"
         case .faithfulSmooth: return nil
+        case .chineseTypoFix: return "中文原片"
         }
     }
 
@@ -1401,6 +1677,8 @@ public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseItera
             return "去掉冗余口水词、节奏干脆紧凑，优先保证单行好读。"
         case .faithfulSmooth:
             return "贴近当前译文，仅修复断层、病句与不自然衔接。"
+        case .chineseTypoFix:
+            return "仅修正同音错别字、口语断句与标点，绝不改写原意。"
         }
     }
 }
@@ -1455,20 +1733,24 @@ public enum WorkspaceStorageMode: String, Codable, Hashable, Sendable, CaseItera
 
     public var title: String {
         switch self {
-        case .alongsideSourceVideo: return "与原视频同目录（推荐）"
-        case .customFolder: return "自定义统一文件夹"
-        case .systemDefault: return "系统默认缓存目录"
+        case .alongsideSourceVideo: return "与原视频同目录"
+        case .customFolder: return "自定义文件夹"
+        case .systemDefault: return "系统缓存目录"
         }
+    }
+
+    public var isRecommended: Bool {
+        self == .alongsideSourceVideo
     }
 
     public var detail: String {
         switch self {
         case .alongsideSourceVideo:
-            return "在原视频旁自动创建 Biline_Work 目录，原片、任务缓存和成片集中在一起，访达一眼找到。"
+            return "原片旁建 Biline_Work"
         case .customFolder:
-            return "将所有工程的工作区统一存放在你指定的固定文件夹（如桌面或外置盘）。"
+            return "统一存至指定文件夹"
         case .systemDefault:
-            return "存放在系统 Application Support/Biline/Work，保持你的视频素材文件夹清爽无额外目录。"
+            return "原素材目录保持零额外文件"
         }
     }
 }
@@ -1480,6 +1762,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var openAIASRModel: String
     public var autoRescueIntroGap: Bool
     public var strictSingleLineGuard: Bool
+    public var autoConvertTraditionalToSimplified: Bool
+    public var autoDetectChineseDirectMode: Bool
     public var defaultStudioTranslationMode: StudioTranslationMode
     public var defaultProvider: TranslationProvider
     public var defaultOpenAIModel: String
@@ -1489,12 +1773,15 @@ public struct AppSettings: Codable, Hashable, Sendable {
     public var editorialGeminiModel: String
     public var editorialPolishStyle: EditorialPolishStyle
     public var openAIBaseURL: String
+    public var customGeminiBillingURL: String
     public var localASREngine: LocalASREngine
     public var whisperModelPath: String
     public var whisperCLIPath: String
     public var workspaceStorageMode: WorkspaceStorageMode
     public var workspaceRootPath: String
     public var previousWorkspaceRoots: [String]
+    public var trashStorageMode: TrashStorageMode
+    public var customTrashDirPath: String
     public var defaultExportDirMode: String // "source" | "desktop" | "custom"
     public var customExportDirPath: String
     public var askExportLocationOnSave: Bool
@@ -1515,6 +1802,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
         openAIASRModel: String = "whisper-1",
         autoRescueIntroGap: Bool = true,
         strictSingleLineGuard: Bool = true,
+        autoConvertTraditionalToSimplified: Bool = true,
+        autoDetectChineseDirectMode: Bool = true,
         defaultStudioTranslationMode: StudioTranslationMode = .translateAndPolish,
         defaultProvider: TranslationProvider = .openAI,
         defaultOpenAIModel: String = "gpt-6.1-terra",
@@ -1524,12 +1813,15 @@ public struct AppSettings: Codable, Hashable, Sendable {
         editorialGeminiModel: String = "gemini-4-neon",
         editorialPolishStyle: EditorialPolishStyle = .cinemaFlow,
         openAIBaseURL: String = "https://api.openai.com/v1",
+        customGeminiBillingURL: String = "",
         localASREngine: LocalASREngine = .whisperCLI,
         whisperModelPath: String = "",
         whisperCLIPath: String = "/opt/homebrew/bin/whisper-cli",
         workspaceStorageMode: WorkspaceStorageMode = .systemDefault,
         workspaceRootPath: String = "",
         previousWorkspaceRoots: [String] = [],
+        trashStorageMode: TrashStorageMode = .appDefault,
+        customTrashDirPath: String = "",
         defaultExportDirMode: String = "source",
         customExportDirPath: String = "",
         askExportLocationOnSave: Bool = false,
@@ -1549,6 +1841,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
         self.openAIASRModel = openAIASRModel
         self.autoRescueIntroGap = autoRescueIntroGap
         self.strictSingleLineGuard = strictSingleLineGuard
+        self.autoConvertTraditionalToSimplified = autoConvertTraditionalToSimplified
+        self.autoDetectChineseDirectMode = autoDetectChineseDirectMode
         self.defaultStudioTranslationMode = defaultStudioTranslationMode
         self.defaultProvider = defaultProvider
         self.defaultOpenAIModel = defaultOpenAIModel
@@ -1558,12 +1852,15 @@ public struct AppSettings: Codable, Hashable, Sendable {
         self.editorialGeminiModel = editorialGeminiModel
         self.editorialPolishStyle = editorialPolishStyle
         self.openAIBaseURL = openAIBaseURL
+        self.customGeminiBillingURL = customGeminiBillingURL
         self.localASREngine = localASREngine
         self.whisperModelPath = whisperModelPath
         self.whisperCLIPath = whisperCLIPath
         self.workspaceStorageMode = workspaceStorageMode
         self.workspaceRootPath = workspaceRootPath
         self.previousWorkspaceRoots = previousWorkspaceRoots
+        self.trashStorageMode = trashStorageMode
+        self.customTrashDirPath = customTrashDirPath
         self.defaultExportDirMode = defaultExportDirMode
         self.customExportDirPath = customExportDirPath
         self.askExportLocationOnSave = askExportLocationOnSave
@@ -1580,11 +1877,11 @@ public struct AppSettings: Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case appearanceMode, transcriptionEngine, geminiASRModel, openAIASRModel
-        case autoRescueIntroGap, strictSingleLineGuard, defaultStudioTranslationMode
+        case autoRescueIntroGap, strictSingleLineGuard, autoConvertTraditionalToSimplified, autoDetectChineseDirectMode, defaultStudioTranslationMode
         case defaultProvider, defaultOpenAIModel, defaultGeminiModel
         case editorialProvider, editorialOpenAIModel, editorialGeminiModel, editorialPolishStyle
-        case openAIBaseURL, localASREngine, whisperModelPath, whisperCLIPath
-        case workspaceStorageMode, workspaceRootPath, previousWorkspaceRoots, defaultExportDirMode, customExportDirPath, askExportLocationOnSave
+        case openAIBaseURL, customGeminiBillingURL, localASREngine, whisperModelPath, whisperCLIPath
+        case workspaceStorageMode, workspaceRootPath, previousWorkspaceRoots, trashStorageMode, customTrashDirPath, defaultExportDirMode, customExportDirPath, askExportLocationOnSave
         case ytdlpPath, ffmpegPath, autoConfirmThresholdUSD, monthlyBudgetLimitUSD
         case chunkSizeCues, defaultBurnCodec
         case discoveredOpenAIModels, discoveredGeminiModels, modelsLastSyncedAt
@@ -1599,6 +1896,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
         openAIASRModel = (try? c.decodeIfPresent(String.self, forKey: .openAIASRModel)) ?? d.openAIASRModel
         autoRescueIntroGap = (try? c.decodeIfPresent(Bool.self, forKey: .autoRescueIntroGap)) ?? d.autoRescueIntroGap
         strictSingleLineGuard = (try? c.decodeIfPresent(Bool.self, forKey: .strictSingleLineGuard)) ?? d.strictSingleLineGuard
+        autoConvertTraditionalToSimplified = (try? c.decodeIfPresent(Bool.self, forKey: .autoConvertTraditionalToSimplified)) ?? d.autoConvertTraditionalToSimplified
+        autoDetectChineseDirectMode = (try? c.decodeIfPresent(Bool.self, forKey: .autoDetectChineseDirectMode)) ?? d.autoDetectChineseDirectMode
         defaultStudioTranslationMode = (try? c.decodeIfPresent(StudioTranslationMode.self, forKey: .defaultStudioTranslationMode)) ?? d.defaultStudioTranslationMode
         defaultProvider = (try? c.decodeIfPresent(TranslationProvider.self, forKey: .defaultProvider)) ?? d.defaultProvider
         defaultOpenAIModel = (try? c.decodeIfPresent(String.self, forKey: .defaultOpenAIModel)) ?? d.defaultOpenAIModel
@@ -1608,6 +1907,7 @@ public struct AppSettings: Codable, Hashable, Sendable {
         editorialGeminiModel = (try? c.decodeIfPresent(String.self, forKey: .editorialGeminiModel)) ?? d.editorialGeminiModel
         editorialPolishStyle = (try? c.decodeIfPresent(EditorialPolishStyle.self, forKey: .editorialPolishStyle)) ?? d.editorialPolishStyle
         openAIBaseURL = (try? c.decodeIfPresent(String.self, forKey: .openAIBaseURL)) ?? d.openAIBaseURL
+        customGeminiBillingURL = (try? c.decodeIfPresent(String.self, forKey: .customGeminiBillingURL)) ?? d.customGeminiBillingURL
         localASREngine = (try? c.decodeIfPresent(LocalASREngine.self, forKey: .localASREngine)) ?? d.localASREngine
         whisperModelPath = (try? c.decodeIfPresent(String.self, forKey: .whisperModelPath)) ?? d.whisperModelPath
         whisperCLIPath = (try? c.decodeIfPresent(String.self, forKey: .whisperCLIPath)) ?? d.whisperCLIPath
@@ -1618,6 +1918,8 @@ public struct AppSettings: Codable, Hashable, Sendable {
         } else {
             workspaceStorageMode = workspaceRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .systemDefault : .customFolder
         }
+        trashStorageMode = (try? c.decodeIfPresent(TrashStorageMode.self, forKey: .trashStorageMode)) ?? d.trashStorageMode
+        customTrashDirPath = (try? c.decodeIfPresent(String.self, forKey: .customTrashDirPath)) ?? d.customTrashDirPath
         defaultExportDirMode = (try? c.decodeIfPresent(String.self, forKey: .defaultExportDirMode)) ?? d.defaultExportDirMode
         customExportDirPath = (try? c.decodeIfPresent(String.self, forKey: .customExportDirPath)) ?? d.customExportDirPath
         askExportLocationOnSave = (try? c.decodeIfPresent(Bool.self, forKey: .askExportLocationOnSave)) ?? d.askExportLocationOnSave

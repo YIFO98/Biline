@@ -66,8 +66,12 @@ public enum SubtitleFrameRenderer {
         fitToSafeWidth: Bool = false
     ) {
         let scale = min(canvasSize.width, canvasSize.height) / 1080.0
-        let showZh = (mode == .bilingual || mode == .chineseOnly) && preset.chineseTop.enabled && !cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let showSrc = (mode == .bilingual || mode == .sourceOnly) && preset.originalBottom.enabled && !cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let rawTop = (mode == .bilingual && preset.swapTrackOrder) ? cue.sourceText : cue.targetText
+        let rawBot = (mode == .bilingual && preset.swapTrackOrder) ? cue.targetText : cue.sourceText
+        let formattedZh = SubtitleCodec.formatDisplayText(rawTop, punctuation: preset.punctuationStyle)
+        let formattedSrc = SubtitleCodec.formatDisplayText(rawBot, punctuation: preset.punctuationStyle)
+        let showZh = (mode == .bilingual || mode == .chineseOnly) && preset.chineseTop.enabled && !formattedZh.isEmpty
+        let showSrc = (mode == .bilingual || mode == .sourceOnly) && preset.originalBottom.enabled && !formattedSrc.isEmpty
         guard showZh || showSrc else { return }
 
         let placement = SubtitlePlacement(canvas: canvasSize, preset: preset)
@@ -81,8 +85,8 @@ public enum SubtitleFrameRenderer {
 
         var bottomLine: RenderedLine?
         var topLine: RenderedLine?
-        if showSrc { bottomLine = layout(cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines), style: preset.originalBottom) }
-        if showZh { topLine = layout(cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines), style: preset.chineseTop) }
+        if showSrc { bottomLine = layout(formattedSrc, style: preset.originalBottom) }
+        if showZh { topLine = layout(formattedZh, style: preset.chineseTop) }
 
         // Optional background pill ONLY if explicitly enabled (default is false: 无黑底)
         if preset.hasBackgroundBox && preset.backgroundOpacity > 0.01 {
@@ -294,6 +298,96 @@ public struct BurnResult: Sendable {
 }
 
 public enum SubtitleBurner {
+
+    /// Safely replaces the source video after a verified hard-subtitle burn:
+    /// 1. Confirms the newly burned video exists and is non-empty (>= 1 KB) before touching the source.
+    /// 2. Moves the original video into Biline's user-configurable Trash folder (or macOS Trash when `bilineTrashDir == nil`) so it stays 100% recoverable.
+    /// 3. Renames the burned output cleanly to the original filename (removing `_硬字幕` suffix when in the same directory).
+    @discardableResult
+    public static func replaceOriginalMovingToTrash(
+        originalURL: URL,
+        burnedURL: URL
+    ) throws -> URL {
+        try replaceOriginalMovingToBilineTrash(
+            originalURL: originalURL,
+            burnedURL: burnedURL,
+            bilineTrashDir: nil
+        ).outputURL
+    }
+
+    public static func replaceOriginalMovingToBilineTrash(
+        originalURL: URL,
+        burnedURL: URL,
+        bilineTrashDir: URL?
+    ) throws -> (outputURL: URL, trashedOriginalURL: URL?, originalByteSize: Int64) {
+        let fm = FileManager.default
+        let stdOrig = originalURL.standardizedFileURL
+        let stdBurned = burnedURL.standardizedFileURL
+        guard stdOrig != stdBurned else { return (stdBurned, nil, 0) }
+
+        guard fm.fileExists(atPath: stdBurned.path),
+              let attrs = try? fm.attributesOfItem(atPath: stdBurned.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value >= 1024 else {
+            throw NSError(domain: "Biline.Burn", code: 91, userInfo: [
+                NSLocalizedDescriptionKey: "成片校验未通过（文件缺失或过小），已取消清理并完整保留原视频。",
+            ])
+        }
+
+        let burnedExt = stdBurned.pathExtension.isEmpty ? stdOrig.pathExtension : stdBurned.pathExtension
+        let sameDirectory = stdOrig.deletingLastPathComponent().standardizedFileURL
+            == stdBurned.deletingLastPathComponent().standardizedFileURL
+
+        var movedOriginalURL: URL? = nil
+        var origBytes: Int64 = 0
+        if fm.fileExists(atPath: stdOrig.path) {
+            origBytes = ((try? fm.attributesOfItem(atPath: stdOrig.path)[.size]) as? NSNumber)?.int64Value ?? 0
+            if let trashDir = bilineTrashDir {
+                try fm.createDirectory(at: trashDir, withIntermediateDirectories: true)
+                let stamp = Int(Date().timeIntervalSince1970)
+                let baseName = stdOrig.deletingPathExtension().lastPathComponent
+                let origExt = stdOrig.pathExtension
+                var dest = trashDir.appendingPathComponent("\(stamp)_\(baseName)").appendingPathExtension(origExt)
+                var suffix = 2
+                while fm.fileExists(atPath: dest.path) {
+                    dest = trashDir.appendingPathComponent("\(stamp)_\(baseName)_\(suffix)").appendingPathExtension(origExt)
+                    suffix += 1
+                }
+                try fm.moveItem(at: stdOrig, to: dest)
+                movedOriginalURL = dest
+            } else {
+                try fm.trashItem(at: stdOrig, resultingItemURL: nil)
+            }
+        }
+
+        if sameDirectory {
+            let targetURL = stdOrig.deletingPathExtension().appendingPathExtension(burnedExt)
+            if targetURL.standardizedFileURL != stdBurned {
+                if fm.fileExists(atPath: targetURL.path) {
+                    try fm.trashItem(at: targetURL, resultingItemURL: nil)
+                }
+                try fm.moveItem(at: stdBurned, to: targetURL)
+                return (targetURL, movedOriginalURL, origBytes)
+            }
+            return (stdBurned, movedOriginalURL, origBytes)
+        } else {
+            // Output is in a separate folder (e.g. unified output directory): clean up `_硬字幕` suffix if free
+            let stem = stdBurned.deletingPathExtension().lastPathComponent
+            if stem.hasSuffix("_硬字幕") {
+                let cleanStem = String(stem.dropLast("_硬字幕".count))
+                if !cleanStem.isEmpty {
+                    let cleanURL = stdBurned.deletingLastPathComponent()
+                        .appendingPathComponent(cleanStem)
+                        .appendingPathExtension(burnedExt)
+                    if !fm.fileExists(atPath: cleanURL.path) {
+                        try fm.moveItem(at: stdBurned, to: cleanURL)
+                        return (cleanURL, movedOriginalURL, origBytes)
+                    }
+                }
+            }
+            return (stdBurned, movedOriginalURL, origBytes)
+        }
+    }
 
     /// Checks whether a given ffmpeg binary actually includes the libass `ass` / `subtitles` filter.
     public static func ffmpegSupportsLibass(ffmpegPath: String? = nil) async -> Bool {

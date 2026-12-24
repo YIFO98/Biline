@@ -169,10 +169,10 @@ struct WaveformTimelineView: View {
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
                     Image(systemName: "waveform")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(BilineTheme.warmGold)
                     Text("声纹时间轴")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                 }
 
@@ -181,14 +181,14 @@ struct WaveformTimelineView: View {
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: state.magneticSnapEnabled ? "checkmark.square.fill" : "square")
-                            .font(.system(size: 11))
+                            .font(.system(size: 12.5))
                             .foregroundColor(state.magneticSnapEnabled ? BilineTheme.warmGold : BilineTheme.textMuted)
                         Text("磁吸 (N)")
-                            .font(.system(size: 11, weight: state.magneticSnapEnabled ? .semibold : .regular))
+                            .font(.system(size: 12.5, weight: state.magneticSnapEnabled ? .semibold : .medium))
                             .foregroundColor(state.magneticSnapEnabled ? BilineTheme.paperWhite : BilineTheme.textSecondary)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
                     .background(state.magneticSnapEnabled ? BilineTheme.warmGold.opacity(0.12) : BilineTheme.cardBg.opacity(0.6))
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
@@ -198,7 +198,7 @@ struct WaveformTimelineView: View {
                 // Elevated High-Visibility Timeline Calibration Dock ("重新对轴 · 波形对齐 · 防重叠")
                 HStack(spacing: 6) {
                     Text("对轴校准")
-                        .font(.system(size: 10.5, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(BilineTheme.warmGold)
                         .padding(.leading, 4)
 
@@ -208,13 +208,13 @@ struct WaveformTimelineView: View {
                         } label: {
                             HStack(spacing: 4.5) {
                                 Image(systemName: "scope")
-                                    .font(.system(size: 11.5, weight: .bold))
+                                    .font(.system(size: 12.5, weight: .bold))
                                 Text("重新对轴 · $0")
-                                    .font(.system(size: 11.5, weight: .bold))
+                                    .font(.system(size: 12.5, weight: .bold))
                             }
                             .foregroundColor(Color(hex: "#191510"))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4.5)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
                             .background(
                                 LinearGradient(
                                     colors: [Color(hex: "#F6C95E"), Color(hex: "#DFAA3C")],
@@ -236,14 +236,14 @@ struct WaveformTimelineView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "wand.and.stars")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(BilineTheme.teal)
                             Text("波形对齐")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(BilineTheme.paperWhite)
                         }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
                         .background(BilineTheme.teal.opacity(0.14))
                         .overlay(Capsule().stroke(BilineTheme.teal.opacity(0.45), lineWidth: 0.8))
                         .clipShape(Capsule())
@@ -257,10 +257,10 @@ struct WaveformTimelineView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "checkmark.shield.fill")
-                                .font(.system(size: 11, weight: .semibold))
+                                .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(BilineTheme.green)
                             Text("防重叠")
-                                .font(.system(size: 11.5, weight: .semibold))
+                                .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(BilineTheme.paperWhite)
                         }
                         .padding(.horizontal, 9)

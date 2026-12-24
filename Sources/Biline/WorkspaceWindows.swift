@@ -169,12 +169,41 @@ final class WorkspaceAnchor: NSView {
 
     private func settleInitialFocus() {
         DispatchQueue.main.async { [weak self, weak window = observed] in
-            guard let window, self?.observed === window, window.isKeyWindow else { return }
-            Self.clearAutomaticFocus(in: window)
+            guard let window, self?.observed === window else { return }
+            Self.suppressNonTextFocusRings(in: window)
+            if window.isKeyWindow {
+                Self.clearAutomaticFocus(in: window)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self, weak window = observed] in
+            guard let window, self?.observed === window else { return }
+            Self.suppressNonTextFocusRings(in: window)
+            if window.isKeyWindow {
+                Self.clearAutomaticFocus(in: window)
+            }
+        }
+    }
+
+    static func suppressNonTextFocusRings(in window: NSWindow) {
+        guard let root = window.contentView else { return }
+        suppressNonTextFocusRingsRecursive(root)
+    }
+
+    private static func suppressNonTextFocusRingsRecursive(_ view: NSView) {
+        if let control = view as? NSControl,
+           !(control is NSTextField),
+           !(control is NSSearchField) {
+            if control.focusRingType != .none {
+                control.focusRingType = .none
+            }
+        }
+        for sub in view.subviews {
+            suppressNonTextFocusRingsRecursive(sub)
         }
     }
 
     static func clearAutomaticFocus(in window: NSWindow) {
+        suppressNonTextFocusRings(in: window)
         guard window.attachedSheet == nil, NSApp?.modalWindow == nil,
               let responder = window.firstResponder, responder !== window,
               !StudioFocus.editing(responder) else { return }
@@ -182,7 +211,10 @@ final class WorkspaceAnchor: NSView {
         window.makeFirstResponder(nil)
     }
 
-    @objc private func syncAfterActivation(_ notification: Notification) { synchronizeTitle() }
+    @objc private func syncAfterActivation(_ notification: Notification) {
+        synchronizeTitle()
+        settleInitialFocus()
+    }
     @objc private func windowClosing(_ notification: Notification) { disconnect() }
 
     func synchronizeTitle() {

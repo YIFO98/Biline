@@ -607,7 +607,8 @@ public enum ForcedAligner {
         energyBins: [Float],
         binMs: Int = 100,
         chunkDurationMs: Int,
-        maxSourceChars: Int = 46
+        maxSourceChars: Int = 46,
+        maxChineseChars: Int? = nil
     ) -> (words: [WordTiming], cues: [SubtitleCue]) {
         let tokens = tokenizeForAlignment(transcriptText)
         guard !tokens.isEmpty else { return ([], []) }
@@ -617,7 +618,11 @@ public enum ForcedAligner {
             binMs: binMs,
             chunkDurationMs: chunkDurationMs
         )
-        let cues = SegmentationAndQC.segmentWordsIntoCues(words: words, maxSourceChars: maxSourceChars)
+        let cues = SegmentationAndQC.segmentWordsIntoCues(
+            words: words,
+            maxSourceChars: maxSourceChars,
+            maxChineseChars: maxChineseChars
+        )
         return (words, cues)
     }
 
@@ -820,8 +825,12 @@ public enum ForcedAligner {
     }
 
     private static func canonicalAlignmentToken(_ s: String) -> String {
-        let raw = canonicalSpokenCompound(normalizeToken(s))
-        guard !raw.isEmpty else { return "" }
+        let normalized = normalizeToken(s)
+        guard !normalized.isEmpty else { return "" }
+        if SegmentationAndQC.usesUnspacedScript(normalized) {
+            return SimplifiedChineseConverter.toSimplified(normalized)
+        }
+        let raw = canonicalSpokenCompound(normalized)
         for (word, digit) in alignmentNumberWords {
             if raw == word { return digit }
             if raw.hasPrefix(word) && raw.count > word.count + 2 {

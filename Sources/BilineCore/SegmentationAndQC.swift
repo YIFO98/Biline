@@ -2,6 +2,7 @@ import Foundation
 import CoreText
 import CoreGraphics
 import AppKit
+import NaturalLanguage
 
 // MARK: - Smart Segmentation, Forced Alignment & Subtitle Edit Level QC
 
@@ -110,6 +111,7 @@ public enum SegmentationAndQC {
     public static func segmentWordsIntoCues(
         words: [WordTiming],
         maxSourceChars: Int = 46,
+        maxChineseChars: Int? = nil,
         maxDurationMs: Int = 5200,
         pauseGapMs: Int = 450
     ) -> [SubtitleCue] {
@@ -123,8 +125,41 @@ public enum SegmentationAndQC {
             }
             return copy
         }
+        let cjkMaxChars = max(10, min(maxSourceChars, maxChineseChars ?? 20))
         var result: [SubtitleCue] = []
         var bucket: [WordTiming] = []
+
+        func appendCueOrSplit(_ cue: SubtitleCue, isCJK: Bool) {
+            if isCJK && cue.sourceText.count > cjkMaxChars && cue.durationMs >= 900 {
+                var pending = [cue]
+                for _ in 0..<3 {
+                    var next: [SubtitleCue] = []
+                    var didSplit = false
+                    for item in pending {
+                        if item.sourceText.count > cjkMaxChars && item.durationMs >= 900 {
+                            let parts = splitCue(item, targetMaxChars: cjkMaxChars)
+                            if parts.count == 2 && !parts[0].sourceText.isEmpty && !parts[1].sourceText.isEmpty {
+                                next.append(contentsOf: parts)
+                                didSplit = true
+                                continue
+                            }
+                        }
+                        next.append(item)
+                    }
+                    pending = next
+                    if !didSplit { break }
+                }
+                for item in pending {
+                    var indexed = item
+                    indexed.index = result.count + 1
+                    result.append(indexed)
+                }
+                return
+            }
+            var indexed = cue
+            indexed.index = result.count + 1
+            result.append(indexed)
+        }
 
         func flush() {
             guard let first = bucket.first, let last = bucket.last else { return }
@@ -133,26 +168,31 @@ public enum SegmentationAndQC {
                 joined = String(joined.dropFirst(2)).trimmingCharacters(in: .whitespaces)
             }
             if !joined.isEmpty {
-                // Avoid tiny 1-word orphan cues (e.g. "month." lasting 0.39s) when it cleanly closes the previous cue
-                if bucket.count == 1,
-                   joined.count <= 10,
+                let isCJK = usesUnspacedScript(joined)
+                let limit = isCJK ? cjkMaxChars : maxSourceChars
+                let isShortOrphan = isCJK
+                    ? (joined.count <= 3)
+                    : (bucket.count == 1 && joined.count <= 10)
+                // Avoid tiny orphan cues (e.g. "month." or "来的。") when they cleanly close the previous cue
+                if isShortOrphan,
                    let prev = result.last,
-                   (first.startMs - prev.endMs) <= 250,
+                   (first.startMs - prev.endMs) <= 280,
                    (last.endMs - prev.startMs) <= maxDurationMs + 800,
-                   (prev.sourceText.count + 1 + joined.count) <= maxSourceChars + 6 {
+                   (prev.sourceText.count + (isCJK ? 0 : 1) + joined.count) <= limit + (isCJK ? 2 : 6) {
                     var merged = prev
                     merged.endMs = max(merged.endMs, last.endMs)
                     merged.sourceText = joinWordsSmartly([merged.sourceText, joined])
                     merged.words.append(contentsOf: bucket)
                     result[result.count - 1] = merged
                 } else {
-                    result.append(SubtitleCue(
+                    let cue = SubtitleCue(
                         index: result.count + 1,
                         startMs: first.startMs,
                         endMs: max(first.startMs + 280, last.endMs),
                         sourceText: joined,
                         words: bucket
-                    ))
+                    )
+                    appendCueOrSplit(cue, isCJK: isCJK)
                 }
             }
             bucket.removeAll(keepingCapacity: true)
@@ -161,22 +201,37 @@ public enum SegmentationAndQC {
         for word in sorted {
             if let prev = bucket.last {
                 let gap = word.startMs - prev.endMs
+                let currentText = joinWordsSmartly(bucket.map(\.word))
                 let candidateText = joinWordsSmartly(bucket.map(\.word) + [word.word])
                 let isCJKCandidate = usesUnspacedScript(candidateText)
-                let effectiveMaxChars = isCJKCandidate ? min(maxSourceChars, 26) : maxSourceChars
+                let effectiveMaxChars = isCJKCandidate ? cjkMaxChars : maxSourceChars
                 let spanMs = word.endMs - bucket[0].startMs
                 let prevEndsSentence = prev.word.hasSuffix(".") || prev.word.hasSuffix("?") || prev.word.hasSuffix("!") ||
-                    prev.word.hasSuffix("。") || prev.word.hasSuffix("？") || prev.word.hasSuffix("！")
-                let prevSoftBreak = prev.word.hasSuffix(",") || prev.word.hasSuffix("，") || prev.word.hasSuffix("、") ||
+                    prev.word.hasSuffix("。") || prev.word.hasSuffix("？") || prev.word.hasSuffix("！") ||
                     prev.word.hasSuffix(";") || prev.word.hasSuffix("；")
+                let prevSoftBreak = prev.word.hasSuffix(",") || prev.word.hasSuffix("，") || prev.word.hasSuffix("、") ||
+                    prev.word.hasSuffix(":") || prev.word.hasSuffix("：")
                 let minSplitGap: Int = {
-                    if isCJKCandidate && !prevEndsSentence && !prevSoftBreak && joinWordsSmartly(bucket.map(\.word)).count <= 4 {
+                    if isCJKCandidate && !prevEndsSentence && !prevSoftBreak && currentText.count <= 4 {
                         return max(pauseGapMs, 750)
                     }
                     return pauseGapMs
                 }()
 
-                if prevEndsSentence || gap >= minSplitGap || candidateText.count > effectiveMaxChars || spanMs > maxDurationMs {
+                if prevEndsSentence || gap >= minSplitGap || spanMs > maxDurationMs {
+                    flush()
+                } else if isCJKCandidate {
+                    // For CJK: break cleanly at commas/clauses once the left clause is meaningful (>= 42% of line limit or >= 5 chars),
+                    // and avoid blind mid-word truncation by buffering up to ~2.2x line limit until a clause/breath boundary,
+                    // then letting word-boundary NLTokenizer split it symmetrically inside `flush()`.
+                    let softFlushFloor = max(5, Int(Double(effectiveMaxChars) * 0.42))
+                    let softBufferCeiling = max(effectiveMaxChars + 10, min(34, effectiveMaxChars * 2 + 4))
+                    if prevSoftBreak && (currentText.count >= softFlushFloor || candidateText.count > effectiveMaxChars) {
+                        flush()
+                    } else if candidateText.count > softBufferCeiling {
+                        flush()
+                    }
+                } else if candidateText.count > effectiveMaxChars {
                     flush()
                 } else if prevSoftBreak && candidateText.count > Int(Double(effectiveMaxChars) * 0.72) {
                     flush()
@@ -331,26 +386,65 @@ public enum SegmentationAndQC {
         return sorted
     }
 
-    public static func splitCue(_ cue: SubtitleCue, atMs: Int? = nil) -> [SubtitleCue] {
+    public static func splitCue(_ cue: SubtitleCue, atMs: Int? = nil, targetMaxChars: Int? = nil) -> [SubtitleCue] {
+        let wordsMatchSource = cue.words.count >= 2 && joinWordsSmartly(cue.words.map(\.word)) == cue.sourceText
+        let minSplitMs = cue.startMs + 160
+        let maxSplitMs = max(minSplitMs, cue.endMs - 160)
+
+        var wordsA: [WordTiming] = []
+        var wordsB: [WordTiming] = []
+        let srcA: String
+        let srcB: String
         let midMs: Int
+
         if let atMs, atMs > cue.startMs + 160 && atMs < cue.endMs - 160 {
             midMs = atMs
-        } else if cue.words.count >= 2 {
-            let pivot = cue.words.count / 2
-            midMs = cue.words[pivot].startMs
+            wordsA = cue.words.filter { $0.startMs < midMs }
+            wordsB = cue.words.filter { $0.startMs >= midMs }
+            let useWordBoundary = wordsMatchSource && !wordsA.isEmpty && !wordsB.isEmpty
+            let pair = useWordBoundary
+                ? (joinWordsSmartly(wordsA.map(\.word)), joinWordsSmartly(wordsB.map(\.word)))
+                : splitTextBalanced(cue.sourceText, targetMaxChars: targetMaxChars)
+            srcA = pair.0
+            srcB = pair.1
+        } else if wordsMatchSource {
+            let desiredCharOffset = bestSplitCharOffset(in: cue.sourceText, targetMaxChars: targetMaxChars)
+            let pivot = bestWordPivot(words: cue.words, targetCharOffset: desiredCharOffset)
+            wordsA = Array(cue.words[0..<pivot])
+            wordsB = Array(cue.words[pivot...])
+            srcA = joinWordsSmartly(wordsA.map(\.word))
+            srcB = joinWordsSmartly(wordsB.map(\.word))
+            let wordStartMs = cue.words[pivot].startMs
+            let prevEndMs = cue.words[pivot - 1].endMs
+            let naturalMid = max(prevEndMs, wordStartMs)
+            if naturalMid > cue.startMs + 160 && naturalMid < cue.endMs - 160 {
+                midMs = naturalMid
+            } else {
+                let totalLen = max(1, srcA.count + srcB.count)
+                let prop = cue.startMs + Int((Double(cue.endMs - cue.startMs) * Double(srcA.count) / Double(totalLen)).rounded())
+                midMs = max(minSplitMs, min(maxSplitMs, prop))
+            }
         } else {
-            midMs = (cue.startMs + cue.endMs) / 2
+            let pair = splitTextBalanced(cue.sourceText, targetMaxChars: targetMaxChars)
+            srcA = pair.0
+            srcB = pair.1
+            let totalLen = max(1, srcA.count + srcB.count)
+            let prop = cue.startMs + Int((Double(cue.endMs - cue.startMs) * Double(srcA.count) / Double(totalLen)).rounded())
+            midMs = max(minSplitMs, min(maxSplitMs, prop))
+            wordsA = cue.words.filter { $0.startMs < midMs }
+            wordsB = cue.words.filter { $0.startMs >= midMs }
         }
 
-        let wordsA = cue.words.filter { $0.startMs < midMs }
-        let wordsB = cue.words.filter { $0.startMs >= midMs }
-        // Never replace manually edited text with the older recognition result.
-        let useWordBoundary = !wordsA.isEmpty && !wordsB.isEmpty
-            && joinWordsSmartly(cue.words.map(\.word)) == cue.sourceText
-        let (srcA, srcB) = useWordBoundary
-            ? (joinWordsSmartly(wordsA.map(\.word)), joinWordsSmartly(wordsB.map(\.word)))
-            : splitTextBalanced(cue.sourceText)
-        let (zhA, zhB) = splitTextBalanced(cue.targetText)
+        let zhA: String
+        let zhB: String
+        if !cue.targetText.isEmpty && cue.targetText == cue.sourceText {
+            zhA = srcA
+            zhB = srcB
+        } else {
+            let pair = splitTextBalanced(cue.targetText, targetMaxChars: targetMaxChars)
+            zhA = pair.0
+            zhB = pair.1
+        }
 
         let first = SubtitleCue(
             index: cue.index,
@@ -433,8 +527,9 @@ public enum SegmentationAndQC {
             var nextPass: [SubtitleCue] = []
             var didSplit = false
             for cue in current {
-                let srcLimit = SubtitleCodec.containsCJK(cue.sourceText)
-                    ? max(16, preset.maxChineseCharsPerLine + 2)
+                let isCJKSrc = SubtitleCodec.containsCJK(cue.sourceText)
+                let srcLimit = isCJKSrc
+                    ? max(12, preset.maxChineseCharsPerLine)
                     : preset.maxSourceCharsPerLine
                 let tooWide: Bool
                 if let width = videoWidth, let height = videoHeight, width > 0, height > 0 {
@@ -446,8 +541,10 @@ public enum SegmentationAndQC {
                 }
                 let needSplit = tooWide || cue.targetText.count > preset.maxChineseCharsPerLine ||
                     cue.sourceText.count > srcLimit
-                if needSplit && cue.durationMs >= 1400 {
-                    let parts = splitCue(cue)
+                let minDurForSplit = (isCJKSrc && cue.sourceText.count >= srcLimit + 3) ? 950 : 1400
+                if needSplit && cue.durationMs >= minDurForSplit {
+                    let targetMax = isCJKSrc ? preset.maxChineseCharsPerLine : preset.maxSourceCharsPerLine
+                    let parts = splitCue(cue, targetMaxChars: targetMax)
                     if parts.count == 2 && !parts[0].sourceText.isEmpty && !parts[1].sourceText.isEmpty {
                         nextPass.append(contentsOf: parts)
                         didSplit = true
@@ -489,41 +586,148 @@ public enum SegmentationAndQC {
         return false
     }
 
-    private static func splitTextBalanced(_ text: String) -> (String, String) {
+    private static let majorBreakPuncts: Set<Character> = ["。", "！", "？", "；", ".", "!", "?", ";"]
+    private static let clauseBreakPuncts: Set<Character> = ["，", "、", "：", ",", ":", "—"]
+    private static let closingPuncts: Set<Character> = [
+        "，", "。", "！", "？", "、", "；", "：", ",", ".", "!", "?", ";", ":", "…", "”", "’", "」", "』", "）", ")", "]", "%", "％",
+    ]
+    private static let openingPuncts: Set<Character> = ["“", "‘", "「", "『", "（", "(", "["]
+    private static let danglingCJKStarts: Set<Character> = [
+        "了", "的", "地", "得", "着", "过", "啊", "吗", "呢", "吧", "呀", "嘛", "哦", "啦", "么", "们",
+        "来", "去", "上", "下", "条", "个", "块", "元", "次", "天", "年", "人", "时", "分", "秒",
+        "万", "千", "百", "亿", "倍",
+    ]
+    private static let danglingCJKEnds: Set<Character> = [
+        "不", "很", "太", "最", "更", "就", "都", "也", "还", "再", "在", "把", "被", "给", "让", "对",
+        "向", "从", "和", "与", "跟", "或", "的", "地", "得", "一", "二", "两", "三", "四", "五", "六",
+        "七", "八", "九", "十", "几", "半", "每", "这", "那",
+    ]
+
+    private static func isASCIIWordChar(_ c: Character) -> Bool {
+        c.isASCII && (c.isLetter || c.isNumber || c == "+" || c == "_" || c == "%" || c == ".")
+    }
+
+    private static func chineseWordBoundaries(in text: String) -> Set<Int> {
+        let tokenizer = NLTokenizer(unit: .word)
+        tokenizer.string = text
+        tokenizer.setLanguage(.simplifiedChinese)
+        var offsets: Set<Int> = []
+        tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+            let startOff = text.distance(from: text.startIndex, to: range.lowerBound)
+            let endOff = text.distance(from: text.startIndex, to: range.upperBound)
+            offsets.insert(startOff)
+            offsets.insert(endOff)
+            return true
+        }
+        return offsets
+    }
+
+    private static func bestWordPivot(words: [WordTiming], targetCharOffset: Int) -> Int {
+        guard words.count >= 2 else { return 1 }
+        var bestIdx = max(1, words.count / 2)
+        var bestDist = Int.max
+        var prefix: [String] = []
+        prefix.reserveCapacity(words.count)
+        for i in 0..<(words.count - 1) {
+            prefix.append(words[i].word)
+            let len = joinWordsSmartly(prefix).count
+            let dist = abs(len - targetCharOffset)
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = i + 1
+            }
+        }
+        return bestIdx
+    }
+
+    /// Selects a natural character split index respecting sentence/clause punctuation first,
+    /// then Apple `NLTokenizer` Chinese word boundaries (or Latin whitespace), never slicing mid-word.
+    public static func bestSplitCharOffset(in text: String, targetMaxChars: Int? = nil) -> Int {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chars = Array(trimmed)
+        let n = chars.count
+        guard n >= 4 else { return max(1, n / 2) }
+        if n == 4 { return 2 }
+
+        let mid = n / 2
+        let isCJK = usesUnspacedScript(trimmed)
+        let wordBounds: Set<Int> = isCJK ? chineseWordBoundaries(in: trimmed) : []
+
+        var bestIdx: Int? = nil
+        var bestScore = -1_000_000.0
+
+        for i in 2...(n - 2) {
+            let prev = chars[i - 1]
+            let next = chars[i]
+
+            // Never break right before closing punctuation or after opening quotes/brackets
+            if closingPuncts.contains(next) || openingPuncts.contains(prev) { continue }
+            // Never split inside ASCII/number/brand tokens like "DOU+", "24", "15%", "4.5"
+            if isASCIIWordChar(prev) && isASCIIWordChar(next) { continue }
+
+            let distFromMid = abs(i - mid)
+            let leftLen = i
+            let rightLen = n - i
+            let minSide = min(leftLen, rightLen)
+            var score = 0.0
+
+            if majorBreakPuncts.contains(prev) {
+                score = 1000.0 - Double(distFromMid) * 8.0
+            } else if clauseBreakPuncts.contains(prev) {
+                score = 720.0 - Double(distFromMid) * 10.0
+            } else if isCJK {
+                if wordBounds.contains(i) {
+                    score = 320.0 - Double(distFromMid) * 12.0
+                } else {
+                    // Splitting mid-word is heavily penalized so intact words like 老板/半小时/耐心/抖加 stay together
+                    score = -260.0 - Double(distFromMid) * 16.0
+                }
+                if danglingCJKStarts.contains(next) {
+                    score -= 220.0
+                }
+                if danglingCJKEnds.contains(prev) {
+                    score -= 170.0
+                }
+            } else {
+                if prev == " " {
+                    score = 320.0 - Double(distFromMid) * 10.0
+                } else {
+                    score = -300.0 - Double(distFromMid) * 16.0
+                }
+            }
+
+            if let limit = targetMaxChars, limit >= 6 {
+                if leftLen <= limit && rightLen <= limit {
+                    score += 95.0
+                } else if leftLen <= limit || rightLen <= limit {
+                    score += 25.0
+                }
+            }
+
+            if n >= 8 && minSide <= 2 {
+                score -= 210.0
+            } else if n >= 12 && minSide <= 3 && !majorBreakPuncts.contains(prev) && !clauseBreakPuncts.contains(prev) {
+                score -= 80.0
+            }
+
+            if score > bestScore {
+                bestScore = score
+                bestIdx = i
+            }
+        }
+
+        return bestIdx ?? mid
+    }
+
+    public static func splitTextBalanced(_ text: String, targetMaxChars: Int? = nil) -> (String, String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.count >= 4 else { return (trimmed, "") }
         let chars = Array(trimmed)
-        let mid = chars.count / 2
-        // With four characters the old closed search interval was 2...1.
         if chars.count == 4 {
             return (String(chars.prefix(2)).trimmingCharacters(in: .whitespaces),
                     String(chars.suffix(2)).trimmingCharacters(in: .whitespaces))
         }
-
-        // Prefer natural punctuation near the midpoint
-        let puncts: Set<Character> = ["，", "。", "、", "；", "：", ",", ".", ";", "—", "-"]
-        var bestIdx: Int?
-        var bestDist = Int.max
-        for i in max(2, mid - 8)...min(chars.count - 3, mid + 8) {
-            if puncts.contains(chars[i]) {
-                let d = abs(i - mid)
-                if d < bestDist {
-                    bestDist = d
-                    bestIdx = i + 1
-                }
-            }
-        }
-        if bestIdx == nil && !SubtitleCodec.containsCJK(trimmed) {
-            // Prefer whitespace boundary for non-CJK text
-            for i in max(2, mid - 12)...min(chars.count - 3, mid + 12) where chars[i] == " " {
-                let d = abs(i - mid)
-                if d < bestDist {
-                    bestDist = d
-                    bestIdx = i + 1
-                }
-            }
-        }
-        let splitAt = bestIdx ?? mid
+        let splitAt = bestSplitCharOffset(in: trimmed, targetMaxChars: targetMaxChars)
         let left = String(chars[0..<splitAt]).trimmingCharacters(in: .whitespacesAndNewlines)
         let right = String(chars[splitAt...]).trimmingCharacters(in: .whitespacesAndNewlines)
         return (left, right)

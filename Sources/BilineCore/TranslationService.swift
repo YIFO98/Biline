@@ -229,6 +229,10 @@ public final class TranslationPipeline: @unchecked Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    public static func isEnglishTarget(_ targetLanguage: String) -> Bool {
+        TranslationTargetLanguage.from(code: targetLanguage) == .en
+    }
+
     public static func effectiveSummary(_ summary: String, title: String) -> String {
         summary.isEmpty ? "视频标题：\(title)。请保持口语化影视字幕风格，简洁自然、避免翻译腔。" : summary
     }
@@ -321,6 +325,9 @@ public final class TranslationPipeline: @unchecked Sendable {
         let chunks = makeIndexChunks(targetIndices, size: max(1, settings.chunkSizeCues))
         let gHash = Self.glossaryFingerprint(glossary)
         let maxZh = project.customStyle.maxChineseCharsPerLine
+        let maxSrc = project.customStyle.maxSourceCharsPerLine
+        let targetLanguage = project.targetLanguage
+        let hashCharLimit = TranslationTargetLanguage.isCJKCompact(forCode: targetLanguage) ? maxZh : maxSrc
         let summaryText = Self.effectiveSummary(project.videoSummary, title: project.title)
         var revision = expectedCueRevision ?? store.cueRevision(for: project.id)
 
@@ -353,8 +360,8 @@ public final class TranslationPipeline: @unchecked Sendable {
                 glossaryHash: gHash,
                 provider: provider,
                 modelId: modelId,
-                targetLanguage: project.targetLanguage,
-                maxZhChars: maxZh
+                targetLanguage: targetLanguage,
+                maxZhChars: hashCharLimit
             )
 
             // 1. Check SHA-256 Idempotent Cache -> $0 Reuse (unless force retranslate requested)
@@ -413,7 +420,10 @@ public final class TranslationPipeline: @unchecked Sendable {
                 let prompt = self.buildStructuredPrompt(
                     sourceLines: selection.map { working[$0].sourceText },
                     prevContext: strict ? [] : prev, nextContext: strict ? [] : next,
-                    summary: summaryText, glossary: glossary, maxZhChars: maxZh,
+                    summary: summaryText, glossary: glossary,
+                    targetLanguage: targetLanguage,
+                    maxZhChars: maxZh,
+                    maxSourceChars: maxSrc,
                     strictRepairReminder: strict
                 )
                 return try await self.executeProviderCall(
@@ -704,7 +714,9 @@ public final class TranslationPipeline: @unchecked Sendable {
         nextContext: [String],
         summary: String,
         glossary: [GlossaryEntry],
+        targetLanguage: String = "zh-Hans",
         maxZhChars: Int,
+        maxSourceChars: Int = 46,
         strictRepairReminder: Bool = false
     ) -> (system: String, user: String) {
         let glossaryBlock: String
@@ -720,14 +732,42 @@ public final class TranslationPipeline: @unchecked Sendable {
             ? "\n重要提醒：items 数组长度必须精确等于 \(sourceLines.count)，id 严格从 0 到 \(sourceLines.count - 1)，禁止增删条数！"
             : ""
 
-        let system = """
-        你是专业影视与视频创作者字幕译者。请将给定视频字幕精确翻译为自然、紧凑、有口语节奏的简体中文。
-        规则：
-        1. 严格 1:1 翻译【目标字幕条目】中的全部 \(sourceLines.count) 条（id 严格为 0 到 \(sourceLines.count - 1)），不合并、不拆分、不漏译，绝不把背景语境放进 items。
-        2. 【严格单行】每条中文必须控制在 \(maxZhChars) 个汉字以内、单行完整表达，严禁在 zh 内输出任何换行符（\\n），拒绝生硬翻译腔。
-        3. 严格遵守术语表：标为「保留原词」的英文专名保持原文不翻；标为「强制统一」的必须采用指定译法。
-        4. 仅输出 JSON 对象 {"items":[{"id":0,"zh":"..."}]}，items 长度必须正好为 \(sourceLines.count)。\(repairExtra)
-        """
+        let targetLang = TranslationTargetLanguage.from(code: targetLanguage)
+        let langPromptName = TranslationTargetLanguage.promptName(forCode: targetLanguage)
+        let isCJKLimit = TranslationTargetLanguage.isCJKCompact(forCode: targetLanguage)
+        let system: String
+        switch targetLang {
+        case .zhHans, .none:
+            system = """
+            你是专业影视与视频创作者字幕译者。请将给定视频字幕精确翻译为自然、紧凑、有口语节奏的简体中文。
+            规则：
+            1. 严格 1:1 翻译【目标字幕条目】中的全部 \(sourceLines.count) 条（id 严格为 0 到 \(sourceLines.count - 1)），不合并、不拆分、不漏译，绝不把背景语境放进 items。
+            2. 【严格单行】每条中文必须控制在 \(maxZhChars) 个汉字以内、单行完整表达，严禁在 zh 内输出任何换行符（\\n），拒绝生硬翻译腔。
+            3. 严格遵守术语表：标为「保留原词」的英文专名保持原文不翻；标为「强制统一」的必须采用指定译法。
+            4. 仅输出 JSON 对象 {"items":[{"id":0,"zh":"..."}]}，items 长度必须正好为 \(sourceLines.count)。\(repairExtra)
+            """
+        case .en:
+            system = """
+            你是专业影视与双语视频字幕译者。请将给定的字幕精确翻译为自然、地道、紧凑的单行英文字幕。
+            规则：
+            1. 严格 1:1 翻译【目标字幕条目】中的全部 \(sourceLines.count) 条（id 严格为 0 到 \(sourceLines.count - 1)），不合并、不拆分、不漏译，绝不把背景语境放进 items。
+            2. 【严格单行】每条英文必须控制在 \(maxSourceChars) 个字符以内、口语自然流畅、拒绝中式直译，严禁输出任何换行符（\\n）。
+            3. 严格遵守术语表：品牌词、专名与英文缩写（如 DOU+、Kling、Higgsfield）保持准确英文表达。
+            4. 仅输出 JSON 对象 {"items":[{"id":0,"zh":"<English subtitle>"}]}（沿用 zh 键名存放英文译文），items 长度必须正好为 \(sourceLines.count)。\(repairExtra)
+            """
+        default:
+            let limitRule = isCJKLimit
+                ? "控制在 \(maxZhChars) 字以内"
+                : "控制在 \(maxSourceChars) 个字符以内"
+            system = """
+            你是专业影视与双语视频字幕译者。请将给定的字幕精确翻译为自然、地道、紧凑的单行\(langPromptName)字幕。
+            规则：
+            1. 严格 1:1 翻译【目标字幕条目】中的全部 \(sourceLines.count) 条（id 严格为 0 到 \(sourceLines.count - 1)），不合并、不拆分、不漏译，绝不把背景语境放进 items。
+            2. 【严格单行】每条译文\(limitRule)、口语自然流畅，严禁输出任何换行符（\\n）。
+            3. 严格遵守术语表中的专名与译法约定。
+            4. 仅输出 JSON 对象 {"items":[{"id":0,"zh":"<\(langPromptName)字幕>"}]}（沿用 zh 键名存放译文），items 长度必须正好为 \(sourceLines.count)。\(repairExtra)
+            """
+        }
 
         let indexedSrc = sourceLines.enumerated().map { "[\($0.offset)] \($0.element)" }.joined(separator: "\n")
         var contextParts: [String] = []

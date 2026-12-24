@@ -9,9 +9,9 @@ public enum SubtitleExportMode: String, Codable, CaseIterable, Sendable {
 
     public var label: String {
         switch self {
-        case .bilingual: return "双语（中文在上 · 原文在下）"
-        case .chineseOnly: return "仅中文"
-        case .sourceOnly: return "仅原文"
+        case .bilingual: return "双语字幕（上轨 + 下轨）"
+        case .chineseOnly: return "仅译文（单轨）"
+        case .sourceOnly: return "仅原文（单轨）"
         }
     }
 }
@@ -199,26 +199,141 @@ public enum SubtitleCodec {
         return SubtitleParseResult(cues: grouped, detectedBilingual: detectedBi, format: "ass")
     }
 
+    // MARK: Non-Destructive Broadcast Subtitle Punctuation Formatting
+
+    private static let preservedTrailingAbbreviations: [String] = [
+        "u.s.", "u.k.", "dr.", "mr.", "mrs.", "ms.", "st.", "jr.", "sr.",
+        "e.g.", "i.e.", "vs.", "etc.", "a.m.", "p.m.", "no.", "inc.", "co.",
+    ]
+
+    /// Applies broadcast-grade non-destructive punctuation cleanup for rendering & export.
+    /// Protects decimals (`4.5`), thousand separators (`1,000`), aspect ratios (`16:9`),
+    /// contractions (`don't`), brand tokens (`DOU+`, `8%`), ellipses (`...`), and common abbreviations (`U.S.`, `Dr.`).
+    public static func formatDisplayText(_ raw: String, punctuation: SubtitlePunctuationStyle) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, punctuation != .keepAll else { return trimmed }
+
+        let chars = Array(trimmed)
+        let n = chars.count
+        var out: [Character] = []
+        out.reserveCapacity(n)
+
+        func isDigit(_ c: Character?) -> Bool {
+            guard let c else { return false }
+            return c.isASCII && c.isNumber
+        }
+
+        let midSpaceMinimal: Set<Character> = ["，", "；", ",", ";"]
+        let midSpaceAll: Set<Character> = ["，", "；", "、", "。", "：", "！", "？", ",", ";", ":", "!", "?"]
+
+        for i in 0..<n {
+            let ch = chars[i]
+            let prev: Character? = i > 0 ? chars[i - 1] : nil
+            let next: Character? = i + 1 < n ? chars[i + 1] : nil
+
+            // Always protect numbers/ratios: "4.5", "1,000", "16:9"
+            if (ch == "." || ch == "," || ch == ":") && isDigit(prev) && isDigit(next) {
+                out.append(ch)
+                continue
+            }
+
+            if punctuation == .minimalClean {
+                if midSpaceMinimal.contains(ch) {
+                    // Replace internal commas/semicolons with a clean breath space (trailing ones trimmed below)
+                    if out.last != " " { out.append(" ") }
+                    continue
+                }
+                if ch == "。" {
+                    if i < n - 1 {
+                        if out.last != " " { out.append(" ") }
+                    }
+                    continue
+                }
+                out.append(ch)
+            } else {
+                // `.stripAll`: strip all sentence punctuation while preserving protected numbers, apostrophes, hyphens, `%`, `+`
+                if midSpaceAll.contains(ch) {
+                    if out.last != " " { out.append(" ") }
+                    continue
+                }
+                if ch == "." {
+                    // Preserve ellipsis "..." or acronym periods like "U.S."
+                    let partOfEllipsis = (prev == "." || next == ".")
+                    let partOfAcronym = (prev?.isASCII == true && prev?.isUppercase == true && next?.isASCII == true && next?.isUppercase == true)
+                    if partOfEllipsis || partOfAcronym {
+                        out.append(ch)
+                    } else if i < n - 1 && next == " " {
+                        // Drop internal sentence period between two sentences
+                        continue
+                    } else if i < n - 1 {
+                        out.append(ch)
+                    }
+                    continue
+                }
+                out.append(ch)
+            }
+        }
+
+        var result = String(out)
+            .replacingOccurrences(of: "\\s{2,}", with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip trailing period / comma / semicolon / colon (preserving "..." and known abbreviations)
+        let trailingStripSet: Set<Character> = (punctuation == .minimalClean)
+            ? ["。", "，", "、", "；", "：", ",", ";", ":"]
+            : ["。", "，", "、", "；", "：", "？", "！", ",", ";", ":", "?", "!"]
+
+        while let last = result.last {
+            if trailingStripSet.contains(last) {
+                result.removeLast()
+                result = result.trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            if last == "." {
+                if result.hasSuffix("...") { break }
+                let low = result.lowercased()
+                let isProtectedAbbrev = preservedTrailingAbbreviations.contains { abbr in
+                    guard low.hasSuffix(abbr) else { return false }
+                    if low.count == abbr.count { return true }
+                    let beforeIdx = low.index(low.endIndex, offsetBy: -abbr.count - 1)
+                    return !low[beforeIdx].isLetter
+                }
+                if isProtectedAbbrev { break }
+                result.removeLast()
+                result = result.trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            break
+        }
+
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     // MARK: Export SRT
 
-    public static func exportSRT(cues: [SubtitleCue], mode: SubtitleExportMode = .bilingual) -> String {
+    public static func exportSRT(
+        cues: [SubtitleCue],
+        mode: SubtitleExportMode = .bilingual,
+        punctuation: SubtitlePunctuationStyle = .keepAll,
+        swapTrackOrder: Bool = false
+    ) -> String {
         var chunks: [String] = []
         for (idx, cue) in cues.enumerated() {
             let lineText: String
             switch mode {
             case .bilingual:
-                let top = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let bot = cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let top = formatDisplayText(cue.targetText, punctuation: punctuation)
+                let bot = formatDisplayText(cue.sourceText, punctuation: punctuation)
                 if !top.isEmpty && !bot.isEmpty {
-                    lineText = "\(top)\n\(bot)"
+                    lineText = swapTrackOrder ? "\(bot)\n\(top)" : "\(top)\n\(bot)"
                 } else {
                     lineText = top.isEmpty ? bot : top
                 }
             case .chineseOnly:
-                let top = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                lineText = top.isEmpty ? cue.sourceText : top
+                let top = formatDisplayText(cue.targetText, punctuation: punctuation)
+                lineText = top.isEmpty ? formatDisplayText(cue.sourceText, punctuation: punctuation) : top
             case .sourceOnly:
-                lineText = cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                lineText = formatDisplayText(cue.sourceText, punctuation: punctuation)
             }
             guard !lineText.isEmpty else { continue }
             chunks.append("\(idx + 1)\n\(formatSRTTime(cue.startMs)) --> \(formatSRTTime(cue.endMs))\n\(lineText)")
@@ -228,29 +343,74 @@ public enum SubtitleCodec {
 
     // MARK: Export VTT (WebVTT)
 
-    public static func exportVTT(cues: [SubtitleCue], mode: SubtitleExportMode = .bilingual) -> String {
+    public static func exportVTT(
+        cues: [SubtitleCue],
+        mode: SubtitleExportMode = .bilingual,
+        punctuation: SubtitlePunctuationStyle = .keepAll,
+        swapTrackOrder: Bool = false
+    ) -> String {
         var blocks: [String] = ["WEBVTT"]
         for cue in cues {
             let lineText: String
             switch mode {
             case .bilingual:
-                let top = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let bot = cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let top = formatDisplayText(cue.targetText, punctuation: punctuation)
+                let bot = formatDisplayText(cue.sourceText, punctuation: punctuation)
                 if !top.isEmpty && !bot.isEmpty {
-                    lineText = "\(top)\n\(bot)"
+                    lineText = swapTrackOrder ? "\(bot)\n\(top)" : "\(top)\n\(bot)"
                 } else {
                     lineText = top.isEmpty ? bot : top
                 }
             case .chineseOnly:
-                let top = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
-                lineText = top.isEmpty ? cue.sourceText : top
+                let top = formatDisplayText(cue.targetText, punctuation: punctuation)
+                lineText = top.isEmpty ? formatDisplayText(cue.sourceText, punctuation: punctuation) : top
             case .sourceOnly:
-                lineText = cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                lineText = formatDisplayText(cue.sourceText, punctuation: punctuation)
             }
             guard !lineText.isEmpty else { continue }
             blocks.append("\(formatVTTTime(cue.startMs)) --> \(formatVTTTime(cue.endMs))\n\(lineText)")
         }
         return blocks.joined(separator: "\n\n") + "\n"
+    }
+
+    // MARK: Export Clean Plain-Text Transcript (.txt for Study Notes / Douyin Breakdown)
+
+    public static func exportPlainTextTranscript(
+        cues: [SubtitleCue],
+        mode: SubtitleExportMode = .chineseOnly,
+        includeTimestamps: Bool = false,
+        punctuation: SubtitlePunctuationStyle = .keepAll,
+        swapTrackOrder: Bool = false
+    ) -> String {
+        var lines: [String] = []
+        for cue in cues {
+            let text: String
+            switch mode {
+            case .bilingual:
+                let top = formatDisplayText(cue.targetText, punctuation: punctuation)
+                let bot = formatDisplayText(cue.sourceText, punctuation: punctuation)
+                if !top.isEmpty && !bot.isEmpty && top != bot {
+                    text = swapTrackOrder ? "\(bot)\n\(top)" : "\(top)\n\(bot)"
+                } else {
+                    text = top.isEmpty ? bot : top
+                }
+            case .chineseOnly:
+                let top = formatDisplayText(cue.targetText, punctuation: punctuation)
+                text = top.isEmpty ? formatDisplayText(cue.sourceText, punctuation: punctuation) : top
+            case .sourceOnly:
+                text = formatDisplayText(cue.sourceText, punctuation: punctuation)
+            }
+            guard !text.isEmpty else { continue }
+            if includeTimestamps {
+                let sec = max(0, cue.startMs / 1000)
+                let mm = sec / 60
+                let ss = sec % 60
+                lines.append(String(format: "[%02d:%02d] %@", mm, ss, text))
+            } else {
+                lines.append(text)
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
     }
 
     // MARK: Export ASS (Default Warm Yellow Top + White Bottom + No Black Box BorderStyle=1)
@@ -324,8 +484,10 @@ public enum SubtitleCodec {
         for cue in cues {
             let start = formatASSTime(cue.startMs)
             let end = formatASSTime(cue.endMs)
-            let zh = escapeASSText(cue.targetText)
-            let src = escapeASSText(cue.sourceText)
+            let rawTop = (mode == .bilingual && preset.swapTrackOrder) ? cue.sourceText : cue.targetText
+            let rawBot = (mode == .bilingual && preset.swapTrackOrder) ? cue.targetText : cue.sourceText
+            let zh = escapeASSText(formatDisplayText(rawTop, punctuation: preset.punctuationStyle))
+            let src = escapeASSText(formatDisplayText(rawBot, punctuation: preset.punctuationStyle))
 
             if zhEnabled && !zh.isEmpty {
                 out.append("Dialogue: 1,\(start),\(end),Chinese,,0,0,0,,\(zhAnchor)\(zh)")

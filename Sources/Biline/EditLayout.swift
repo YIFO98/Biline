@@ -2,8 +2,8 @@ import SwiftUI
 import AppKit
 
 enum StyleInspectorTab: String, CaseIterable, Identifiable {
-    case chinese = "中文主轨"
-    case original = "原文副轨"
+    case chinese = "上轨主字幕"
+    case original = "下轨副字幕"
     case layout = "版面安全"
     var id: String { rawValue }
 }

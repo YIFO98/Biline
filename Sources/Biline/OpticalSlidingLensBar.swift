@@ -329,6 +329,12 @@ struct BilineOpticalSlidingLensBar<Option: Hashable & Identifiable, LabelContent
                     controller.slide(to: target, slotWidth: slotWidth)
                 }
             }
+            .onChange(of: selectedIndex) { _, newIdx in
+                let target = slotCenterX(index: newIdx, slotWidth: slotWidth)
+                if !controller.isDragging {
+                    controller.slide(to: target, slotWidth: slotWidth)
+                }
+            }
         }
     }
 
@@ -551,5 +557,80 @@ private final class BilineLensScrubNSView: NSView {
 
     private func localX(_ event: NSEvent) -> CGFloat {
         convert(event.locationInWindow, from: nil).x
+    }
+}
+
+// MARK: - Reusable Optical Glass Segmented Control (Same Draggable Liquid-Glass Pill as Bottom Dock!)
+
+enum BilingualTrackOrderOption: String, CaseIterable, Hashable, Identifiable {
+    case targetTop = "target_top"
+    case sourceTop = "source_top"
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .targetTop: return "译文在上 · 原文在下"
+        case .sourceTop: return "原文在上 · 译文在下"
+        }
+    }
+
+    var swapTrackOrder: Bool { self == .sourceTop }
+
+    static func from(swapTrackOrder: Bool) -> BilingualTrackOrderOption {
+        swapTrackOrder ? .sourceTop : .targetTop
+    }
+}
+
+struct BilineOpticalSegmentedControl<Option: Hashable & Identifiable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    let title: (Option) -> String
+    var height: CGFloat = 34
+    var fontSize: CGFloat = 13
+    var accent: Color = BilineTheme.warmGold
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+        BilineOpticalSlidingLensBar(
+            options: options,
+            selection: $selection,
+            cornerRadius: 7.5,
+            spacing: 4,
+            accent: accent,
+            commitsLiveWhileDragging: true
+        ) { option, isSelected, isHovering in
+            Text(title(option))
+                .font(.system(size: fontSize, weight: isSelected ? .bold : .medium))
+                .lineLimit(1)
+                .minimumScaleFactor(0.9)
+                .foregroundStyle(
+                    isSelected
+                        ? (isDark ? Color.white : Color(hex: "#1C1610"))
+                        : (isHovering ? BilineTheme.paperWhite : BilineTheme.textSecondary)
+                )
+        }
+        .frame(height: height)
+        .padding(3)
+        .background {
+            trackShape.fill(
+                LinearGradient(
+                    colors: isDark
+                        ? [Color(hex: "#23212A"), Color(hex: "#1B1A22")]
+                        : [Color(hex: "#EAE4D8"), Color(hex: "#E2DACB")],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            )
+        }
+        .overlay(
+            trackShape.strokeBorder(
+                isDark ? Color.white.opacity(0.14) : BilineTheme.border.opacity(0.95),
+                lineWidth: 0.9
+            )
+        )
     }
 }

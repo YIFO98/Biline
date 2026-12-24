@@ -91,8 +91,16 @@ struct LiveSubtitleOverlayView: View {
 
 struct StudioWorkspaceView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject private var batch = BatchPipelineStore.shared
     @StateObject private var preview = StylePreviewWindow()
     @State private var taskBannerCollapsed = false
+
+    private var polishingBatchItem: BatchQueueItem? {
+        guard let pid = batch.activePolishingItemId,
+              let item = batch.items.first(where: { $0.id == pid }),
+              item.projectId == state.activeProject?.id else { return nil }
+        return item
+    }
 
     private var canPreviewStyle: Bool {
         state.activeProject != nil && !state.showCinemaPreview
@@ -141,6 +149,47 @@ struct StudioWorkspaceView: View {
             }
         }
         .background(BilineTheme.canvasBg)
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if let item = polishingBatchItem, let proj = state.activeProject {
+                HStack(spacing: 10) {
+                    Image(systemName: "square.stack.3d.up")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(BilineTheme.warmGold)
+                    Text("正在工作台精修批量视频「\(item.title)」· 可改字幕、重新对轴、重译或调样式（改动自动保存）")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundColor(BilineTheme.paperWhite)
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        batch.markPolishedInStudio(id: item.id, store: state.store)
+                        batch.activePolishingItemId = nil
+                        state.selectedRecordsTab = .batch
+                        state.selectedSection = .records
+                    } label: {
+                        Label("返回批量队列", systemImage: "arrow.uturn.backward")
+                            .font(.system(size: 12.5, weight: .medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("锁定独立样式并返回") {
+                        batch.setCustomStyleOverride(for: item.id, preset: proj.customStyle)
+                        batch.markPolishedInStudio(id: item.id, store: state.store)
+                        batch.activePolishingItemId = nil
+                        state.selectedRecordsTab = .batch
+                        state.selectedSection = .records
+                        state.showToast("已保存「\(item.title)」的微调与独立样式")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(BilineTheme.warmGoldDim)
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(BilineTheme.warmGold.opacity(0.14))
+                .overlay(alignment: .bottom) { Divider().background(BilineTheme.warmGold.opacity(0.4)) }
+            }
+        }
         .overlay(alignment: .top) {
             if let task = state.liveTask {
                 floatingTaskProgressHUD(task)
@@ -598,13 +647,13 @@ struct StudioWorkspaceView: View {
                     } label: {
                         HStack(spacing: 3) {
                             Image(systemName: state.autoFollowPlayhead ? "location.fill" : "location")
-                                .font(.system(size: 10))
+                                .font(.system(size: 11.5))
                             Text("跟随")
-                                .font(.system(size: 11, weight: state.autoFollowPlayhead ? .semibold : .regular))
+                                .font(.system(size: 12.5, weight: state.autoFollowPlayhead ? .semibold : .medium))
                         }
                         .foregroundColor(state.autoFollowPlayhead ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
                         .background(state.autoFollowPlayhead ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
@@ -626,10 +675,10 @@ struct StudioWorkspaceView: View {
                                     state.cueFilter = f
                                 } label: {
                                     Text(count > 0 ? "\(f.rawValue) \(count)" : f.rawValue)
-                                        .font(.system(size: 11, weight: isOn ? .semibold : .regular))
+                                        .font(.system(size: 12.5, weight: isOn ? .semibold : .medium))
                                         .foregroundColor(isOn ? (isPolishedChip ? BilineTheme.teal : BilineTheme.warmGold) : (isPolishedChip ? BilineTheme.teal.opacity(0.85) : (highlightHint ? BilineTheme.warmGoldDim : BilineTheme.textSecondary)))
-                                        .padding(.horizontal, 8)
-                                        .padding(.vertical, 3.5)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
                                         .background(isOn ? (isPolishedChip ? BilineTheme.teal.opacity(0.14) : BilineTheme.warmGold.opacity(0.14)) : Color.clear)
                                         .clipShape(RoundedRectangle(cornerRadius: 6))
                                 }
@@ -785,13 +834,13 @@ struct StudioWorkspaceView: View {
             if state.activeProject == nil {
                 VStack(spacing: 14) {
                     Image(systemName: "film.stack")
-                        .font(.system(size: 32))
+                        .font(.system(size: 36))
                         .foregroundColor(BilineTheme.warmGold)
                     Text("还没有打开的工程")
-                        .font(.system(size: 15, weight: .bold))
+                        .font(.system(size: 17, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                     Text("导入本地视频或 YouTube 链接后，将直接进入一体式工作台，依次完成转写、翻译、调样式与硬字幕烧录。")
-                        .font(.system(size: 12))
+                        .font(.system(size: 13.5))
                         .foregroundColor(BilineTheme.textSecondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 320)
@@ -800,10 +849,11 @@ struct StudioWorkspaceView: View {
                             state.showImportSheet = true
                         } label: {
                             Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
-                                .font(.system(size: 12.5, weight: .semibold))
+                                .font(.system(size: 13.5, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(BilineTheme.warmGoldDim)
+                        .controlSize(.large)
 
                         #if !BILINE_OFFLINE_TESTS
                         if !state.keyStore.hasKey(for: .gemini) && !state.keyStore.hasKey(for: .openAI) {
@@ -811,9 +861,10 @@ struct StudioWorkspaceView: View {
                                 state.openSettings(tab: .apiAndModels)
                             } label: {
                                 Label("先去「快速开始」填 API Key", systemImage: "bolt.circle")
-                                    .font(.system(size: 12, weight: .medium))
+                                    .font(.system(size: 13, weight: .medium))
                             }
                             .buttonStyle(.bordered)
+                            .controlSize(.large)
                         }
                         #endif
                     }
@@ -1023,25 +1074,25 @@ struct CueRowCard: View {
                 }
                 Text("#\(cue.index)")
                     .lineLimit(1)
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
                     .foregroundColor(isSelected || isAtPlayhead || isChecked ? BilineTheme.warmGold : BilineTheme.textSecondary)
                 Text("\(PacificTime.formatTimecode(ms: cue.startMs)) → \(PacificTime.formatTimecode(ms: cue.endMs))")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 12, design: .monospaced))
                     .lineLimit(1).minimumScaleFactor(0.8).layoutPriority(1)
                     .foregroundColor(BilineTheme.textMuted)
                 if isAtPlayhead {
                     Text("当前")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(BilineTheme.green)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
                         .background(BilineTheme.green.opacity(0.14))
                         .clipShape(Capsule())
                 }
                 Spacer()
                 if isUntranslated {
                     Text("未译")
-                        .font(.system(size: 10))
+                        .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
                 if cue.isPolished {
@@ -1052,10 +1103,13 @@ struct CueRowCard: View {
                 }
 
                 if isOverlong {
-                    PillBadge(text: cue.flags.contains(.zhTooLong) ? "\(cue.targetText.count)字 · 易折行" : "原文较长", color: BilineTheme.warmGold)
+                    HStack(spacing: 3) {
+                        PillBadge(text: cue.flags.contains(.zhTooLong) ? "\(cue.targetText.count)字 · 易折行" : "原文较长", color: BilineTheme.warmGold)
+                        BilineInfoTip(text: "字数偏长可能折成两行：可点「拆句」、精简文字，或在右侧「排版」调小字号。")
+                    }
                 } else if !cue.targetText.isEmpty {
                     Text("\(cue.targetText.count)字")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(BilineTheme.textMuted)
                 }
                 if hasOverlap {
@@ -1070,10 +1124,10 @@ struct CueRowCard: View {
                     set: { var copy = cue; copy.targetText = $0; state.updateCue(copy) }
                 ))
                 .textFieldStyle(.plain)
-                .font(.system(size: 13.5, weight: .semibold))
+                .font(.system(size: 14.5, weight: .semibold))
                 .foregroundColor(BilineTheme.warmGold)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
                 .background(BilineTheme.canvasBg)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
 
@@ -1082,10 +1136,10 @@ struct CueRowCard: View {
                     set: { var copy = cue; copy.sourceText = $0; state.updateCue(copy) }
                 ))
                 .textFieldStyle(.plain)
-                .font(.system(size: 12))
+                .font(.system(size: 13))
                 .foregroundColor(BilineTheme.paperWhite)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
                 .background(BilineTheme.canvasBg.opacity(0.7))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
 
@@ -1124,38 +1178,26 @@ struct CueRowCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
 
-                if isOverlong {
-                    HStack(spacing: 6) {
-                        Image(systemName: "info.circle")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(BilineTheme.warmGold)
-                        Text("字数偏长可能折成两行：可点下方「拆句」、手动精简文字，或在右侧「排版」调小字号。")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(BilineTheme.textSecondary)
-                    }
-                    .padding(.vertical, 1)
-                }
-
                 HStack(spacing: 5) {
                     Button {
                         state.loopActiveCue = true
                         state.seek(toMs: cue.startMs)
                         if !state.isPlaying { state.togglePlayPause() }
-                    } label: { Label("循环", systemImage: "repeat").font(.system(size: 10.5)) }
+                    } label: { Label("循环", systemImage: "repeat").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).controlSize(.mini)
 
-                    Button { state.splitSelectedCue() } label: { Label("拆句", systemImage: "scissors").font(.system(size: 10.5)) }
+                    Button { state.splitSelectedCue() } label: { Label("拆句", systemImage: "scissors").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).controlSize(.mini)
 
-                    Button { state.mergeSelectedWithNext() } label: { Label("合并", systemImage: "arrow.triangle.merge").font(.system(size: 10.5)) }
+                    Button { state.mergeSelectedWithNext() } label: { Label("合并", systemImage: "arrow.triangle.merge").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).controlSize(.mini)
 
                     Spacer()
 
-                    Button { state.retranslateSelectedCueOnly() } label: { Label("重译", systemImage: "arrow.clockwise").font(.system(size: 10.5)) }
+                    Button { state.retranslateSelectedCueOnly() } label: { Label("重译", systemImage: "arrow.clockwise").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).tint(BilineTheme.warmGold).controlSize(.mini)
 
-                    Button { state.compareSelectedCueWithAlternateEngine() } label: { Label("对比", systemImage: "arrow.left.arrow.right").font(.system(size: 10.5)) }
+                    Button { state.compareSelectedCueWithAlternateEngine() } label: { Label("对比", systemImage: "arrow.left.arrow.right").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).tint(BilineTheme.teal).controlSize(.mini)
                 }
                 .labelStyle(.titleOnly)
@@ -1573,13 +1615,11 @@ struct InlineStyleDrawer: View {
                 Image(systemName: "textformat.size")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundColor(BilineTheme.warmGold)
-                VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
                     Text("样式检视器")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("字号按短边 1080 换算 · 快捷键 ⌘Y").lineLimit(1)
-                        .font(.system(size: 10))
-                        .foregroundColor(BilineTheme.textMuted)
+                    BilineInfoTip(text: "字号自动按短边 1080 等比换算，横竖屏视觉一致，所见即烧录效果（快捷键 ⌘Y）。")
                 }
                 Spacer()
                 Button {
@@ -1787,8 +1827,9 @@ struct InlineStyleDrawer: View {
 
                         switch state.inspectorTab {
                         case .chinese:
+                            let topRole = project.customStyle.swapTrackOrder ? "当前：原文" : "当前：译文"
                             trackInspectorCard(
-                                title: "中文主轨（上方主字幕）",
+                                title: "上轨主字幕（\(topRole)）",
                                 accent: BilineTheme.warmGold,
                                 fonts: StyleTypeface.chinese,
                                 swatches: ["#F6C95E", "#FFD97D", "#F4F2EC", "#73D689", "#74C7EC"],
@@ -1798,8 +1839,9 @@ struct InlineStyleDrawer: View {
                                 )
                             )
                         case .original:
+                            let bottomRole = project.customStyle.swapTrackOrder ? "当前：译文" : "当前：原文"
                             trackInspectorCard(
-                                title: "原文副轨（下方对照字幕）",
+                                title: "下轨副字幕（\(bottomRole)）",
                                 accent: BilineTheme.paperWhite,
                                 fonts: StyleTypeface.original,
                                 swatches: ["#F4F2EC", "#D5D0C6", "#F6C95E", "#6AD4C3", "#A6ADC8"],
@@ -2168,23 +2210,22 @@ struct InlineStyleDrawer: View {
     }
 
     private func layoutAndSafetyCard(project: BilineProject) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("水平对齐").font(.system(size: 11, weight: .medium))
+        VStack(alignment: .leading, spacing: 10) {
+            Text("水平对齐").font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(BilineTheme.textSecondary)
-            Picker("水平对齐", selection: Binding(
-                get: { project.customStyle.horizontalAlignment },
-                set: { alignment in state.editStyle(for: project.id) { $0.horizontalAlignment = alignment } }
-            )) {
-                ForEach(SubtitleHorizontalAlignment.allCases, id: \.self) { alignment in
-                    Text(alignment.label).tag(alignment)
-                }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .controlSize(.small)
+            BilineOpticalSegmentedControl(
+                options: SubtitleHorizontalAlignment.allCases,
+                selection: Binding(
+                    get: { project.customStyle.horizontalAlignment },
+                    set: { alignment in state.editStyle(for: project.id) { $0.horizontalAlignment = alignment } }
+                ),
+                title: \.label,
+                height: 30,
+                fontSize: 12.5
+            )
 
             HStack(spacing: 4) {
-                Text("水平偏移 X").font(.system(size: 11))
+                Text("水平偏移 X").font(.system(size: 11.5))
                     .foregroundStyle(BilineTheme.textSecondary).fixedSize()
                 Slider(value: Binding(
                     get: { project.customStyle.horizontalOffsetAt1080p },
@@ -2217,9 +2258,53 @@ struct InlineStyleDrawer: View {
             .help("按短边 1080 换算，负值向左、正值向右，每格 2 px。偏移不修改时间轴。")
 
             Divider().opacity(0.5)
+
+            // Bilingual Track Vertical Order (Draggable Optical Glass Sliding Pill!)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("双语上下顺序")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(BilineTheme.textSecondary)
+                    BilineInfoTip(text: "支持点击飞滑或按住左右拖动切换「译文在上 · 原文在下」或「原文在上 · 译文在下」，主轨样式自动随上方那一行，实时同步监视器、导出与硬字幕烧录。")
+                }
+                BilineOpticalSegmentedControl(
+                    options: BilingualTrackOrderOption.allCases,
+                    selection: Binding(
+                        get: { BilingualTrackOrderOption.from(swapTrackOrder: project.customStyle.swapTrackOrder) },
+                        set: { opt in state.editStyle(for: project.id) { $0.swapTrackOrder = opt.swapTrackOrder } }
+                    ),
+                    title: \.label,
+                    height: 30,
+                    fontSize: 12
+                )
+            }
+
+            Divider().opacity(0.5)
+
+            // Non-Destructive Broadcast Subtitle Punctuation Switcher (Optical Glass Sliding Pill!)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 4) {
+                    Text("字幕标点")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(BilineTheme.textSecondary)
+                    BilineInfoTip(text: "实时作用于监视器预览、字幕导出与硬字幕烧录，不改动原稿文本。「去句逗号」会去掉句末句号与逗号、把句中逗号改空格，保留问号/感叹号和小数缩写。")
+                }
+                BilineOpticalSegmentedControl(
+                    options: SubtitlePunctuationStyle.allCases,
+                    selection: Binding(
+                        get: { project.customStyle.punctuationStyle },
+                        set: { style in state.editStyle(for: project.id) { $0.punctuationStyle = style } }
+                    ),
+                    title: \.shortLabel,
+                    height: 30,
+                    fontSize: 12
+                )
+            }
+
+            Divider().opacity(0.5)
             VStack(alignment: .leading, spacing: 6) {
                 Text("字幕压测背景（检验亮暗场清晰度）")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundColor(BilineTheme.textSecondary)
                 Picker("", selection: $state.previewBackdrop) {
                     Text("原片").tag("video")
@@ -2234,13 +2319,11 @@ struct InlineStyleDrawer: View {
             Divider().opacity(0.5)
 
             HStack {
-                VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
                     Text("半透明黑底板")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("默认关闭（无黑底更像电影感）")
-                        .font(.system(size: 10))
-                        .foregroundColor(BilineTheme.textMuted)
+                    BilineInfoTip(text: "默认关闭（无黑底更干净）；画面底色杂乱时可打开增加字幕对比度。")
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -2259,13 +2342,11 @@ struct InlineStyleDrawer: View {
             }
 
             HStack {
-                VStack(alignment: .leading, spacing: 1.5) {
+                HStack(spacing: 4) {
                     Text("9:16 竖屏高位安全区")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("避开抖音 / Shorts 底部文案遮挡")
-                        .font(.system(size: 10))
-                        .foregroundColor(BilineTheme.textMuted)
+                    BilineInfoTip(text: "抬高字幕底部边距，避开抖音 / Shorts / 小红书底部的标题与按钮遮挡。")
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -2316,9 +2397,9 @@ struct InlineStyleDrawer: View {
     private func compactSlider(_ label: String, value: Binding<Double>, range: ClosedRange<Double>, unit: String) -> some View {
         HStack(spacing: 6) {
             Text(label)
-                .font(.system(size: 11))
+                .font(.system(size: 12))
                 .foregroundColor(BilineTheme.textSecondary)
-                .frame(width: 52, alignment: .leading)
+                .frame(width: 56, alignment: .leading)
             Slider(value: value, in: range, onEditingChanged: { editing in
                 if editing { state.beginStyleAdjustment() }
                 else { state.finishStyleAdjustment() }
@@ -2326,10 +2407,10 @@ struct InlineStyleDrawer: View {
                 .tint(BilineTheme.warmGold)
                 .controlSize(.mini)
             Text(String(format: "%.1f%@", value.wrappedValue, unit))
-                .font(.system(size: 10.5, design: .monospaced))
+                .font(.system(size: 11.5, design: .monospaced))
                 .foregroundColor(BilineTheme.paperWhite)
                 .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                .frame(minWidth: 56, alignment: .trailing)
+                .frame(minWidth: 58, alignment: .trailing)
         }
     }
 }

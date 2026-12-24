@@ -69,6 +69,7 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
         modelId: String,
         style: EditorialPolishStyle,
         fixObviousASRTypos: Bool,
+        targetLanguage: String = "zh-Hans",
         maxZhChars: Int,
         windowSize: Int = 32,
         forceBypassCache: Bool = false
@@ -91,6 +92,7 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
                 modelId: modelId,
                 style: style,
                 fixObviousASRTypos: fixObviousASRTypos,
+                targetLanguage: targetLanguage,
                 maxZhChars: maxZhChars,
                 glossary: glossary,
                 summary: videoSummary
@@ -160,6 +162,10 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
         let chunks = makeIndexChunks(targetIndices, size: max(12, windowSize))
         let pricing = ModelPricing.find(provider: provider, modelId: modelId)
         let maxZh = project.customStyle.maxChineseCharsPerLine
+        let maxSrc = project.customStyle.maxSourceCharsPerLine
+        let targetLangCode = project.targetLanguage
+        let effectiveTargetLanguage = style == .chineseTypoFix ? "zh-Hans" : targetLangCode
+        let effectiveCharLimit = TranslationTargetLanguage.isCJKCompact(forCode: effectiveTargetLanguage) ? maxZh : maxSrc
         var working = cues
 
         var cacheHits = 0
@@ -188,7 +194,8 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
                 modelId: modelId,
                 style: style,
                 fixObviousASRTypos: fixObviousASRTypos,
-                maxZhChars: maxZh,
+                targetLanguage: effectiveTargetLanguage,
+                maxZhChars: effectiveCharLimit,
                 glossary: glossary,
                 summary: summaryText
             )
@@ -262,7 +269,9 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
                 let prompt = self.buildEditorialPrompt(
                     cues: Array(chunkCues[range]), prevContext: includeContext ? prevCtx : [],
                     nextContext: includeContext ? nextCtx : [], summary: summaryText, glossary: glossary,
-                    style: style, fixObviousASRTypos: fixObviousASRTypos, maxZhChars: maxZh,
+                    style: style, fixObviousASRTypos: fixObviousASRTypos,
+                    targetLanguageCode: effectiveTargetLanguage,
+                    maxZhChars: maxZh, maxSourceChars: maxSrc,
                     strictRepairReminder: strict
                 )
                 return try await self.callProviderWithBackoff(
@@ -553,12 +562,75 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
         glossary: [GlossaryEntry],
         style: EditorialPolishStyle,
         fixObviousASRTypos: Bool,
+        targetLanguageCode: String = "zh-Hans",
         maxZhChars: Int,
+        maxSourceChars: Int = 46,
         strictRepairReminder: Bool
     ) -> (system: String, user: String) {
         let glossaryBlock: String = glossary.isEmpty
             ? "（无额外术语约束）"
             : glossary.map { "- \($0.sourceTerm) => \($0.targetTerm) [\($0.policy.label)]" }.joined(separator: "\n")
+
+        let repairExtra = strictRepairReminder
+            ? "\n重要提醒：items 长度必须精确等于 \(cues.count)，id 严格从 0 到 \(cues.count - 1)！"
+            : ""
+
+        let targetLanguage = TranslationTargetLanguage.from(code: targetLanguageCode)
+        if style != .chineseTypoFix && targetLanguage != .zhHans && targetLanguage != .none {
+            let langName = TranslationTargetLanguage.promptName(forCode: targetLanguageCode)
+            let isCJKLimit = TranslationTargetLanguage.isCJKCompact(forCode: targetLanguageCode)
+            let limitRule = isCJKLimit
+                ? "控制在 \(maxZhChars) 字以内"
+                : "控制在 \(maxSourceChars) 个字符以内"
+            let srcRule = fixObviousASRTypos
+                ? "若原文（SRC）存在明显的语音听写同音错别字或拼写错误（如 偷偷加/豆家 → 抖加、老版 → 老板、chachapiti → ChatGPT 或与术语表明显同音拼错），请在 src 字段返回修正后的原文；若无错字，src 必须留空字符串 \"\"。绝不改写正常原话措辞！"
+                : "src 字段一律返回空字符串 \"\"，严禁修改原文。"
+
+            let system = """
+            你是资深双语影视字幕审校总监。你的任务是在【完全锁死时间轴入出点】的前提下，通读整段原文字幕，结合上下文产出自然、地道、紧凑的单行\(langName)字幕（必要时顺手修正原文听写错字）。
+            硬性规则：
+            1. 输出 items 必须与【待审校段落】一一对应，长度严格等于 \(cues.count)（id 为 0...\(cues.count - 1)），不合并、不删减、不移动时间轴。
+            2. 【严格单行】请将每条\(langName)译文放入 JSON 的 zh 字段（复用 schema 键名），单行完整表达、\(limitRule)，严禁换行（\\n），拒绝生硬直译。
+            3. 严格遵守术语表。
+            4. \(srcRule)
+            5. 若某条做了译文生成、润色或原文错字修正，changed 设为 true，并用 ≤18 字中文在 note 说明改动；若无需改动，zh 返回原译文、changed 设为 false、note 设为 ""。
+            6. 仅输出符合 schema 的 JSON 对象。\(repairExtra)
+            """
+
+            var rows: [String] = []
+            for (idx, cue) in cues.enumerated() {
+                let dur = String(format: "%.1fs", max(0.2, cue.durationSeconds))
+                let gapNote: String
+                if idx > 0 {
+                    let gapSec = Double(max(0, cue.startMs - cues[idx - 1].endMs)) / 1000.0
+                    gapNote = gapSec >= 1.2 ? " [停顿\(String(format: "%.1fs", gapSec))]" : ""
+                } else {
+                    gapNote = ""
+                }
+                let curOut = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "(尚无译文)" : cue.targetText
+                rows.append("[\(idx)] (dur=\(dur)\(gapNote)) SRC: \(cue.sourceText) || CUR_TGT: \(curOut)")
+            }
+
+            var contextParts: [String] = []
+            if !prevContext.isEmpty {
+                contextParts.append("前段衔接参考（仅供理解，严禁放进 items）：“\(prevContext.joined(separator: " / "))”")
+            }
+            if !nextContext.isEmpty {
+                contextParts.append("后段衔接参考（仅供理解，严禁放进 items）：“\(nextContext.joined(separator: " / "))”")
+            }
+            let ctxBlock = contextParts.isEmpty ? "" : "\n【前后语境参考（严禁放进输出）】\n" + contextParts.joined(separator: "\n") + "\n"
+
+            let user = """
+            【全片背景摘要】
+            \(summary)
+
+            【术语表】
+            \(glossaryBlock)\(ctxBlock)
+            【待审校段落（共 \(cues.count) 条，仅输出 id 0...\(cues.count - 1)】
+            \(rows.joined(separator: "\n"))
+            """
+            return (system, user)
+        }
 
         let styleGuidance: String
         switch style {
@@ -581,15 +653,17 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
             【审校风格：忠实微调】
             - 尽量保留当前译文原貌，只在上下文衔接断裂、指代不明、语法别扭或明显超单行时做轻量顺句调整。
             """
+        case .chineseTypoFix:
+            styleGuidance = """
+            【审校风格：中文原片错别字轻校（不改原意）】
+            - 原片本身就是中文语音转写，请只修正明显的同音错别字、漏字、口语标点与术语拼写，绝不要意译改写说话人的原话措辞！
+            - 保持原有简体中文表达与单行长度（≤ \(maxZhChars) 字），没有错字的条目原样返回且 changed 设为 false。
+            """
         }
 
         let srcRule = fixObviousASRTypos
             ? "若原文（src）存在极明显的语音听写错词（如 chachapiti → ChatGPT、Klingon 4.5 → Kling 4.5、Geeksfield → Higgsfield 或与术语表明显同音拼错），请在 src 字段返回修正后的原文；若无明显听写错误，src 必须留空字符串 \"\"（表示保留原样）。绝不改写正常英文措辞！"
             : "src 字段一律返回空字符串 \"\"，严禁修改原文。"
-
-        let repairExtra = strictRepairReminder
-            ? "\n重要提醒：items 长度必须精确等于 \(cues.count)，id 严格从 0 到 \(cues.count - 1)！"
-            : ""
 
         let system = """
         你是资深影视字幕审校总监（人工精校级）。你的任务是在【完全锁死时间轴入出点】的前提下，通读整段双语字幕，做段落级上下文理解、跨句自然顺语序与单行节奏打磨。
@@ -739,6 +813,7 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
         modelId: String,
         style: EditorialPolishStyle,
         fixObviousASRTypos: Bool,
+        targetLanguage: String = "zh-Hans",
         maxZhChars: Int,
         glossary: [GlossaryEntry],
         summary: String
@@ -755,7 +830,10 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
         }
         let context = (prev.isEmpty && next.isEmpty && gaps.allSatisfy(\.isEmpty)) ? ""
             : TranslationPipeline.sha256Hex(String(decoding: (try? JSONEncoder().encode([prev, next, gaps])) ?? Data(), as: UTF8.self))
-        let raw = "editorial_v1|\(provider.rawValue)|\(modelId)|\(style.rawValue)|fix=\(fixObviousASRTypos)|\(maxZhChars)|\(summary)|\(gHash)|\(body)"
+        let trimmedLang = targetLanguage.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parsedLang = TranslationTargetLanguage.from(code: trimmedLang)
+        let langTag = parsedLang == .zhHans ? "" : "|lang=\(parsedLang == .custom ? trimmedLang : parsedLang.rawValue)"
+        let raw = "editorial_v1|\(provider.rawValue)|\(modelId)|\(style.rawValue)\(langTag)|fix=\(fixObviousASRTypos)|\(maxZhChars)|\(summary)|\(gHash)|\(body)"
         let digest = SHA256.hash(data: Data((raw + context).utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

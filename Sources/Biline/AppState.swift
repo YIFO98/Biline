@@ -7,8 +7,8 @@ import BilineCore
 
 enum SidebarSection: String, CaseIterable, Identifiable {
     case studio = "studio"
-    case glossary = "glossary"
     case records = "records"
+    case glossary = "glossary"
     case settings = "settings"
 
     var id: String { rawValue }
@@ -16,8 +16,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .studio: return "工作台"
+        case .records: return "批量与记录"
         case .glossary: return "术语词库"
-        case .records: return "历史记录"
         case .settings: return "设置"
         }
     }
@@ -25,8 +25,8 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     var systemImage: String {
         switch self {
         case .studio: return "captions.bubble"
+        case .records: return "square.stack.3d.up"
         case .glossary: return "book.closed"
-        case .records: return "clock.arrow.circlepath"
         case .settings: return "gearshape"
         }
     }
@@ -60,11 +60,21 @@ enum SettingsPageTab: String, CaseIterable, Identifiable {
 }
 
 enum RecordsTab: String, CaseIterable, Identifiable {
-    case library = "工程历史"
-    case queue = "任务队列"
+    case batch = "批量流水线"
+    case library = "历史记录"
+    case trash = "回收站"
     case ledger = "费用与日志"
 
     var id: String { rawValue }
+
+    var systemImage: String {
+        switch self {
+        case .batch: return "square.stack.3d.up"
+        case .library: return "clock.arrow.circlepath"
+        case .trash: return "trash"
+        case .ledger: return "receipt"
+        }
+    }
 }
 
 enum CueFilter: String, CaseIterable, Identifiable {
@@ -150,6 +160,7 @@ extension Notification.Name {
     static let bilineAppearanceChanged = Notification.Name("com.dyifoo.biline.sync.appearanceChanged")
     static let bilineJobsChanged = Notification.Name("com.dyifoo.biline.sync.jobsChanged")
     static let bilineStylePresetsChanged = Notification.Name("com.dyifoo.biline.sync.stylePresetsChanged")
+    static let bilineTrashChanged = Notification.Name("com.dyifoo.biline.sync.trashChanged")
 }
 
 // Tokens share exactly the lifetime of the window state. The owner is only
@@ -214,11 +225,136 @@ final class AppState: ObservableObject {
     private var adjustingStyle: (project: UUID, initial: SubtitleStylePreset)?
     private let observations = WorkspaceObservations()
 
-    @Published var selectedSection: SidebarSection = .studio
-    @Published var selectedRecordsTab: RecordsTab = .library
-    @Published var selectedSettingsTab: SettingsPageTab = .apiAndModels
+    struct NavigationLocation: Equatable {
+        var section: SidebarSection
+        var recordsTab: RecordsTab?
+        var settingsTab: SettingsPageTab?
+        var openedBatchGroupKey: String?
+    }
+
+    private var navBackStack: [NavigationLocation] = []
+    private var navForwardStack: [NavigationLocation] = []
+    private var isApplyingNavHistory: Bool = false
+
+    @Published var selectedSection: SidebarSection = .studio {
+        willSet { recordNavigationChange { loc in loc.section = newValue } }
+    }
+    @Published var selectedRecordsTab: RecordsTab = .batch {
+        willSet { recordNavigationChange { loc in loc.recordsTab = newValue } }
+    }
+    @Published var selectedSettingsTab: SettingsPageTab = .apiAndModels {
+        willSet { recordNavigationChange { loc in loc.settingsTab = newValue } }
+    }
+    @Published var openedBatchGroupKey: String? = nil {
+        willSet { recordNavigationChange { loc in loc.openedBatchGroupKey = newValue } }
+    }
+
+    var canNavigateBack: Bool { !navBackStack.isEmpty }
+    var canNavigateForward: Bool { !navForwardStack.isEmpty }
+
+    private func normalizedLocation(
+        section: SidebarSection,
+        recordsTab: RecordsTab,
+        settingsTab: SettingsPageTab,
+        openedBatchGroupKey: String?
+    ) -> NavigationLocation {
+        switch section {
+        case .studio, .glossary:
+            return NavigationLocation(section: section, recordsTab: nil, settingsTab: nil, openedBatchGroupKey: nil)
+        case .records:
+            return NavigationLocation(
+                section: .records,
+                recordsTab: recordsTab,
+                settingsTab: nil,
+                openedBatchGroupKey: recordsTab == .library ? openedBatchGroupKey : nil
+            )
+        case .settings:
+            return NavigationLocation(section: .settings, recordsTab: nil, settingsTab: settingsTab, openedBatchGroupKey: nil)
+        }
+    }
+
+    private var currentNavigationLocation: NavigationLocation {
+        normalizedLocation(
+            section: selectedSection,
+            recordsTab: selectedRecordsTab,
+            settingsTab: selectedSettingsTab,
+            openedBatchGroupKey: openedBatchGroupKey
+        )
+    }
+
+    private func recordNavigationChange(_ mutateNext: (inout (section: SidebarSection, recordsTab: RecordsTab, settingsTab: SettingsPageTab, openedBatchGroupKey: String?)) -> Void) {
+        guard !isApplyingNavHistory else { return }
+        let before = currentNavigationLocation
+        var raw: (section: SidebarSection, recordsTab: RecordsTab, settingsTab: SettingsPageTab, openedBatchGroupKey: String?) = (
+            selectedSection, selectedRecordsTab, selectedSettingsTab, openedBatchGroupKey
+        )
+        mutateNext(&raw)
+        let after = normalizedLocation(
+            section: raw.section,
+            recordsTab: raw.recordsTab,
+            settingsTab: raw.settingsTab,
+            openedBatchGroupKey: raw.openedBatchGroupKey
+        )
+        guard before != after else { return }
+        if navBackStack.last != before {
+            navBackStack.append(before)
+            if navBackStack.count > 40 {
+                navBackStack.removeFirst(navBackStack.count - 40)
+            }
+        }
+        navForwardStack.removeAll()
+    }
+
+    private func applyNavigationLocation(_ loc: NavigationLocation) {
+        isApplyingNavHistory = true
+        defer { isApplyingNavHistory = false }
+        selectedSection = loc.section
+        if let rt = loc.recordsTab { selectedRecordsTab = rt }
+        if let st = loc.settingsTab { selectedSettingsTab = st }
+        if loc.section == .records && loc.recordsTab == .library {
+            openedBatchGroupKey = loc.openedBatchGroupKey
+        } else {
+            openedBatchGroupKey = nil
+        }
+    }
+
+    @discardableResult
+    func navigateBack() -> Bool {
+        if selectedSection == .records && selectedRecordsTab == .library && openedBatchGroupKey != nil {
+            let current = currentNavigationLocation
+            if navForwardStack.last != current { navForwardStack.append(current) }
+            if let last = navBackStack.last, last.section == .records, last.recordsTab == .library, last.openedBatchGroupKey == nil {
+                navBackStack.removeLast()
+            }
+            isApplyingNavHistory = true
+            openedBatchGroupKey = nil
+            isApplyingNavHistory = false
+            return true
+        }
+        guard let target = navBackStack.popLast() else { return false }
+        let current = currentNavigationLocation
+        if navForwardStack.last != current {
+            navForwardStack.append(current)
+            if navForwardStack.count > 40 { navForwardStack.removeFirst(navForwardStack.count - 40) }
+        }
+        applyNavigationLocation(target)
+        return true
+    }
+
+    @discardableResult
+    func navigateForward() -> Bool {
+        guard let target = navForwardStack.popLast() else { return false }
+        let current = currentNavigationLocation
+        if navBackStack.last != current {
+            navBackStack.append(current)
+            if navBackStack.count > 40 { navBackStack.removeFirst(navBackStack.count - 40) }
+        }
+        applyNavigationLocation(target)
+        return true
+    }
     @Published var settings: AppSettings
     @Published var projects: [BilineProject] = []
+    @Published var trashItems: [BilineTrashItem] = []
     @Published var activeProject: BilineProject?
     @Published var cues: [SubtitleCue] = []
     @Published var selectedCueId: UUID?
@@ -336,12 +472,186 @@ final class AppState: ObservableObject {
     private var runningTaskHandle: Task<Void, Never>? = nil
     private var lastResumeAction: (() -> Void)? = nil
 
-    // Local environment diagnostics
+    // Local environment diagnostics & Whisper model downloader
     @Published var hasWhisperCLI: Bool = false
     @Published var discoveredWhisperModels: [URL] = []
+    @Published var downloadingWhisperModelId: String? = nil
+    @Published var whisperDownloadProgress: Double = 0
+    @Published var whisperDownloadStatus: String? = nil
+    private var whisperDownloadTask: Task<Void, Never>? = nil
     @Published var hasYtdlp: Bool = false
     @Published var hasFFmpeg: Bool = false
     @Published var ffmpegHasLibass: Bool = false
+
+    // MARK: Chinese / Monolingual Direct Mode & Whisper Model Management
+
+    var isChineseDirectMode: Bool {
+        activeProject?.workflowMode == .monolingualDirect
+    }
+
+    func setWorkflowMode(_ mode: ProjectWorkflowMode) {
+        guard var project = activeProject, saveProblem == nil else { return }
+        guard project.workflowMode != mode else { return }
+        project.workflowMode = mode
+        if mode == .monolingualDirect {
+            if !cues.isEmpty {
+                let norm = SimplifiedChineseConverter.prepareCuesForChineseDirect(
+                    cues,
+                    convertTraditionalToSimplified: settings.autoConvertTraditionalToSimplified
+                )
+                cues = norm.cues
+            }
+            project.customStyle = SimplifiedChineseConverter.singleTrackChineseStyle(
+                from: project.customStyle,
+                isVertical: project.height > project.width
+            )
+            project.plan[.translate] = .skipped(reason: "中文原语直出，已跳过翻译")
+        } else {
+            project.customStyle.originalBottom.enabled = true
+            if project.plan[.translate].isSkipped {
+                project.plan[.translate] = .pending
+            }
+        }
+        activeProject = project
+        styleImages.reset()
+        _ = persistActiveProject()
+        showToast(mode == .monolingualDirect ? "已切为「中文原语直出」：跳过翻译、单轨中文样式" : "已切回「双语出片」模式")
+    }
+
+    func downloadWhisperModel(_ option: WhisperModelOption) {
+        guard downloadingWhisperModelId == nil else { return }
+        downloadingWhisperModelId = option.id
+        whisperDownloadProgress = 0.01
+        whisperDownloadStatus = "正在连接官方模型源下载 \(option.displayName)…"
+        whisperDownloadTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let destURL = try await WhisperModelManager.downloadModel(option) { [weak self] pct, written, total in
+                    Task { @MainActor [weak self] in
+                        guard let self else { return }
+                        self.whisperDownloadProgress = pct
+                        let mbDone = Double(written) / 1_048_576.0
+                        let mbAll = Double(max(1, total)) / 1_048_576.0
+                        self.whisperDownloadStatus = String(format: "正在下载 %@：%.0f / %.0f MB (%.0f%%)", option.fileName, mbDone, mbAll, pct * 100)
+                    }
+                }
+                self.downloadingWhisperModelId = nil
+                self.whisperDownloadProgress = 1.0
+                self.whisperDownloadStatus = nil
+                self.whisperDownloadTask = nil
+                await self.refreshDiagnostics()
+                self.showToast("已下载本地 Whisper 模型：\(destURL.lastPathComponent)")
+                self.log(.success, tag: "MODEL", "已下载本地 Whisper 模型：\(destURL.lastPathComponent)")
+            } catch {
+                self.downloadingWhisperModelId = nil
+                self.whisperDownloadProgress = 0
+                self.whisperDownloadStatus = nil
+                self.whisperDownloadTask = nil
+                if !(error is CancellationError) {
+                    self.showToast(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    func cancelWhisperModelDownload() {
+        whisperDownloadTask?.cancel()
+        whisperDownloadTask = nil
+        downloadingWhisperModelId = nil
+        whisperDownloadProgress = 0
+        whisperDownloadStatus = nil
+        showToast("已取消模型下载")
+    }
+
+    func trashWhisperModel(at url: URL) {
+        do {
+            if try WhisperModelManager.trashInstalledModel(at: url) {
+                Task { await refreshDiagnostics() }
+                showToast("已将模型 \(url.lastPathComponent) 移入废纸篓")
+            }
+        } catch {
+            showToast("移除模型失败：\(error.localizedDescription)")
+        }
+    }
+
+    func workDirForBatchProject(_ project: BilineProject) -> URL {
+        #if BILINE_OFFLINE_TESTS
+        return defaultWorkRoot.appendingPathComponent(project.id.uuidString, isDirectory: true)
+        #else
+        if settings.workspaceStorageMode == .alongsideSourceVideo,
+           let alongside = alongsideWorkRoot(for: project) {
+            return alongside.appendingPathComponent(project.id.uuidString, isDirectory: true)
+        }
+        return workRoot.appendingPathComponent(project.id.uuidString, isDirectory: true)
+        #endif
+    }
+
+    func startBatchPipelineRun(on batchStore: BatchPipelineStore? = nil) {
+        let targetBatch = batchStore ?? .shared
+        let storeRef = self.store
+        let keyStoreRef = self.keyStore
+        let transportRef = self.transport
+        let settingsSnap = self.settings
+        let presetsSnap = self.stylePresets
+        let glossarySnap = self.glossary
+        let workResolver: @Sendable (BilineProject) -> URL = { project in
+            #if BILINE_OFFLINE_TESTS
+            return FileManager.default.temporaryDirectory
+                .appendingPathComponent("BilineBatchWork-\(project.id.uuidString)", isDirectory: true)
+            #else
+            if settingsSnap.workspaceStorageMode == .alongsideSourceVideo,
+               let rawPath = project.videoPath ?? project.sourceSubtitlePath, !rawPath.isEmpty {
+                let parent = URL(fileURLWithPath: rawPath).deletingLastPathComponent()
+                if FileManager.default.fileExists(atPath: parent.path) {
+                    return parent
+                        .appendingPathComponent("Biline_Work", isDirectory: true)
+                        .appendingPathComponent(project.id.uuidString, isDirectory: true)
+                }
+            }
+            if settingsSnap.workspaceStorageMode == .customFolder {
+                let custom = settingsSnap.workspaceRootPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !custom.isEmpty {
+                    let expanded = (custom as NSString).expandingTildeInPath
+                    return URL(fileURLWithPath: expanded, isDirectory: true)
+                        .appendingPathComponent("Biline_Work", isDirectory: true)
+                        .appendingPathComponent(project.id.uuidString, isDirectory: true)
+                }
+            }
+            let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+            return appSup
+                .appendingPathComponent("Biline/Work", isDirectory: true)
+                .appendingPathComponent(project.id.uuidString, isDirectory: true)
+            #endif
+        }
+        let trashRootSnap = self.bilineTrashRoot
+        targetBatch.startBatch(
+            settings: settingsSnap,
+            stylePresets: presetsSnap,
+            glossary: glossarySnap,
+            store: storeRef,
+            keyStore: keyStoreRef,
+            transport: transportRef,
+            workRootResolver: workResolver,
+            bilineTrashDir: trashRootSnap,
+            onOriginalVideoTrashed: { [weak self] title, originalPath, trashedPath, bytes in
+                self?.recordReplacedOriginalInTrash(
+                    title: title,
+                    originalPath: originalPath,
+                    trashedPath: trashedPath,
+                    byteSize: bytes
+                )
+            }
+        ) { [weak self] in
+            guard let self else { return }
+            self.projects = self.store.loadProjects()
+            self.trashItems = self.store.loadTrashItems()
+            self.usageRecords = self.store.loadUsageRecords()
+            self.cacheStats = self.store.cacheCounts()
+            self.broadcastSync(.bilineProjectsChanged)
+            self.broadcastSync(.bilineTrashChanged)
+            self.broadcastSync(.bilineJobsChanged)
+        }
+    }
 
     private var waveformTask: Task<Void, Never>?
     private var cueRevision: Double?
@@ -606,6 +916,9 @@ final class AppState: ObservableObject {
         add(.bilineStylePresetsChanged) { me in
             me.stylePresets = SubtitleStylePreset.mergingStoredOverrides(me.store.loadCustomStylePresets())
         }
+        add(.bilineTrashChanged) { me in
+            me.trashItems = me.store.loadTrashItems()
+        }
     }
 
     private func broadcastSync(_ name: Notification.Name) {
@@ -662,6 +975,7 @@ final class AppState: ObservableObject {
 
     private func loadInitialData(preferredProjectId: UUID? = nil) {
         projects = store.loadProjects()
+        trashItems = store.loadTrashItems()
 
         var savedPacks = store.loadGlossaryPacks()
         let savedGlossary = store.loadGlossaryEntries()
@@ -1013,6 +1327,109 @@ final class AppState: ObservableObject {
         }
     }
 
+    // MARK: - Biline Two-Step Safe Trash Bin (User-Configurable Location)
+
+    var defaultTrashRoot: URL {
+        #if BILINE_OFFLINE_TESTS
+        return FileManager.default.temporaryDirectory.appendingPathComponent("BilineOfflineTrash", isDirectory: true)
+        #else
+        let appSup = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        return appSup.appendingPathComponent("Biline/Trash", isDirectory: true)
+        #endif
+    }
+
+    var bilineTrashRoot: URL {
+        #if BILINE_OFFLINE_TESTS
+        return defaultTrashRoot
+        #else
+        if settings.trashStorageMode == .customFolder {
+            let custom = settings.customTrashDirPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !custom.isEmpty {
+                return URL(fileURLWithPath: (custom as NSString).expandingTildeInPath, isDirectory: true)
+            }
+        }
+        return defaultTrashRoot
+        #endif
+    }
+
+    var displayTrashRootPath: String {
+        (bilineTrashRoot.path as NSString).abbreviatingWithTildeInPath
+    }
+
+    func setTrashStorageMode(_ mode: TrashStorageMode) {
+        if mode == .customFolder && settings.customTrashDirPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            chooseCustomTrashRoot()
+            return
+        }
+        settings.trashStorageMode = mode
+        saveSettings(settings)
+        showToast("回收站位置已切换为：\(mode.title)")
+    }
+
+    func chooseCustomTrashRoot() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.prompt = "设为 Biline 回收站"
+        panel.message = "删除的历史工程缓存或替换后的原视频会先安全暂存到此目录，在回收站二次确认后才彻底清理。"
+        if FileManager.default.fileExists(atPath: bilineTrashRoot.path) {
+            panel.directoryURL = bilineTrashRoot
+        }
+        guard panel.runModal() == .OK, let dir = panel.url else { return }
+        settings.trashStorageMode = .customFolder
+        settings.customTrashDirPath = dir.path
+        saveSettings(settings)
+        showToast("回收站已设为：\((dir.path as NSString).abbreviatingWithTildeInPath)")
+    }
+
+    func revealTrashRootInFinder() {
+        let dir = bilineTrashRoot
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(dir)
+    }
+
+    /// Moves a project's local work folder into Biline's configurable Trash folder so it can be restored in Step 1.
+    private func moveProjectWorkDirToBilineTrash(for project: BilineProject) -> TrashedFileEntry? {
+        guard let workDir = projectWorkDirIfExists(for: project.id) else { return nil }
+        let fm = FileManager.default
+        let bytes = projectLocalFilesBytes(for: project.id)
+        let trashDir = bilineTrashRoot
+        do {
+            try fm.createDirectory(at: trashDir, withIntermediateDirectories: true)
+            let stamp = Int(Date().timeIntervalSince1970)
+            let safeName = project.title
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "-")
+            let dest = trashDir.appendingPathComponent("\(stamp)_Work_\(safeName)_\(project.id.uuidString.prefix(6))", isDirectory: true)
+            try fm.moveItem(at: workDir, to: dest)
+            // Clean empty Biline_Work parent if alongside source
+            let parent = workDir.deletingLastPathComponent()
+            if parent.lastPathComponent == "Biline_Work",
+               let entries = try? fm.contentsOfDirectory(atPath: parent.path),
+               entries.filter({ $0 != ".DS_Store" }).isEmpty {
+                try? fm.trashItem(at: parent, resultingItemURL: nil)
+            }
+            return TrashedFileEntry(originalPath: workDir.path, trashedPath: dest.path, byteSize: bytes)
+        } catch {
+            return nil
+        }
+    }
+
+    func recordReplacedOriginalInTrash(title: String, originalPath: String, trashedPath: String, byteSize: Int64) {
+        let entry = TrashedFileEntry(originalPath: originalPath, trashedPath: trashedPath, byteSize: byteSize)
+        let item = BilineTrashItem(
+            kind: .sourceVideo,
+            title: title,
+            detail: "烧录成片替换后的原视频 · \(Self.formatBytes(byteSize))",
+            deletedAt: Date(),
+            movedFiles: [entry]
+        )
+        try? store.saveTrashItem(item)
+        trashItems = store.loadTrashItems()
+        broadcastSync(.bilineTrashChanged)
+    }
+
     func deleteProject(_ project: BilineProject, trashLocalFiles: Bool = false) {
         guard activeProject?.id != project.id || !hasUnsavedDraft else {
             showToast("请先处理本窗未保存的修改。")
@@ -1022,12 +1439,33 @@ final class AppState: ObservableObject {
             showToast("该工程正在处理，已保留工程与缓存。")
             return
         }
-        do { try store.deleteProject(id: project.id) }
-        catch { showToast(error.localizedDescription); return }
-        let trashed = trashLocalFiles && trashProjectLocalFiles(for: project, silent: true)
+        let cuesSnap = store.loadCues(for: project.id)
+        var moved: [TrashedFileEntry] = []
+        if trashLocalFiles, let entry = moveProjectWorkDirToBilineTrash(for: project) {
+            moved.append(entry)
+        }
+        let trashItem = BilineTrashItem(
+            kind: .project,
+            title: project.title,
+            detail: "\(cuesSnap.count) 句字幕" + (moved.isEmpty ? "" : " · 含缓存 \(Self.formatBytes(moved.reduce(0) { $0 + $1.byteSize }))"),
+            deletedAt: Date(),
+            projects: [project],
+            cuesByProjectId: [project.id.uuidString: cuesSnap],
+            movedFiles: moved
+        )
+        do {
+            try store.saveTrashItem(trashItem)
+            try store.deleteProject(id: project.id)
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
         projects = store.loadProjects()
+        trashItems = store.loadTrashItems()
         jobs = store.loadJobs()
+        BatchPipelineStore.shared.removeProjects(ids: [project.id])
         broadcastSync(.bilineProjectsChanged)
+        broadcastSync(.bilineTrashChanged)
         broadcastSync(.bilineJobsChanged)
         if activeProject?.id == project.id {
             if let next = projects.first {
@@ -1036,31 +1474,209 @@ final class AppState: ObservableObject {
                 resetClosedProject()
             }
         }
-        showToast(trashed ? "已移除工程记录并将本地缓存移入废纸篓" : "已移除工程「\(project.title)」记录")
+        showToast("已移入回收站（可随时一键还原或二次确认彻底删除）")
+    }
+
+    func deleteBatchGroup(groupId: UUID, groupName: String, memberProjects: [BilineProject], trashLocalFiles: Bool) {
+        guard !memberProjects.isEmpty else { return }
+        if memberProjects.contains(where: { $0.id == activeProject?.id }) && hasUnsavedDraft {
+            showToast("请先处理本窗未保存的修改。")
+            return
+        }
+        if memberProjects.contains(where: { Self.runningProjects.contains($0.id) }) {
+            showToast("本批中有工程正在处理，已取消移除。")
+            return
+        }
+        var cuesMap: [String: [SubtitleCue]] = [:]
+        var moved: [TrashedFileEntry] = []
+        for p in memberProjects {
+            cuesMap[p.id.uuidString] = store.loadCues(for: p.id)
+            if trashLocalFiles, let entry = moveProjectWorkDirToBilineTrash(for: p) {
+                moved.append(entry)
+            }
+        }
+        let totalCues = cuesMap.values.reduce(0) { $0 + $1.count }
+        let trashItem = BilineTrashItem(
+            kind: .batchGroup,
+            title: groupName,
+            detail: "\(memberProjects.count) 条视频 · 共 \(totalCues) 句字幕" + (moved.isEmpty ? "" : " · 含缓存 \(Self.formatBytes(moved.reduce(0) { $0 + $1.byteSize }))"),
+            deletedAt: Date(),
+            projects: memberProjects,
+            cuesByProjectId: cuesMap,
+            movedFiles: moved
+        )
+        do {
+            try store.saveTrashItem(trashItem)
+            for p in memberProjects {
+                try store.deleteProject(id: p.id)
+            }
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        let removedIds = Set(memberProjects.map(\.id))
+        projects = store.loadProjects()
+        trashItems = store.loadTrashItems()
+        jobs = store.loadJobs()
+        BatchPipelineStore.shared.removeProjects(ids: removedIds)
+        broadcastSync(.bilineProjectsChanged)
+        broadcastSync(.bilineTrashChanged)
+        broadcastSync(.bilineJobsChanged)
+        if let cur = activeProject?.id, removedIds.contains(cur) {
+            if let next = projects.first { openProject(next) } else { resetClosedProject() }
+        }
+        showToast("已将批量组合「\(groupName)」移入回收站（可一键整批还原）")
     }
 
     func clearAllProjects(trashLocalFiles: Bool) {
         guard !hasUnsavedDraft else { showToast("请先处理本窗未保存的修改。"); return }
         guard Self.runningProjects.isEmpty else { showToast("有工程正在处理，已取消清空。"); return }
-        do { try store.deleteAllProjects() }
-        catch { showToast(error.localizedDescription); return }
-        var trashedCount = 0
-        if trashLocalFiles {
-            for p in projects {
-                if trashProjectLocalFiles(for: p, silent: true) {
-                    trashedCount += 1
-                }
+        let snapshot = projects
+        guard !snapshot.isEmpty else { return }
+
+        var cuesMap: [String: [SubtitleCue]] = [:]
+        var moved: [TrashedFileEntry] = []
+        for p in snapshot {
+            cuesMap[p.id.uuidString] = store.loadCues(for: p.id)
+            if trashLocalFiles, let entry = moveProjectWorkDirToBilineTrash(for: p) {
+                moved.append(entry)
             }
         }
+        let trashItem = BilineTrashItem(
+            kind: snapshot.count > 1 ? .batchGroup : .project,
+            title: snapshot.count > 1 ? "全部历史清空（\(snapshot.count) 个工程）" : snapshot[0].title,
+            detail: "\(snapshot.count) 个工程 · 共 \(cuesMap.values.reduce(0) { $0 + $1.count }) 句字幕",
+            deletedAt: Date(),
+            projects: snapshot,
+            cuesByProjectId: cuesMap,
+            movedFiles: moved
+        )
+        do {
+            try store.saveTrashItem(trashItem)
+            try store.deleteAllProjects()
+        } catch { showToast(error.localizedDescription); return }
         projects = []
+        trashItems = store.loadTrashItems()
         jobs = []
+        BatchPipelineStore.shared.removeProjects(ids: Set(snapshot.map(\.id)))
         broadcastSync(.bilineProjectsChanged)
+        broadcastSync(.bilineTrashChanged)
         broadcastSync(.bilineJobsChanged)
         resetClosedProject()
-        log(.info, tag: "CLEAN", trashLocalFiles
-            ? "已清空全部工程历史，并将 \(trashedCount) 个内部工作缓存目录移入废纸篓（原视频未受影响）。"
-            : "已清空全部工程历史记录。")
-        showToast(trashLocalFiles ? "已清空工程历史，\(trashedCount) 个缓存目录已移入废纸篓" : "已清空全部工程历史记录")
+        log(.info, tag: "CLEAN", "已将 \(snapshot.count) 个工程移入 Biline 回收站（可还原，二次确认后才彻底清理）。")
+        showToast("已将 \(snapshot.count) 个工程移入「回收站」，可随时还原")
+    }
+
+    func restoreTrashItem(_ item: BilineTrashItem) {
+        let fm = FileManager.default
+        var restoredFiles = 0
+        for file in item.movedFiles {
+            guard fm.fileExists(atPath: file.trashedPath) else { continue }
+            let origURL = URL(fileURLWithPath: file.originalPath)
+            let parent = origURL.deletingLastPathComponent()
+            try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+            var dest = origURL
+            if fm.fileExists(atPath: dest.path) {
+                let stem = origURL.deletingPathExtension().lastPathComponent
+                let ext = origURL.pathExtension
+                var idx = 1
+                repeat {
+                    let suffix = idx == 1 ? "_已还原" : "_已还原\(idx)"
+                    dest = ext.isEmpty
+                        ? parent.appendingPathComponent("\(stem)\(suffix)")
+                        : parent.appendingPathComponent("\(stem)\(suffix)").appendingPathExtension(ext)
+                    idx += 1
+                } while fm.fileExists(atPath: dest.path)
+            }
+            if (try? fm.moveItem(at: URL(fileURLWithPath: file.trashedPath), to: dest)) != nil {
+                restoredFiles += 1
+            }
+        }
+
+        for proj in item.projects {
+            let cues = item.cuesByProjectId[proj.id.uuidString] ?? []
+            _ = try? store.saveProjectSnapshot(proj, cues: cues, creating: true)
+        }
+        try? store.deleteTrashItem(id: item.id)
+
+        projects = store.loadProjects()
+        trashItems = store.loadTrashItems()
+        broadcastSync(.bilineProjectsChanged)
+        broadcastSync(.bilineTrashChanged)
+        if activeProject == nil, let firstRestored = item.projects.first {
+            openProject(firstRestored)
+        }
+        if !item.projects.isEmpty {
+            showToast("已还原「\(item.title)」（\(item.projects.count) 个工程）")
+        } else {
+            showToast("已还原「\(item.title)」\(restoredFiles > 0 ? "（文件已回到原目录）" : "")")
+        }
+    }
+
+    func restoreAllTrashItems() {
+        let all = trashItems
+        guard !all.isEmpty else { return }
+        for item in all {
+            restoreTrashItem(item)
+        }
+        showToast("已全部还原 \(all.count) 条回收站项目")
+    }
+
+    /// Step-2 confirmed permanent deletion: hands physical files safely to macOS Trash (`trashItem`, never `rm`) and deletes SQLite record.
+    func permanentlyDeleteTrashItem(_ item: BilineTrashItem) {
+        let fm = FileManager.default
+        for file in item.movedFiles {
+            if fm.fileExists(atPath: file.trashedPath) {
+                try? fm.trashItem(at: URL(fileURLWithPath: file.trashedPath), resultingItemURL: nil)
+            }
+        }
+        try? store.deleteTrashItem(id: item.id)
+        trashItems = store.loadTrashItems()
+        broadcastSync(.bilineTrashChanged)
+        showToast("已彻底移除「\(item.title)」")
+    }
+
+    /// Step-2 confirmed direct permanent delete from History (skips Biline Trash, hands any managed caches safely to macOS Trash, never touches original video).
+    func permanentlyWipeProjects(_ targets: [BilineProject], label: String) {
+        guard !targets.isEmpty else { return }
+        if targets.contains(where: { $0.id == activeProject?.id }) && hasUnsavedDraft {
+            showToast("请先处理本窗未保存的修改。")
+            return
+        }
+        if targets.contains(where: { Self.runningProjects.contains($0.id) }) {
+            showToast("有工程正在处理，已取消彻底删除。")
+            return
+        }
+        for p in targets {
+            _ = trashProjectLocalFiles(for: p, silent: true)
+            try? store.deleteProject(id: p.id)
+        }
+        let removedIds = Set(targets.map(\.id))
+        projects = store.loadProjects()
+        jobs = store.loadJobs()
+        BatchPipelineStore.shared.removeProjects(ids: removedIds)
+        broadcastSync(.bilineProjectsChanged)
+        broadcastSync(.bilineJobsChanged)
+        if let cur = activeProject?.id, removedIds.contains(cur) {
+            if let next = projects.first { openProject(next) } else { resetClosedProject() }
+        }
+        showToast("已彻底清除「\(label)」记录（原视频完好保留）")
+    }
+
+    /// Step-2 confirmed empty trash bin.
+    func emptyBilineTrash() {
+        let fm = FileManager.default
+        let all = trashItems
+        for item in all {
+            for file in item.movedFiles where fm.fileExists(atPath: file.trashedPath) {
+                try? fm.trashItem(at: URL(fileURLWithPath: file.trashedPath), resultingItemURL: nil)
+            }
+        }
+        try? store.deleteAllTrashItems()
+        trashItems = []
+        broadcastSync(.bilineTrashChanged)
+        log(.info, tag: "CLEAN", "已二次确认清空 Biline 回收站（共 \(all.count) 项）。")
+        showToast("回收站已清空（\(all.count) 项）")
     }
 
     func projectWorkDirIfExists(for projectId: UUID) -> URL? {
@@ -1097,16 +1713,33 @@ final class AppState: ObservableObject {
         return (parent as NSString).abbreviatingWithTildeInPath
     }
 
-    /// Directly opens the project's primary working folder in Finder (source video's folder when available, otherwise its workspace folder).
+    /// Clears the batch queue and synchronously moves matching History projects into Biline's safe Trash (never touches original/burned videos).
+    func trashBatchQueueProjects(projectIds: [UUID], groupName: String?) {
+        let idSet = Set(projectIds)
+        let matching = projects.filter { idSet.contains($0.id) }
+        guard !matching.isEmpty else {
+            showToast("已清空批量队列")
+            return
+        }
+        if matching.count >= 2 {
+            let label = (groupName?.isEmpty == false ? groupName! : nil)
+                ?? matching.compactMap(\.batchGroupName).first { !$0.isEmpty }
+                ?? "批量任务（\(matching.count) 条）"
+            let gid = matching.compactMap(\.batchGroupId).first ?? matching[0].id
+            deleteBatchGroup(groupId: gid, groupName: label, memberProjects: matching, trashLocalFiles: true)
+        } else {
+            deleteProject(matching[0], trashLocalFiles: true)
+        }
+    }
+
+    /// Directly reveals the project's primary video/subtitle file in Finder (selecting the exact .mp4/.mov rather than opening an unselected folder).
     func revealProjectFolderSmart(_ project: BilineProject) {
         if let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) {
-            let folder = URL(fileURLWithPath: vPath).deletingLastPathComponent()
-            NSWorkspace.shared.open(folder)
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: vPath)])
             return
         }
         if let sPath = project.sourceSubtitlePath, FileManager.default.fileExists(atPath: sPath) {
-            let folder = URL(fileURLWithPath: sPath).deletingLastPathComponent()
-            NSWorkspace.shared.open(folder)
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: sPath)])
             return
         }
         let dir = projectWorkDirIfExists(for: project.id) ?? projectWorkDir(for: project.id)
@@ -2206,8 +2839,13 @@ final class AppState: ObservableObject {
     static let supportedVideoExtensions: Set<String> = ["mp4", "mov", "mkv", "m4v", "webm", "avi", "ts", "mts"]
     static let supportedSubtitleExtensions: Set<String> = ["srt", "vtt", "ass", "ssa"]
 
-    /// Creates and persists a project in SQLite WITHOUT switching the current window's active project (for multi-window spawn).
-    func createProjectSilently(videoURL: URL, externalSubtitleURL: URL? = nil) async -> BilineProject? {
+    /// Creates and persists a project in SQLite WITHOUT switching the current window's active project (for multi-window / batch spawn).
+    func createProjectSilently(
+        videoURL: URL,
+        externalSubtitleURL: URL? = nil,
+        batchGroupId: UUID? = nil,
+        batchGroupName: String? = nil
+    ) async -> BilineProject? {
         do {
             let probe = try await MediaProbeService.probeLocalVideo(videoURL: videoURL, externalSubtitleURL: externalSubtitleURL)
             let plan = SmartSkipPlanner.makePlan(for: probe)
@@ -2226,7 +2864,9 @@ final class AppState: ObservableObject {
                 customStyle: initialPreset,
                 activeProvider: settings.defaultProvider,
                 activeModelId: settings.defaultProvider == .openAI ? settings.defaultOpenAIModel : settings.defaultGeminiModel,
-                plan: plan
+                plan: plan,
+                batchGroupId: batchGroupId,
+                batchGroupName: batchGroupName
             )
             var importedCues: [SubtitleCue] = []
             if let subPath = probe.externalSubtitlePath,
@@ -2289,9 +2929,16 @@ final class AppState: ObservableObject {
     }
 
     /// Handles one or multiple dropped video/subtitle files anywhere on the app shell.
-    /// - Single video on empty/sample idle window → opens in current window.
-    /// - Single video on busy/real-project window OR multiple videos → opens independent concurrent workspace windows!
-    func handleDroppedFileURLs(_ rawURLs: [URL], openNewWindow: @escaping (UUID) -> Void) async {
+    /// - ≥2 videos dropped together → automatically routes ALL into Batch Pipeline Queue (0 extra windows!).
+    /// - Single video from UI drag-and-drop (`allowAutoNewWindow == false`) → opens in current idle window, or adds to Batch Queue if busy.
+    /// - External Finder `open -a` (`allowAutoNewWindow == true`) preserves independent multi-window routing.
+    func handleDroppedFileURLs(
+        _ rawURLs: [URL],
+        allowAutoNewWindow: Bool = true,
+        batchStore: BatchPipelineStore? = nil,
+        openNewWindow: @escaping (UUID) -> Void
+    ) async {
+        let targetBatch = batchStore ?? .shared
         var seen = Set<URL>()
         let urls = rawURLs.filter {
             $0.isFileURL && seen.insert($0.standardizedFileURL.resolvingSymlinksInPath()).inserted
@@ -2312,6 +2959,34 @@ final class AppState: ObservableObject {
             !hasActiveRunningTask && saveProblem == nil && !hasUnsavedDraft
         }
 
+        // Case 0 (v0.2 D1): Multiple videos dropped together -> Unified Batch Pipeline Queue + Shared Batch Group!
+        if videos.count >= 2 {
+            let groupId = targetBatch.activeBatchGroupId ?? UUID()
+            let groupName = targetBatch.activeBatchGroupName ?? BilineProject.deriveBatchGroupName(from: videos)
+            targetBatch.activeBatchGroupId = groupId
+            targetBatch.activeBatchGroupName = groupName
+            var created: [BilineProject] = []
+            for videoURL in videos {
+                let stem = videoURL.deletingPathExtension().lastPathComponent.lowercased()
+                let pairedSub = subtitles.first(where: { $0.deletingPathExtension().lastPathComponent.lowercased() == stem })
+                if let project = await createProjectSilently(
+                    videoURL: videoURL,
+                    externalSubtitleURL: pairedSub,
+                    batchGroupId: groupId,
+                    batchGroupName: groupName
+                ) {
+                    created.append(project)
+                }
+            }
+            if !created.isEmpty {
+                let added = targetBatch.enqueue(projects: created, store: store)
+                selectedRecordsTab = .batch
+                selectedSection = .records
+                showToast("已将 \(added) 条视频加入批量组合「\(groupName)」，统一选好预设即可一条龙跑完")
+            }
+            return
+        }
+
         // Case 1: Only subtitle file(s) dropped
         if videos.isEmpty {
             if let firstSub = subtitles.first {
@@ -2319,25 +2994,34 @@ final class AppState: ObservableObject {
                     attachExternalSubtitleToActiveProject(url: firstSub)
                     selectedSection = .studio
                 } else if let proj = createProjectSilently(subtitleURL: firstSub) {
-                    if isWelcomeSampleProject && canReuseWindow() {
+                    if canReuseWindow() && (isWelcomeSampleProject || !allowAutoNewWindow) {
                         openProject(proj)
                         selectedSection = .studio
-                    } else {
+                    } else if allowAutoNewWindow {
                         openNewWindow(proj.id)
                         showToast("已在新独立窗口打开字幕工程「\(proj.title)」")
+                    } else {
+                        _ = targetBatch.enqueue(projects: [proj], store: store)
+                        selectedRecordsTab = .batch
+                        selectedSection = .records
+                        showToast("当前窗口有未保存内容，已将「\(proj.title)」加入批量队列")
                     }
                 }
             }
             for extraSub in subtitles.dropFirst() {
                 if let proj = createProjectSilently(subtitleURL: extraSub) {
-                    openNewWindow(proj.id)
+                    if allowAutoNewWindow {
+                        openNewWindow(proj.id)
+                    } else {
+                        _ = targetBatch.enqueue(projects: [proj], store: store)
+                    }
                 }
             }
             return
         }
 
-        // Case 2: Video(s) dropped (optionally paired with 1 matching subtitle)
-        var canUseCurrentWindow = isWelcomeSampleProject && canReuseWindow()
+        // Case 2: Single video dropped (optionally paired with 1 matching subtitle)
+        var canUseCurrentWindow = canReuseWindow() && (isWelcomeSampleProject || !allowAutoNewWindow)
         var openedInNewWindowCount = 0
 
         for videoURL in videos {
@@ -2350,21 +3034,26 @@ final class AppState: ObservableObject {
             }()
 
             guard let project = await createProjectSilently(videoURL: videoURL, externalSubtitleURL: pairedSub) else { continue }
-            if canUseCurrentWindow && isWelcomeSampleProject && canReuseWindow() {
+            if canUseCurrentWindow && (isWelcomeSampleProject || !allowAutoNewWindow) && canReuseWindow() {
                 openProject(project)
                 selectedSection = .studio
                 canUseCurrentWindow = false
                 showToast("已导入「\(project.title)」")
-            } else {
+            } else if allowAutoNewWindow {
                 openNewWindow(project.id)
                 openedInNewWindowCount += 1
+            } else {
+                _ = targetBatch.enqueue(projects: [project], store: store)
+                selectedRecordsTab = .batch
+                selectedSection = .records
+                showToast("当前窗口正在忙碌，已将「\(project.title)」加入批量流水线")
             }
         }
 
         if openedInNewWindowCount > 0 {
             showToast(openedInNewWindowCount == 1
-                ? "已在新独立窗口打开视频，可与当前窗口并行转写/翻译/烧录"
-                : "已为 \(openedInNewWindowCount) 条视频分别开启独立工作窗口，支持并发执行")
+                ? "已在新独立窗口打开视频，可与当前窗口并行处理"
+                : "已为 \(openedInNewWindowCount) 条视频分别开启独立工作窗口")
         }
     }
 
@@ -2584,6 +3273,24 @@ final class AppState: ObservableObject {
             let costTag = result.actualCostUSD > 0 ? String(format: "$%.4f", result.actualCostUSD) : "$0.00"
             project.plan[.transcribe] = .completed(summary: "\(engine.shortLabel) · \(cues.count) 句")
             project.plan[.alignSegment] = .completed(summary: "单行智能断句")
+
+            // v0.2 Auto-detect Chinese / Douyin source -> switch cleanly to Chinese-Direct single-track mode!
+            var switchedToChineseDirect = false
+            if timeRangeMs == nil && settings.autoDetectChineseDirectMode
+                && (language.lowercased().hasPrefix("zh") || SimplifiedChineseConverter.isPredominantlyChinese(cues)) {
+                let norm = SimplifiedChineseConverter.prepareCuesForChineseDirect(
+                    cues,
+                    convertTraditionalToSimplified: settings.autoConvertTraditionalToSimplified
+                )
+                cues = norm.cues
+                project.workflowMode = .monolingualDirect
+                project.customStyle = SimplifiedChineseConverter.singleTrackChineseStyle(
+                    from: project.customStyle,
+                    isVertical: project.height > project.width
+                )
+                project.plan[.translate] = .skipped(reason: "中文原语直出，已自动跳过翻译")
+                switchedToChineseDirect = true
+            }
             activeProject = project
             guard persistActiveProject() else {
                 activeProject = previousProject
@@ -2591,6 +3298,9 @@ final class AppState: ObservableObject {
                 recomputeQC()
                 stopForDraftConflict(&job)
                 return
+            }
+            if switchedToChineseDirect {
+                showToast("识别为中文原片：已切为「中文直出」并跳过翻译")
             }
             selectedCueId = insertedCues.first?.id ?? cues.first?.id
             if let target = selectedCueId { scrollRequestCueId = target }
@@ -4191,6 +4901,7 @@ final class AppState: ObservableObject {
         includeASS: Bool,
         includeSRT: Bool,
         includeVTT: Bool = false,
+        includeTXT: Bool = false,
         mode: SubtitleExportMode,
         reviewedCues: [SubtitleCue]? = nil,
         revealInFinder: Bool = true
@@ -4210,14 +4921,19 @@ final class AppState: ObservableObject {
             files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), ass))
         }
         if includeSRT {
-            let srt = SubtitleCodec.exportSRT(cues: cues, mode: mode)
+            let srt = SubtitleCodec.exportSRT(cues: cues, mode: mode, punctuation: project.customStyle.punctuationStyle, swapTrackOrder: project.customStyle.swapTrackOrder)
             let url = directory.appendingPathComponent("\(safeName).srt")
             files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), srt))
         }
         if includeVTT {
-            let vtt = SubtitleCodec.exportVTT(cues: cues, mode: mode)
+            let vtt = SubtitleCodec.exportVTT(cues: cues, mode: mode, punctuation: project.customStyle.punctuationStyle, swapTrackOrder: project.customStyle.swapTrackOrder)
             let url = directory.appendingPathComponent("\(safeName).vtt")
             files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), vtt))
+        }
+        if includeTXT {
+            let txt = SubtitleCodec.exportPlainTextTranscript(cues: cues, mode: mode, includeTimestamps: false, punctuation: project.customStyle.punctuationStyle, swapTrackOrder: project.customStyle.swapTrackOrder)
+            let url = directory.appendingPathComponent("\(safeName)_逐字稿.txt")
+            files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), txt))
         }
         // Validate the whole selection before writing the first subtitle file.
         var exported: [URL] = []
@@ -4242,6 +4958,7 @@ final class AppState: ObservableObject {
         options: BurnCustomOptions = BurnCustomOptions(),
         sdrConsent: SDRConsent? = nil,
         reviewedCues: [SubtitleCue]? = nil,
+        trashOriginalAfterBurn: Bool = false,
         revealInFinder: Bool = true
     ) {
         if settings.defaultBurnCodec != preset.codec.rawValue {
@@ -4259,6 +4976,7 @@ final class AppState: ObservableObject {
                 options: options,
                 sdrConsent: sdrConsent,
                 reviewedCues: reviewedCues,
+                trashOriginalAfterBurn: trashOriginalAfterBurn,
                 revealInFinder: revealInFinder
             )
         }
@@ -4272,6 +4990,7 @@ final class AppState: ObservableObject {
         options: BurnCustomOptions = BurnCustomOptions(),
         sdrConsent: SDRConsent? = nil,
         reviewedCues: [SubtitleCue]? = nil,
+        trashOriginalAfterBurn: Bool = false,
         revealInFinder: Bool = true
     ) async {
         guard var project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
@@ -4351,28 +5070,49 @@ final class AppState: ObservableObject {
                     }
                 }
             )
-            project.plan[.exportBurn] = .completed(summary: String(format: "%.1fs · %@", res.elapsedSeconds, deliveryTag))
+            var finalDeliveredURL = res.outputURL
+            var replacedHint = ""
+            if trashOriginalAfterBurn {
+                let replaced = try SubtitleBurner.replaceOriginalMovingToBilineTrash(
+                    originalURL: URL(fileURLWithPath: vPath),
+                    burnedURL: res.outputURL,
+                    bilineTrashDir: bilineTrashRoot
+                )
+                finalDeliveredURL = replaced.outputURL
+                if let trashedURL = replaced.trashedOriginalURL {
+                    recordReplacedOriginalInTrash(
+                        title: project.title,
+                        originalPath: vPath,
+                        trashedPath: trashedURL.path,
+                        byteSize: replaced.originalByteSize
+                    )
+                }
+                project.videoPath = finalDeliveredURL.path
+                replacedHint = " · 原片已入回收站"
+            }
+
+            project.plan[.exportBurn] = .completed(summary: String(format: "%.1fs · %@%@", res.elapsedSeconds, deliveryTag, replacedHint))
             activeProject = project
             persistActiveProject()
 
             job.status = .completed
             job.progress = 1.0
-            job.detailMessage = String(format: "成片已输出（%d 帧，%.1fs · %@）", res.frameCount, res.elapsedSeconds, res.audioStrategy)
+            job.detailMessage = String(format: "成片已输出（%d 帧，%.1fs · %@%@）", res.frameCount, res.elapsedSeconds, res.audioStrategy, replacedHint)
             upsertJob(job)
             liveTask = LiveTaskBanner(
                 kind: .burn,
                 phase: .completed,
-                title: "硬字幕成片烧录完成 · \(outputURL.lastPathComponent)",
-                subtitle: String(format: "%@ · %d 帧 · 用时 %.1f 秒（%@）", deliveryTag, res.frameCount, res.elapsedSeconds, res.audioStrategy),
+                title: "硬字幕成片烧录完成 · \(finalDeliveredURL.lastPathComponent)",
+                subtitle: String(format: "%@ · %d 帧 · 用时 %.1f 秒（%@%@）", deliveryTag, res.frameCount, res.elapsedSeconds, res.audioStrategy, replacedHint),
                 progress: 1.0,
                 completedCount: res.frameCount,
                 totalCount: res.frameCount
             )
 
             if revealInFinder {
-                NSWorkspace.shared.activateFileViewerSelecting([outputURL])
+                NSWorkspace.shared.activateFileViewerSelecting([finalDeliveredURL])
             }
-            log(.success, tag: "BURN", "硬件烧录完成：\(outputURL.lastPathComponent)（\(deliveryTag)，\(res.frameCount) 帧，\(String(format: "%.1f", res.elapsedSeconds))s，\(res.audioStrategy)）。")
+            log(.success, tag: "BURN", "硬件烧录完成：\(finalDeliveredURL.lastPathComponent)（\(deliveryTag)，\(res.frameCount) 帧，\(String(format: "%.1f", res.elapsedSeconds))s，\(res.audioStrategy)\(replacedHint)）。")
         } catch is CancellationError {
             // The burner owns its unique staging file. The destination may predate this job.
             job.status = .cancelled
