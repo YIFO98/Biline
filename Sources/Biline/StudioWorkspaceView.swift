@@ -1518,38 +1518,51 @@ struct CinemaZoomPreviewOverlay: View {
                     }
 
                     // Live Inline Chinese Quick-Edit Right Inside Cinema Preview
-                    if let cue = activeCue {
-                        HStack(spacing: 8) {
-                            Text("#\(cue.index)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color(hex: "#F6C95E"))
-                            TextField("直接微调当前句中文译文…", text: Binding(
-                                get: { state.cues.first(where: { $0.id == cue.id })?.targetText ?? "" },
-                                set: { value in
-                                    guard var latest = state.cues.first(where: { $0.id == cue.id }) else { return }
-                                    latest.targetText = value
-                                    state.updateCue(latest)
+                    // Permanently mounted inside a fixed-height slot so cue gaps never collapse/re-pop the HUD or resize the video viewport.
+                    HStack(spacing: 8) {
+                        Text(activeCue.map { "#\($0.index)" } ?? "—")
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                            .foregroundColor(activeCue != nil ? Color(hex: "#F6C95E") : .white.opacity(0.32))
+                            .frame(minWidth: 34, alignment: .trailing)
+
+                        ZStack(alignment: .leading) {
+                            if let cue = activeCue {
+                                TextField("直接微调当前句中文译文…", text: Binding(
+                                    get: { state.cues.first(where: { $0.id == cue.id })?.targetText ?? "" },
+                                    set: { value in
+                                        guard var latest = state.cues.first(where: { $0.id == cue.id }) else { return }
+                                        latest.targetText = value
+                                        state.updateCue(latest)
+                                    }
+                                ))
+                                .focused($editingTranslation)
+                                .onChange(of: editingTranslation) { _, focused in
+                                    editingCueID = focused ? cue.id : nil
+                                    if focused && state.isPlaying { state.shuttle(delta: 0) }
                                 }
-                            ))
-                            .focused($editingTranslation)
-                            .onChange(of: editingTranslation) { _, focused in
-                                editingCueID = focused ? cue.id : nil
-                                if focused && state.isPlaying { state.shuttle(delta: 0) }
+                                .onSubmit { editingTranslation = false }
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                            } else {
+                                Text("字幕空隙 · 播放到字幕区间时可直接微调译文")
+                                    .font(.system(size: 12, weight: .regular))
+                                    .foregroundColor(.white.opacity(0.32))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 10)
                             }
-                            .onSubmit { editingTranslation = false }
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.08))
-                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.white.opacity(0.16), lineWidth: 0.5))
-                            .clipShape(RoundedRectangle(cornerRadius: 7))
                         }
-                        .frame(maxWidth: .infinity)
-                    } else {
-                        Spacer()
+                        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28, alignment: .leading)
+                        .background(Color.white.opacity(activeCue != nil ? 0.08 : 0.035))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 7)
+                                .stroke(Color.white.opacity(activeCue != nil ? 0.16 : 0.08), lineWidth: 0.5)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 7))
                     }
+                    .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+                    .animation(nil, value: activeCue?.id)
 
                     // Volume Control
                     HStack(spacing: 6) {
@@ -1571,6 +1584,7 @@ struct CinemaZoomPreviewOverlay: View {
                         .frame(width: 72)
                     }
                 }
+                .frame(height: 30)
 
                 HStack(spacing: 12) {
                     Text("快捷键：空格 播放/暂停 · J/K/L 变速 · ←/→ 逐帧 · ↑/↓ 切句 · P / Esc 退出放大 · 右上「调样式」可直接改字号字体")
