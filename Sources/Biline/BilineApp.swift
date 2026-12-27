@@ -23,6 +23,10 @@ final class BilineAppDelegate: NSObject, NSApplicationDelegate {
         UpdateController.shared.scheduleLaunchCheckIfNeeded()
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        UpdateController.shared.scheduleForegroundCheckIfDue()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !urls.isEmpty else { return }
         WorkspaceFiles.shared.enqueue(urls)
@@ -960,23 +964,41 @@ struct MainShellView: View {
 
     @ViewBuilder
     private var topBarUpdateBadge: some View {
+        let isDark = colorScheme == .dark
         switch updater.state {
         case .available(let release) where !updater.isSkipped(release):
             Button {
                 updater.openUpdateSheet()
             } label: {
-                HStack(spacing: 5) {
+                HStack(spacing: 5.5) {
+                    Circle()
+                        .fill(Color(hex: "#E5484D"))
+                        .frame(width: 6.5, height: 6.5)
                     Image(systemName: "sparkles")
                         .font(.system(size: 11, weight: .bold))
                     Text("v\(release.version) 可更新")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 12.5, weight: .bold))
                 }
-                .foregroundColor(BilineTheme.warmGold)
-                .padding(.horizontal, 10)
+                .foregroundColor(isDark ? Color(hex: "#F8D578") : Color(hex: "#8A4700"))
+                .padding(.horizontal, 11)
                 .padding(.vertical, 5.5)
-                .background(BilineTheme.warmGold.opacity(0.14))
-                .overlay(Capsule().stroke(BilineTheme.warmGold.opacity(0.55), lineWidth: 0.9))
+                .background(
+                    LinearGradient(
+                        colors: isDark
+                            ? [Color(hex: "#F6C95E").opacity(0.24), Color(hex: "#D99B26").opacity(0.16)]
+                            : [Color(hex: "#FDE7B2").opacity(0.92), Color(hex: "#F7D382").opacity(0.84)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(
+                    Capsule().stroke(
+                        isDark ? Color(hex: "#F6C95E").opacity(0.75) : Color(hex: "#C97A16").opacity(0.68),
+                        lineWidth: 1.0
+                    )
+                )
                 .clipShape(Capsule())
+                .shadow(color: Color(hex: "#C97A16").opacity(isDark ? 0.22 : 0.16), radius: 4, y: 1)
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
@@ -1107,8 +1129,12 @@ struct MainShellView: View {
                     }
                     if section == .settings && updater.unskippedAvailableRelease != nil {
                         Circle()
-                            .fill(BilineTheme.warmGold)
-                            .frame(width: 6.5, height: 6.5)
+                            .fill(Color(hex: "#E5484D"))
+                            .frame(width: 7.5, height: 7.5)
+                            .overlay(
+                                Circle()
+                                    .stroke(isDark ? Color(hex: "#1C1A22") : Color(hex: "#F5F0E6"), lineWidth: 1.2)
+                            )
                     }
                 }
                 .foregroundStyle(

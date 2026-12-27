@@ -157,4 +157,86 @@ final class AppUpdateTests: XCTestCase {
             XCTFail("Expected .available(0.2.0), got \(availableOutcome)")
         }
     }
+
+    func testQuietAutoCheckPolicyUsesTenMinuteDebounceAndHandlesClockJump() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        // Never checked -> should check when autoCheck is enabled
+        XCTAssertTrue(UpdateCheckPolicy.shouldRunQuietCheck(autoCheck: true, lastCheckedAt: nil, now: now))
+        XCTAssertFalse(UpdateCheckPolicy.shouldRunQuietCheck(autoCheck: false, lastCheckedAt: nil, now: now))
+
+        // 5 minutes ago -> debounced (under 10-minute default)
+        let fiveMinAgo = now.addingTimeInterval(-5 * 60)
+        XCTAssertFalse(UpdateCheckPolicy.shouldRunQuietCheck(autoCheck: true, lastCheckedAt: fiveMinAgo, now: now))
+
+        // 10 minutes ago -> eligible to check again
+        let tenMinAgo = now.addingTimeInterval(-10 * 60)
+        XCTAssertTrue(UpdateCheckPolicy.shouldRunQuietCheck(autoCheck: true, lastCheckedAt: tenMinAgo, now: now))
+
+        // Clock jumped backwards (lastCheckedAt in future) -> never permanently locked out
+        let futureTimestamp = now.addingTimeInterval(3600)
+        XCTAssertTrue(UpdateCheckPolicy.shouldRunQuietCheck(autoCheck: true, lastCheckedAt: futureTimestamp, now: now))
+    }
+
+    func testCachedReleasePersistsAcrossRestartAndClearsAfterUpgradeOrBetaDisable() {
+        let stableRelease = UpdateRelease(
+            version: "0.2.2",
+            notesZh: "修复自动检测更新",
+            primaryZipURL: "https://biline.duyifo.com/Biline-0.2.2.zip",
+            githubZipURL: "https://github.com/YIFO98/Biline/releases/download/v0.2.2/Biline-0.2.2.zip",
+            size: 5_500_000,
+            sha256: String(repeating: "a", count: 64)
+        )
+        let encodedStable = UpdateCheckPolicy.encodeCachedRelease(stableRelease)
+        XCTAssertNotNil(encodedStable)
+
+        // Still on 0.2.1 -> restores cached 0.2.2 immediately on restart
+        let restored = UpdateCheckPolicy.restoreEligibleRelease(
+            from: encodedStable,
+            currentVersion: "0.2.1",
+            includeBeta: false
+        )
+        XCTAssertEqual(restored?.version, "0.2.2")
+
+        // Already upgraded to 0.2.2 or newer -> drops stale cached release
+        XCTAssertNil(UpdateCheckPolicy.restoreEligibleRelease(
+            from: encodedStable,
+            currentVersion: "0.2.2",
+            includeBeta: false
+        ))
+        XCTAssertNil(UpdateCheckPolicy.restoreEligibleRelease(
+            from: encodedStable,
+            currentVersion: "0.3.0",
+            includeBeta: true
+        ))
+
+        // Prerelease cached -> only restored when includeBeta == true
+        let betaRelease = UpdateRelease(
+            version: "0.3.0-beta.1",
+            notesZh: "测试版",
+            size: 1000,
+            sha256: String(repeating: "b", count: 64)
+        )
+        let encodedBeta = UpdateCheckPolicy.encodeCachedRelease(betaRelease)
+        XCTAssertNil(UpdateCheckPolicy.restoreEligibleRelease(
+            from: encodedBeta,
+            currentVersion: "0.2.1",
+            includeBeta: false
+        ))
+        XCTAssertEqual(
+            UpdateCheckPolicy.restoreEligibleRelease(
+                from: encodedBeta,
+                currentVersion: "0.2.1",
+                includeBeta: true
+            )?.version,
+            "0.3.0-beta.1"
+        )
+
+        // Corrupt JSON safely yields nil
+        XCTAssertNil(UpdateCheckPolicy.restoreEligibleRelease(
+            from: Data("{broken".utf8),
+            currentVersion: "0.2.1",
+            includeBeta: true
+        ))
+    }
 }

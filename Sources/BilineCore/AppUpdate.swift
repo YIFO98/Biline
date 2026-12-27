@@ -1057,3 +1057,47 @@ public enum UpdateFeedChecker {
         return .upToDate
     }
 }
+
+/// Pure, testable scheduling and local persistence helpers for quiet update checks.
+public enum UpdateCheckPolicy {
+    /// Quiet checks (launch / app reactivation) run at most once every 10 minutes
+    /// so creators see newly shipped updates promptly without spamming the feed.
+    public static let defaultAutoCheckInterval: TimeInterval = 10 * 60
+
+    /// Returns true when a quiet background check should run.
+    /// A negative elapsed time (system clock moved backwards) also triggers a fresh check
+    /// so a clock jump can never permanently stall update discovery.
+    public static func shouldRunQuietCheck(
+        autoCheck: Bool,
+        lastCheckedAt: Date?,
+        now: Date = Date(),
+        interval: TimeInterval = defaultAutoCheckInterval
+    ) -> Bool {
+        guard autoCheck else { return false }
+        guard let lastCheckedAt else { return true }
+        let elapsed = now.timeIntervalSince(lastCheckedAt)
+        return elapsed < 0 || elapsed >= interval
+    }
+
+    /// Restores a previously cached release only if it is still a valid upgrade for
+    /// `currentVersion` under the current `includeBeta` preference.
+    public static func restoreEligibleRelease(
+        from data: Data?,
+        currentVersion: String,
+        includeBeta: Bool
+    ) -> UpdateRelease? {
+        guard let data, !data.isEmpty,
+              let release = try? JSONDecoder().decode(UpdateRelease.self, from: data),
+              let currentParsed = UpdateVersion(currentVersion),
+              let candidateParsed = UpdateVersion(release.version),
+              candidateParsed.isEligibleUpgrade(from: currentParsed, includeBeta: includeBeta)
+        else {
+            return nil
+        }
+        return release
+    }
+
+    public static func encodeCachedRelease(_ release: UpdateRelease) -> Data? {
+        try? JSONEncoder().encode(release)
+    }
+}

@@ -27,11 +27,12 @@ final class UpdateController: ObservableObject {
         static let customBaseURL = "biline.update.customBaseURL"
         static let lastCheckedAt = "biline.update.lastCheckedAt"
         static let skippedVersion = "biline.update.skippedVersion"
+        static let cachedRelease = "biline.update.cachedRelease"
     }
 
-    private nonisolated static let feedTimeout: TimeInterval = 5
+    private nonisolated static let feedTimeout: TimeInterval = 8
     private static let zipTimeout: TimeInterval = 60
-    private static let autoCheckInterval: TimeInterval = 24 * 60 * 60
+    private static let autoCheckInterval: TimeInterval = UpdateCheckPolicy.defaultAutoCheckInterval
     private nonisolated static let expectedBundleIdentifier = "com.dyifoo.biline"
 
     @Published var autoCheck: Bool {
@@ -45,6 +46,14 @@ final class UpdateController: ObservableObject {
         didSet {
             guard !isSyncingDefaults else { return }
             defaults.set(includeBeta, forKey: Keys.includeBeta)
+            if !includeBeta, let cached = pendingRelease,
+               let parsed = UpdateVersion(cached.version), parsed.isPrerelease {
+                clearCachedRelease()
+                pendingRelease = nil
+                if case .available = state {
+                    state = .idle
+                }
+            }
         }
     }
 
@@ -87,6 +96,7 @@ final class UpdateController: ObservableObject {
     private var isSyncingDefaults = false
     private var launchCheckScheduled = false
     private var activeTask: Task<Void, Never>?
+    private var activeTaskID = UUID()
 
     init(defaults: UserDefaults = .standard, bundle: Bundle = .main) {
         self.defaults = defaults
@@ -100,6 +110,10 @@ final class UpdateController: ObservableObject {
         self.skippedVersion = defaults.string(forKey: Keys.skippedVersion) ?? ""
         #if BILINE_OFFLINE_TESTS
         self.state = .offlineDisabled
+        #else
+        if !isOfflineBuild {
+            restoreCachedReleaseOnLaunch()
+        }
         #endif
     }
 
@@ -148,8 +162,9 @@ final class UpdateController: ObservableObject {
         !skippedVersion.isEmpty && skippedVersion == release.version
     }
 
-    /// Performs a quiet background check at most once every 24 hours when
-    /// `autoCheck` is enabled. Completely disabled in offline preview builds.
+    /// Performs a quiet background check on launch (10-minute debounce) when
+    /// `autoCheck` is enabled. Never pops an uninvited modal; only lights up the
+    /// top-right update badge and Settings dot. Completely disabled in offline builds.
     func scheduleLaunchCheckIfNeeded() {
         #if BILINE_OFFLINE_TESTS
         return
@@ -157,17 +172,80 @@ final class UpdateController: ObservableObject {
         guard !isOfflineBuild else { return }
         guard !launchCheckScheduled else { return }
         launchCheckScheduled = true
-        guard autoCheck else { return }
-        if let lastCheckedAt, Date().timeIntervalSince(lastCheckedAt) < Self.autoCheckInterval {
+        scheduleQuietCheckIfDue(delayMilliseconds: 1500)
+        #endif
+    }
+
+    /// Re-checks quietly when the user returns to a long-running Biline session
+    /// after at least `autoCheckInterval` (10 minutes) since the previous check.
+    func scheduleForegroundCheckIfDue() {
+        #if BILINE_OFFLINE_TESTS
+        return
+        #else
+        guard !isOfflineBuild else { return }
+        guard launchCheckScheduled, activeTask == nil else { return }
+        scheduleQuietCheckIfDue(delayMilliseconds: 600)
+        #endif
+    }
+
+    private func scheduleQuietCheckIfDue(delayMilliseconds: Int) {
+        guard canRunQuietCheckNow, activeTask == nil else { return }
+        guard UpdateCheckPolicy.shouldRunQuietCheck(
+            autoCheck: autoCheck,
+            lastCheckedAt: lastCheckedAt,
+            interval: Self.autoCheckInterval
+        ) else {
             return
         }
+        let taskID = UUID()
+        activeTaskID = taskID
         activeTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(4))
+            defer {
+                if let self, self.activeTaskID == taskID {
+                    self.activeTask = nil
+                }
+            }
+            if delayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            }
             guard !Task.isCancelled, let self else { return }
-            guard self.autoCheck, self.state == .idle else { return }
+            guard self.canRunQuietCheckNow else { return }
             await self.performCheck(quiet: true)
         }
-        #endif
+    }
+
+    private var canRunQuietCheckNow: Bool {
+        guard autoCheck else { return false }
+        switch state {
+        case .idle, .upToDate, .available, .failed:
+            return true
+        case .checking, .downloading, .installing, .installedInFinder, .offlineDisabled:
+            return false
+        }
+    }
+
+    private func restoreCachedReleaseOnLaunch() {
+        let raw = defaults.data(forKey: Keys.cachedRelease)
+        if let restored = UpdateCheckPolicy.restoreEligibleRelease(
+            from: raw,
+            currentVersion: currentVersion,
+            includeBeta: includeBeta
+        ) {
+            pendingRelease = restored
+            state = .available(restored)
+        } else if raw != nil {
+            clearCachedRelease()
+        }
+    }
+
+    private func saveCachedRelease(_ release: UpdateRelease) {
+        if let data = UpdateCheckPolicy.encodeCachedRelease(release) {
+            defaults.set(data, forKey: Keys.cachedRelease)
+        }
+    }
+
+    private func clearCachedRelease() {
+        defaults.removeObject(forKey: Keys.cachedRelease)
     }
 
     func checkNow(presentSheetIfAvailable: Bool = false) {
@@ -189,7 +267,14 @@ final class UpdateController: ObservableObject {
             break
         }
         activeTask?.cancel()
+        let taskID = UUID()
+        activeTaskID = taskID
         activeTask = Task { [weak self] in
+            defer {
+                if let self, self.activeTaskID == taskID {
+                    self.activeTask = nil
+                }
+            }
             await self?.performCheck(quiet: false, presentSheetIfAvailable: presentSheetIfAvailable)
         }
         #endif
@@ -251,7 +336,14 @@ final class UpdateController: ObservableObject {
             showUpdateSheet = false
         }
         activeTask?.cancel()
+        let taskID = UUID()
+        activeTaskID = taskID
         activeTask = Task { [weak self] in
+            defer {
+                if let self, self.activeTaskID == taskID {
+                    self.activeTask = nil
+                }
+            }
             await self?.performDownloadAndInstall(release: release)
         }
         #endif
@@ -347,6 +439,7 @@ final class UpdateController: ObservableObject {
             case .available(let candidate):
                 lastCheckedAt = Date()
                 pendingRelease = candidate
+                saveCachedRelease(candidate)
                 state = .available(candidate)
                 if presentSheetIfAvailable {
                     showUpdateSheet = true
@@ -354,6 +447,7 @@ final class UpdateController: ObservableObject {
             case .upToDate:
                 lastCheckedAt = Date()
                 pendingRelease = nil
+                clearCachedRelease()
                 state = quiet ? .idle : .upToDate
                 if presentSheetIfAvailable {
                     upToDateFeedbackNonce += 1
@@ -361,7 +455,7 @@ final class UpdateController: ObservableObject {
             case .failed(let message):
                 if quiet {
                     if case .checking = state {
-                        state = .idle
+                        state = pendingRelease.map { .available($0) } ?? .idle
                     }
                 } else {
                     state = .failed(message)
@@ -373,7 +467,7 @@ final class UpdateController: ObservableObject {
             guard !Task.isCancelled else { return }
             if quiet {
                 if case .checking = state {
-                    state = .idle
+                    state = pendingRelease.map { .available($0) } ?? .idle
                 }
             } else {
                 state = .failed(error.localizedDescription)
@@ -695,6 +789,7 @@ final class UpdateController: ObservableObject {
         if skippedVersion == newVersion {
             skippedVersion = ""
         }
+        clearCachedRelease()
         NSApp.terminate(nil)
     }
 

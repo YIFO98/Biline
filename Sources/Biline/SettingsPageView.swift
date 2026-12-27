@@ -1366,9 +1366,10 @@ struct SettingsPageView: View {
                     Divider().opacity(0.45)
 
                     HStack(spacing: 20) {
-                        Toggle("启动时自动检查（每 24 小时一次）", isOn: $updater.autoCheck)
+                        Toggle("启动时自动检查更新", isOn: $updater.autoCheck)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 13.5))
+                            .help("启动与切回前台时静默检查（10 分钟防抖）；发现新版本只在右上角亮起提示胶囊，不弹窗打断剪辑")
                         Toggle("接收测试版（Beta）", isOn: $updater.includeBeta)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 13.5))
