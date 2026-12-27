@@ -6,7 +6,7 @@
 - **GitHub Releases**：[YIFO98/Biline/releases](https://github.com/YIFO98/Biline/releases)
 - **无打扰远端检查更新**：自动检查发现新版本时，主界面右上角柔和提示 **`✨ vX.Y.Z 可更新`**（不弹窗打断剪辑），点击查看完整更新日志并支持**后台下载、Ed25519 + SHA-256 验签与平滑重启升级**；也可随时通过 `Biline > 检查更新…` 或「设置 → 更新与关于」立即检查（离线验收包禁用一切远端更新请求）。
 
-## 实机演示（v0.2.0）
+## 实机演示（v0.2.1）
 
 ![Biline · 字轨一体化工作台实机演示](./docs/media/biline-tour.gif)
 

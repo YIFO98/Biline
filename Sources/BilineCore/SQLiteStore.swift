@@ -193,6 +193,156 @@ public final class SQLiteStore: @unchecked Sendable {
         try decoder.decode(type, from: Data(text.utf8))
     }
 
+    // MARK: Welcome Sample Initial Onboarding Persistence
+
+    public struct WelcomeSampleOnboardingState: Codable, Equatable, Sendable {
+        public var completed: Bool
+        public var sampleProjectId: UUID?
+        public var seededAt: Date?
+
+        public init(completed: Bool = false, sampleProjectId: UUID? = nil, seededAt: Date? = nil) {
+            self.completed = completed
+            self.sampleProjectId = sampleProjectId
+            self.seededAt = seededAt
+        }
+    }
+
+    public enum WelcomeSampleBootstrapDecision: Equatable, Sendable {
+        case shouldSeedInitialSample
+        case alreadyCompleted(WelcomeSampleOnboardingState)
+        case readUnavailable(String)
+    }
+
+    public static let welcomeSampleOnboardingKey = "welcome_sample_onboarding_v1"
+
+    /// Strictly checks whether a database is a genuine brand-new install, an existing/upgraded store,
+    /// or unreadable. Must be called BEFORE seeding default glossaries or logs so upgraded empty
+    /// databases are never mistaken for first-ever launches.
+    public func resolveWelcomeSampleBootstrap() -> WelcomeSampleBootstrapDecision {
+        if recoveredFromOpenFailure {
+            return .readUnavailable("数据库打开失败，当前处于临时恢复会话")
+        }
+        return serialized {
+            do {
+                if let existing = try loadWelcomeSampleOnboardingLocked() {
+                    if existing.completed {
+                        return .alreadyCompleted(existing)
+                    }
+                    // Explicit incomplete marker only permits seeding when store has no prior data.
+                }
+                let priorRowCount = try countPriorFootprintRowsLocked()
+                if priorRowCount > 0 {
+                    let migrated = WelcomeSampleOnboardingState(completed: true, sampleProjectId: nil, seededAt: nil)
+                    try saveWelcomeSampleOnboardingLocked(migrated)
+                    return .alreadyCompleted(migrated)
+                }
+                return .shouldSeedInitialSample
+            } catch {
+                return .readUnavailable(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Atomically seeds the built-in welcome sample ONCE on a genuine fresh store.
+    /// Returns the persisted sample if seeded by this call, or `nil` if another window or prior launch
+    /// already completed initial onboarding.
+    @discardableResult
+    public func claimInitialWelcomeSampleSeed(project: BilineProject, cues: [SubtitleCue]) throws -> BilineProject? {
+        guard !recoveredFromOpenFailure else { return nil }
+        var seeded: BilineProject?
+        try transaction {
+            if let existing = try loadWelcomeSampleOnboardingLocked(), existing.completed {
+                return
+            }
+            let priorRowCount = try countPriorFootprintRowsLocked()
+            if priorRowCount > 0 {
+                let migrated = WelcomeSampleOnboardingState(completed: true, sampleProjectId: nil, seededAt: nil)
+                try saveWelcomeSampleOnboardingLocked(migrated)
+                return
+            }
+            try saveProject(project)
+            try saveCues(cues, for: project.id)
+            let state = WelcomeSampleOnboardingState(completed: true, sampleProjectId: project.id, seededAt: Date())
+            try saveWelcomeSampleOnboardingLocked(state)
+            seeded = project
+        }
+        return seeded
+    }
+
+    public func loadWelcomeSampleOnboarding() throws -> WelcomeSampleOnboardingState? {
+        try serialized {
+            try loadWelcomeSampleOnboardingLocked()
+        }
+    }
+
+    public func saveWelcomeSampleOnboarding(_ state: WelcomeSampleOnboardingState) throws {
+        try serialized {
+            try saveWelcomeSampleOnboardingLocked(state)
+        }
+    }
+
+    private func loadWelcomeSampleOnboardingLocked() throws -> WelcomeSampleOnboardingState? {
+        let sql = "SELECT json FROM kv_settings WHERE key = ? LIMIT 1"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, Self.welcomeSampleOnboardingKey)
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            guard let ptr = sqlite3_column_text(stmt, 0) else {
+                throw NSError(domain: "Biline.SQLite", code: 3, userInfo: [NSLocalizedDescriptionKey: "首次引导状态为空"])
+            }
+            return try decodeJSON(String(cString: ptr), as: WelcomeSampleOnboardingState.self)
+        }
+        if rc == SQLITE_DONE {
+            return nil
+        }
+        throw lastError()
+    }
+
+    private func saveWelcomeSampleOnboardingLocked(_ state: WelcomeSampleOnboardingState) throws {
+        let json = try encodeJSON(state)
+        let sql = "INSERT OR REPLACE INTO kv_settings (key, json, updated_at) VALUES (?, ?, ?)"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+        defer { sqlite3_finalize(stmt) }
+        bindText(stmt, 1, Self.welcomeSampleOnboardingKey)
+        bindText(stmt, 2, json)
+        sqlite3_bind_double(stmt, 3, Date().timeIntervalSince1970)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { throw lastError() }
+    }
+
+    private func countPriorFootprintRowsLocked() throws -> Int {
+        // Check all workspace data tables (excluding kv_settings so pre-window appearance writes
+        // before first launch don't block genuine first-time onboarding; every prior v0.1/v0.2 launch
+        // always persisted at least glossary_packs/entries and/or run_logs/projects/trash/caches).
+        let tables = [
+            "projects",
+            "trash_items",
+            "project_cues",
+            "glossary_packs",
+            "glossary_entries",
+            "style_presets",
+            "task_jobs",
+            "usage_ledger",
+            "run_logs",
+            "translation_cache",
+            "asr_cache",
+        ]
+        var total = 0
+        for table in tables {
+            let sql = "SELECT COUNT(*) FROM \(table)"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
+            defer { sqlite3_finalize(stmt) }
+            let rc = sqlite3_step(stmt)
+            guard rc == SQLITE_ROW else { throw lastError() }
+            total += Int(sqlite3_column_int(stmt, 0))
+            if total > 0 { return total }
+        }
+        return total
+    }
+
     // MARK: Settings
 
     public func saveSettings(_ settings: AppSettings) throws {
@@ -314,21 +464,32 @@ public final class SQLiteStore: @unchecked Sendable {
         return copy
     }
 
-    public func loadProjects() -> [BilineProject] {
-        queue.sync {
+    public func loadProjectsChecked() throws -> [BilineProject] {
+        try serialized {
             let sql = "SELECT json FROM projects ORDER BY updated_at DESC"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { throw lastError() }
             defer { sqlite3_finalize(stmt) }
             var out: [BilineProject] = []
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                if let ptr = sqlite3_column_text(stmt, 0),
-                   let item = try? decodeJSON(String(cString: ptr), as: BilineProject.self) {
-                    out.append(item)
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    if let ptr = sqlite3_column_text(stmt, 0),
+                       let item = try? decodeJSON(String(cString: ptr), as: BilineProject.self) {
+                        out.append(item)
+                    }
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    throw lastError()
                 }
             }
             return out
         }
+    }
+
+    public func loadProjects() -> [BilineProject] {
+        (try? loadProjectsChecked()) ?? []
     }
 
     public func deleteProject(id: UUID) throws {

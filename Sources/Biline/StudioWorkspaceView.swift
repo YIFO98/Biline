@@ -832,42 +832,32 @@ struct StudioWorkspaceView: View {
             Divider().background(BilineTheme.border)
 
             if state.activeProject == nil {
-                VStack(spacing: 14) {
-                    Image(systemName: "film.stack")
-                        .font(.system(size: 36))
-                        .foregroundColor(BilineTheme.warmGold)
-                    Text("还没有打开的工程")
-                        .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(BilineTheme.paperWhite)
-                    Text("导入本地视频或 YouTube 链接后，将直接进入一体式工作台，依次完成转写、翻译、调样式与硬字幕烧录。")
-                        .font(.system(size: 13.5))
+                VStack(spacing: 10) {
+                    Image(systemName: "text.alignleft")
+                        .font(.system(size: 26, weight: .light))
+                        .foregroundColor(BilineTheme.textMuted.opacity(0.75))
+                    Text("暂无字幕")
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundColor(BilineTheme.textSecondary)
+                    Text("导入视频或字幕文件后，逐句字幕与时间轴将在此处展开。")
+                        .font(.system(size: 12))
+                        .foregroundColor(BilineTheme.textMuted)
                         .multilineTextAlignment(.center)
-                        .frame(maxWidth: 320)
-                    HStack(spacing: 10) {
-                        Button {
-                            state.showImportSheet = true
-                        } label: {
-                            Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
-                                .font(.system(size: 13.5, weight: .semibold))
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(BilineTheme.warmGoldDim)
-                        .controlSize(.large)
+                        .frame(maxWidth: 230)
 
-                        #if !BILINE_OFFLINE_TESTS
-                        if !state.keyStore.hasKey(for: .gemini) && !state.keyStore.hasKey(for: .openAI) {
-                            Button {
-                                state.openSettings(tab: .apiAndModels)
-                            } label: {
-                                Label("先去「快速开始」填 API Key", systemImage: "bolt.circle")
-                                    .font(.system(size: 13, weight: .medium))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.large)
+                    #if !BILINE_OFFLINE_TESTS
+                    if !state.keyStore.hasKey(for: .gemini) && !state.keyStore.hasKey(for: .openAI) {
+                        Button {
+                            state.openSettings(tab: .apiAndModels)
+                        } label: {
+                            Label("先去「快速开始」填 API Key", systemImage: "bolt.circle")
+                                .font(.system(size: 12, weight: .medium))
                         }
-                        #endif
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .padding(.top, 4)
                     }
+                    #endif
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(20)

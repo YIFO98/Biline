@@ -974,8 +974,40 @@ final class AppState: ObservableObject {
     }
 
     private func loadInitialData(preferredProjectId: UUID? = nil) {
-        projects = store.loadProjects()
+        // Resolve first-launch onboarding BEFORE seeding default glossaries or appending logs,
+        // so upgraded existing databases (even with 0 projects) are never mistaken for brand-new installs.
+        let bootstrapDecision = store.resolveWelcomeSampleBootstrap()
+
+        let loadedProjects: [BilineProject]
+        let projectReadFailed: Bool
+        do {
+            loadedProjects = try store.loadProjectsChecked()
+            projectReadFailed = false
+        } catch {
+            loadedProjects = []
+            projectReadFailed = true
+            showToast("读取工程列表失败，已保持空白工作台（未自动新建示例）。")
+        }
+        projects = loadedProjects
         trashItems = store.loadTrashItems()
+
+        // Claim the one-time initial welcome sample BEFORE seeding starter glossaries/logs so
+        // `claimInitialWelcomeSampleSeed`'s atomic prior-footprint check sees a genuinely empty DB.
+        var initialSeededSample: (project: BilineProject, secondCueId: UUID)? = nil
+        if !projectReadFailed, projects.isEmpty, case .shouldSeedInitialSample = bootstrapDecision {
+            let fixture = makeWelcomeSampleFixture()
+            do {
+                if let created = try store.claimInitialWelcomeSampleSeed(project: fixture.project, cues: fixture.cues) {
+                    projects = store.loadProjects()
+                    broadcastSync(.bilineProjectsChanged)
+                    initialSeededSample = (created, fixture.cues[1].id)
+                } else {
+                    projects = store.loadProjects()
+                }
+            } catch {
+                showToast(error.localizedDescription)
+            }
+        }
 
         var savedPacks = store.loadGlossaryPacks()
         let savedGlossary = store.loadGlossaryEntries()
@@ -1011,17 +1043,30 @@ final class AppState: ObservableObject {
 
         if let pid = preferredProjectId, let target = projects.first(where: { $0.id == pid }) {
             openProject(target)
+        } else if let seeded = initialSeededSample {
+            if openProject(seeded.project) {
+                currentTimeMs = 5200
+                selectedCueId = seeded.secondCueId
+                log(.info, tag: "INIT", "Biline 字轨已就绪，已载入 4 句双语演示工程（$0）。")
+            }
         } else if let first = projects.first {
             openProject(first)
         } else {
-            createWelcomeSampleProject()
+            resetClosedProject()
         }
     }
 
     private static let welcomeImport = StageAction.completed(summary: "示例双语工程")
     private static let welcomeDuration = 18
 
-    func createWelcomeSampleProject() {
+    /// Structural identity for the built-in welcome sample (never matches arbitrary user projects by title).
+    static func isBuiltInWelcomeSample(_ project: BilineProject) -> Bool {
+        project.videoPath == nil
+            && project.sourceSubtitlePath == nil
+            && project.plan[.importMedia] == Self.welcomeImport
+    }
+
+    private func makeWelcomeSampleFixture() -> (project: BilineProject, cues: [SubtitleCue]) {
         var plan = PipelinePlan()
         plan[.importMedia] = Self.welcomeImport
         plan[.transcribe] = .skipped(reason: "示例工程内置双语字幕，跳过转写")
@@ -1102,14 +1147,102 @@ final class AppState: ObservableObject {
                 lastEngineUsed: "openai:gpt-5.4-mini"
             ),
         ]
+        return (sample, demoCues)
+    }
 
-        do { try store.saveProjectSnapshot(sample, cues: demoCues, creating: true) }
-        catch { showToast(error.localizedDescription); return }
+    /// Explicitly triggered by user from an empty workspace. Idempotent: opens an existing
+    /// built-in sample (or restores it from Trash if single-item trashed) instead of duplicating.
+    @discardableResult
+    func restoreWelcomeSampleProject() -> Bool {
+        guard !isBusy else {
+            showToast("当前任务未完成，请稍后再恢复示例工程。")
+            return false
+        }
+        let currentProjects: [BilineProject]
+        do {
+            currentProjects = try store.loadProjectsChecked()
+        } catch {
+            showToast("读取工程库失败，暂时无法恢复示例工程。")
+            return false
+        }
+        projects = currentProjects
+
+        let onboarding = try? store.loadWelcomeSampleOnboarding()
+        if let sid = onboarding?.sampleProjectId,
+           let existing = currentProjects.first(where: { $0.id == sid }) {
+            selectedSection = .studio
+            if activeProject?.id == existing.id {
+                showToast("示例工程已在当前工作台打开")
+                return true
+            }
+            guard openProject(existing) else { return false }
+            showToast("示例工程已存在，已直接打开")
+            return true
+        }
+        if let existing = currentProjects.first(where: { Self.isBuiltInWelcomeSample($0) }) {
+            try? store.saveWelcomeSampleOnboarding(
+                SQLiteStore.WelcomeSampleOnboardingState(completed: true, sampleProjectId: existing.id, seededAt: existing.createdAt)
+            )
+            selectedSection = .studio
+            if activeProject?.id == existing.id {
+                showToast("示例工程已在当前工作台打开")
+                return true
+            }
+            guard openProject(existing) else { return false }
+            showToast("示例工程已存在，已直接打开")
+            return true
+        }
+
+        // If the built-in sample sits alone in Biline Trash, restore it cleanly instead of leaving a duplicate copy behind.
+        let latestTrash = store.loadTrashItems()
+        if let trashedSample = latestTrash.first(where: {
+            $0.projects.count == 1
+                && (onboarding?.sampleProjectId == $0.projects[0].id || Self.isBuiltInWelcomeSample($0.projects[0]))
+        }) {
+            let restoredProject = trashedSample.projects[0]
+            let restoredCues = trashedSample.cuesByProjectId[restoredProject.id.uuidString] ?? []
+            do {
+                _ = try store.saveProjectSnapshot(restoredProject, cues: restoredCues, creating: true)
+                try store.deleteTrashItem(id: trashedSample.id)
+                try store.saveWelcomeSampleOnboarding(
+                    SQLiteStore.WelcomeSampleOnboardingState(completed: true, sampleProjectId: restoredProject.id, seededAt: restoredProject.createdAt)
+                )
+            } catch {
+                showToast(error.localizedDescription)
+                return false
+            }
+            projects = store.loadProjects()
+            trashItems = store.loadTrashItems()
+            broadcastSync(.bilineProjectsChanged)
+            broadcastSync(.bilineTrashChanged)
+            selectedSection = .studio
+            guard openProject(restoredProject) else { return false }
+            if restoredCues.indices.contains(1) {
+                currentTimeMs = 5200
+                selectedCueId = restoredCues[1].id
+            }
+            showToast("已从回收站恢复内置示例工程")
+            return true
+        }
+
+        let fixture = makeWelcomeSampleFixture()
+        do {
+            _ = try store.saveProjectSnapshot(fixture.project, cues: fixture.cues, creating: true)
+            try store.saveWelcomeSampleOnboarding(
+                SQLiteStore.WelcomeSampleOnboardingState(completed: true, sampleProjectId: fixture.project.id, seededAt: Date())
+            )
+        } catch {
+            showToast(error.localizedDescription)
+            return false
+        }
         projects = store.loadProjects()
-        guard openProject(sample) else { return }
+        broadcastSync(.bilineProjectsChanged)
+        selectedSection = .studio
+        guard openProject(fixture.project) else { return false }
         currentTimeMs = 5200
-        selectedCueId = demoCues[1].id
-        log(.info, tag: "INIT", "Biline 字轨已就绪，已载入 4 句双语演示工程（$0）。")
+        selectedCueId = fixture.cues[1].id
+        showToast("已恢复内置示例工程")
+        return true
     }
 
     // The sample has no audio file. Recreate its preview for each window
@@ -2829,7 +2962,7 @@ final class AppState: ObservableObject {
 
     var isWelcomeSampleProject: Bool {
         guard let p = activeProject else { return true }
-        return p.videoPath == nil && p.sourceSubtitlePath == nil && p.title.hasPrefix("示例")
+        return Self.isBuiltInWelcomeSample(p)
     }
 
     var hasActiveRunningTask: Bool {

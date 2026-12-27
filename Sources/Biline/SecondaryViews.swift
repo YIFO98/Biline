@@ -514,10 +514,21 @@ struct ProjectLibraryView: View {
         }
 
         if displayEntries.isEmpty {
-            Text(state.projects.isEmpty ? "暂无历史工程，点击右上「新建 / 导入素材」开始。" : "未找到匹配「\(historySearch)」的工程。")
-                .font(.system(size: 13))
-                .foregroundColor(BilineTheme.textMuted)
-                .padding(.vertical, 20)
+            HStack(spacing: 12) {
+                Text(state.projects.isEmpty ? "暂无历史工程，点击右上「新建 / 导入素材」开始制作。" : "未找到匹配「\(historySearch)」的工程。")
+                    .font(.system(size: 13))
+                    .foregroundColor(BilineTheme.textMuted)
+                if state.projects.isEmpty {
+                    Button("恢复示例工程") {
+                        state.restoreWelcomeSampleProject()
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundColor(BilineTheme.textSecondary)
+                    .focusEffectDisabled()
+                }
+            }
+            .padding(.vertical, 20)
         } else {
             // Fixed-height selection strip (zero layout jump & zero animation lag when selecting/deselecting!)
             fixedSelectionActionStrip(

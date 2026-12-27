@@ -38,8 +38,55 @@ struct EditMonitor: View {
                 }
                 MonitorTransport(state: state).frame(height: 36)
             } else {
-                Text("请导入视频或字幕").foregroundStyle(BilineTheme.cinemaText)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                VStack(spacing: 14) {
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 38, weight: .light))
+                        .foregroundStyle(BilineTheme.warmGold.opacity(0.92))
+                    Text("导入视频 / 字幕开始制作")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(BilineTheme.cinemaText)
+                    Text("将本地视频或字幕直接拖入窗口，或点击下方按钮导入（多条视频自动进入批量流水线）")
+                        .font(.system(size: 13))
+                        .foregroundStyle(BilineTheme.cinemaText.opacity(0.68))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 400)
+
+                    Button {
+                        state.showImportSheet = true
+                    } label: {
+                        Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 18)
+                            .padding(.vertical, 9)
+                            .background(
+                                LinearGradient(
+                                    colors: [BilineTheme.warmGold, BilineTheme.warmGoldDim],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .padding(.top, 2)
+
+                    Button {
+                        state.restoreWelcomeSampleProject()
+                    } label: {
+                        Text("恢复示例工程")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(BilineTheme.cinemaText.opacity(0.54))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .help("重新载入内置 4 句双语演示工程（若已存在则直接打开，不会重复创建）")
+                }
+                .padding(24)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
         .background(BilineTheme.cinemaFrame)
