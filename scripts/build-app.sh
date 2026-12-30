@@ -138,6 +138,9 @@ echo "==> Assembling ${APP_BUNDLE}..."
 mkdir -p "${APP_BUNDLE}/Contents/MacOS" "${APP_BUNDLE}/Contents/Resources"
 cp "${BIN_PATH}" "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 chmod +x "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
+# Strip local DWARF/STABS debug symbol table entries (N_SO / N_OSO local build paths)
+# from the staged bundle executable before signing; the unstripped binary remains in .build/.
+strip -S "${APP_BUNDLE}/Contents/MacOS/${APP_NAME}"
 cp "${ROOT_DIR}/Resources/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 plist="$APP_BUNDLE/Contents/Info.plist"
 if [[ "$OFFLINE_PREVIEW" == "1" ]]; then

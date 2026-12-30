@@ -9,6 +9,7 @@ final class IntroAudition: ObservableObject {
     @Published private(set) var playing = false
     @Published private(set) var heard = false
     @Published private(set) var isMuted = true
+    var isHostAttached = false
     private var volume: Float = 1
     var playbackVolume: Float? { player?.volume }
 
@@ -109,11 +110,15 @@ struct IntroAuditionHost: View {
     @ObservedObject var audition: IntroAudition
     var body: some View {
         Color.clear
+            .onAppear { audition.isHostAttached = true }
             .sheet(item:Binding(get: { audition.offer }, set: { _ in })) { proposal in
                 IntroAuditionSheet(audition:audition, proposal:proposal)
                     .onDisappear { audition.end(proposal.id,approve:false) }
             }
-            .onDisappear { audition.skipPending() }
+            .onDisappear {
+                audition.isHostAttached = false
+                audition.skipPending()
+            }
     }
 }
 

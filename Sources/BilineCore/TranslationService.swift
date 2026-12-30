@@ -36,6 +36,9 @@ public struct URLSessionHTTPTransport: HTTPTransport {
 public enum TranslationError: LocalizedError, Sendable {
     case missingAPIKey(TranslationProvider)
     case budgetExceeded(currentUSD: Double, limitUSD: Double)
+    case cacheInvalidatedRequiresApproval(chunkIndex: Int)
+    case pendingReceiptRequiresReconciliation(scopeKey: String)
+    case duplicateRequestInFlight(scopeKey: String)
     case rateLimited(chunkIndex: Int, totalChunks: Int, detail: String)
     case httpFailure(statusCode: Int, chunkIndex: Int, detail: String)
     case malformedJSON(chunkIndex: Int, detail: String)
@@ -59,6 +62,12 @@ public enum TranslationError: LocalizedError, Sendable {
             return "未配置 \(p.displayName) API Key，请在「设置 › 翻译引擎」填入并存入 macOS 钥匙串。"
         case .budgetExceeded(let cur, let limit):
             return String(format: "本月累计费用 $%.3f 已达到预算熔断上限 $%.2f，已自动暂停防超支。", cur, limit)
+        case .cacheInvalidatedRequiresApproval(let idx):
+            return "第 \(idx + 1) 块的稿件、缓存或费用上界已变化，请重新确认报价。"
+        case .pendingReceiptRequiresReconciliation:
+            return "存在未收到明确回执的超时或中断请求，已冻结预留额度并阻止无提示重复请求；请先在「设置 › 预算与账单」核对回执后再继续。"
+        case .duplicateRequestInFlight:
+            return "相同分段请求正在发送中，已阻止跨窗口重复发送与双重计费。"
         case .rateLimited(let idx, let total, let detail):
             if total <= 1 {
                 return "\(detail)（已完成进度已安全保留，可切换另一引擎后重试）。"
@@ -237,6 +246,29 @@ public final class TranslationPipeline: @unchecked Sendable {
         summary.isEmpty ? "视频标题：\(title)。请保持口语化影视字幕风格，简洁自然、避免翻译腔。" : summary
     }
 
+    public static func maxOutputTokenCap(provider: TranslationProvider, expectedCount: Int) -> Int {
+        let safeN = max(1, expectedCount)
+        switch provider {
+        case .openAI:
+            return min(4_096, max(128, safeN * 85))
+        case .gemini:
+            return min(8_192, max(192, safeN * 125))
+        }
+    }
+
+    public static func estimatePromptTokenCount(_ text: String) -> Int {
+        var ascii = 0
+        var nonAscii = 0
+        for scalar in text.unicodeScalars {
+            if scalar.isASCII {
+                ascii += 1
+            } else {
+                nonAscii += 1
+            }
+        }
+        return max(1, Int((Double(ascii) * 0.28 + Double(nonAscii) * 0.72).rounded(.up)))
+    }
+
     // MARK: Pre-Call Cost Estimation (Cost Gate)
 
     public func estimateCost(
@@ -248,11 +280,15 @@ public final class TranslationPipeline: @unchecked Sendable {
         modelId: String,
         targetLanguage: String = "zh-Hans",
         maxZhChars: Int = 20,
+        maxSourceChars: Int = 46,
         chunkSize: Int = 25,
+        storeAsAlternateOnly: Bool = false,
         forceBypassCache: Bool = false
     ) -> CostEstimate {
         let pricing = ModelPricing.find(provider: provider, modelId: modelId)
-        let targetIndices = SubtitleBatch.checkedIndices(indicesToTranslate, cues: cues)
+        let targetIndices = SubtitleBatch.checkedIndices(indicesToTranslate, cues: cues).filter {
+            storeAsAlternateOnly || !cues[$0].isProtectedFromAutomatedOverwrite
+        }
         let chunks = makeIndexChunks(targetIndices, size: max(1, chunkSize))
         let gHash = Self.glossaryFingerprint(glossary)
 
@@ -261,6 +297,9 @@ public final class TranslationPipeline: @unchecked Sendable {
         var estIn = 0
         var estOut = 0
         var savedUSD = 0.0
+        var inputKeys = ["direct", targetLanguage, String(storeAsAlternateOnly), String(forceBypassCache)]
+        var quotedPaidIds: [UUID] = []
+        var quotedCachedIds: [UUID] = []
 
         for chunk in chunks {
             let srcLines = chunk.map { cues[$0].sourceText }
@@ -276,16 +315,30 @@ public final class TranslationPipeline: @unchecked Sendable {
                 targetLanguage: targetLanguage,
                 maxZhChars: maxZhChars
             )
-            let chunkInTok = estimateTokens(srcLines.joined(separator: " ")) + estimateTokens(prevCtx.joined(separator: " ")) + estimateTokens(nextCtx.joined(separator: " ")) + 360 + glossary.count * 12
-            let chunkOutTok = max(60, Int(Double(estimateTokens(srcLines.joined(separator: " "))) * 1.15) + chunk.count * 8)
+            let prompt = buildStructuredPrompt(
+                sourceLines: srcLines,
+                prevContext: prevCtx,
+                nextContext: nextCtx,
+                summary: videoSummary,
+                glossary: glossary,
+                targetLanguage: targetLanguage,
+                maxZhChars: maxZhChars,
+                maxSourceChars: maxSourceChars,
+                strictRepairReminder: false
+            )
+            inputKeys.append(TaskLifecycleGuards.textFingerprint([prompt.system, prompt.user]))
+            let chunkInTok = Self.estimatePromptTokenCount(prompt.system) + Self.estimatePromptTokenCount(prompt.user) + 80
+            let chunkOutTok = Self.maxOutputTokenCap(provider: provider, expectedCount: chunk.count)
 
             if !forceBypassCache, let cached = store.lookupTranslationCache(hash: hash), cached.translations.count == chunk.count {
                 cachedChunks += 1
                 cachedCues += chunk.count
+                quotedCachedIds.append(contentsOf: chunk.map { cues[$0].id })
                 savedUSD += max(cached.savedCostHintUSD, pricing.costUSD(inputTokens: chunkInTok, cachedInputTokens: 0, outputTokens: chunkOutTok))
             } else {
                 estIn += chunkInTok
                 estOut += chunkOutTok
+                quotedPaidIds.append(contentsOf: chunk.map { cues[$0].id })
             }
         }
 
@@ -301,7 +354,12 @@ public final class TranslationPipeline: @unchecked Sendable {
             estimatedInputTokens: estIn,
             estimatedOutputTokens: estOut,
             estimatedCostUSD: estCost,
-            savedByCacheUSD: savedUSD
+            savedByCacheUSD: savedUSD,
+            targetCueIds: targetIndices.map { cues[$0].id },
+            approvedChunkSize: max(1, chunkSize),
+            quotedPaidCueIds: quotedPaidIds,
+            quotedCachedCueIds: quotedCachedIds,
+            requestFingerprint: TaskLifecycleGuards.textFingerprint(inputKeys)
         )
     }
 
@@ -317,11 +375,31 @@ public final class TranslationPipeline: @unchecked Sendable {
         settings: AppSettings,
         storeAsAlternateOnly: Bool = false,
         forceBypassCache: Bool = false,
+        allowPaidNetworkCalls: Bool = true,
+        authorizedPaidCueIds: Set<UUID>? = nil,
+        verifyAttemptCost: (@Sendable (_ chunkIndex: Int, _ expectedRevision: Double?, _ costUSD: Double) async throws -> Void)? = nil,
         expectedCueRevision: Double? = nil,
+        onUsageSettled: (@Sendable (Double) -> Void)? = nil,
+        onPendingReceiptMarked: (@Sendable () -> Void)? = nil,
         onProgress: (@Sendable (TranslationProgressUpdate) -> Void)? = nil
     ) async throws -> (cues: [SubtitleCue], summary: TranslationRunSummary) {
         let pricing = ModelPricing.find(provider: provider, modelId: modelId)
-        let targetIndices = SubtitleBatch.checkedIndices(indicesToTranslate, cues: cues)
+        let targetIndices = SubtitleBatch.checkedIndices(indicesToTranslate, cues: cues).filter {
+            storeAsAlternateOnly || !cues[$0].isProtectedFromAutomatedOverwrite
+        }
+        guard !targetIndices.isEmpty else {
+            return (cues, TranslationRunSummary(
+                cueRevision: expectedCueRevision ?? store.cueRevision(for: project.id),
+                translatedCuesCount: 0,
+                cacheHitChunks: 0,
+                apiCalledChunks: 0,
+                totalInputTokens: 0,
+                totalCachedInputTokens: 0,
+                totalOutputTokens: 0,
+                actualCostUSD: 0,
+                savedByCacheUSD: 0
+            ))
+        }
         let chunks = makeIndexChunks(targetIndices, size: max(1, settings.chunkSizeCues))
         let gHash = Self.glossaryFingerprint(glossary)
         let maxZh = project.customStyle.maxChineseCharsPerLine
@@ -366,11 +444,25 @@ public final class TranslationPipeline: @unchecked Sendable {
 
             // 1. Check SHA-256 Idempotent Cache -> $0 Reuse (unless force retranslate requested)
             if !forceBypassCache, let cached = store.lookupTranslationCache(hash: hash), cached.translations.count == chunk.count {
-                applyTranslations(cached.translations, to: &working, indices: chunk, provider: provider, modelId: modelId, hash: hash, alternateOnly: storeAsAlternateOnly)
+                applyTranslations(
+                    cached.translations,
+                    to: &working,
+                    indices: chunk,
+                    provider: provider,
+                    modelId: modelId,
+                    hash: hash,
+                    alternateOnly: storeAsAlternateOnly
+                )
                 cacheHits += 1
                 completedCuesCount += chunk.count
                 totalSaved += cached.savedCostHintUSD
-                revision = try store.saveCues(working, for: project.id, expectedRevision: revision)
+                let cachedCueIds = chunk.map { working[$0].id }
+                revision = try store.saveCuesAdvancingCheckpoint(
+                    working,
+                    for: project.id,
+                    expectedRevision: revision,
+                    completedCueIds: cachedCueIds
+                )
                 onProgress?(TranslationProgressUpdate(
                     completedChunks: chunkPos + 1,
                     totalChunks: chunks.count,
@@ -389,13 +481,53 @@ public final class TranslationPipeline: @unchecked Sendable {
                 continue
             }
 
+            if !allowPaidNetworkCalls {
+                throw TranslationError.cacheInvalidatedRequiresApproval(chunkIndex: chunkPos)
+            }
+            let chunkCueIds = chunk.map { working[$0].id }
+            if let authorizedPaidCueIds, !chunkCueIds.allSatisfy({ authorizedPaidCueIds.contains($0) }) {
+                throw TranslationError.cacheInvalidatedRequiresApproval(chunkIndex: chunkPos)
+            }
+
             // 2. Verify API Key only when a live request is actually needed
             guard let key = keyStore.loadKey(for: provider), !key.isEmpty else {
                 throw TranslationError.missingAPIKey(provider)
             }
 
-            // 3. Re-check budget before every live chunk
-            try store.checkBudget(settings.monthlyBudgetLimitUSD)
+            // 3. Re-verify live project revision & cue protection before sending/retrying (`P0-A`/`P0-B`)
+            let expectedRevForAttempt = revision
+            let attemptStore = store
+            let attemptProjectId = project.id
+            let attemptAlternateOnly = storeAsAlternateOnly
+            try TaskLifecycleGuards.verifyTargetCuesStillWritable(
+                in: attemptStore,
+                projectId: attemptProjectId,
+                expectedRevision: expectedRevForAttempt,
+                cueIds: chunkCueIds,
+                alternateOnly: attemptAlternateOnly
+            )
+
+            // 4. Re-check budget before every live chunk (full prompt + glossary + context + maxOutputTokens cap)
+            let chunkPricing = ModelPricing.find(provider: provider, modelId: modelId)
+            func estimateSubRangeCost(_ range: Range<Int>, _ strict: Bool) -> Double {
+                let selection = Array(chunk[range])
+                let (prev, next) = self.slidingContext(cues: working, chunkIndices: selection)
+                let prompt = self.buildStructuredPrompt(
+                    sourceLines: selection.map { working[$0].sourceText },
+                    prevContext: strict ? [] : prev,
+                    nextContext: strict ? [] : next,
+                    summary: summaryText,
+                    glossary: glossary,
+                    targetLanguage: targetLanguage,
+                    maxZhChars: maxZh,
+                    maxSourceChars: maxSrc,
+                    strictRepairReminder: strict
+                )
+                let fullInTok = Self.estimatePromptTokenCount(prompt.system) + Self.estimatePromptTokenCount(prompt.user) + 80
+                let fullOutTok = Self.maxOutputTokenCap(provider: provider, expectedCount: selection.count)
+                return chunkPricing.costUSD(inputTokens: fullInTok, cachedInputTokens: 0, outputTokens: fullOutTok)
+            }
+            try store.checkBudget(settings.monthlyBudgetLimitUSD, reserving: estimateSubRangeCost(0..<chunk.count, false))
 
             onProgress?(TranslationProgressUpdate(
                 completedChunks: chunkPos,
@@ -414,7 +546,26 @@ public final class TranslationPipeline: @unchecked Sendable {
 
             let recovery = BatchRecovery(store: store, project: project, provider: provider, modelId: modelId,
                                          budget: settings.monthlyBudgetLimitUSD, bypass: forceBypassCache, editorial: false)
-            let callResult = try await recovery.run(hash: hash, count: chunk.count) { range, strict in
+            let callResult = try await recovery.run(
+                hash: hash,
+                cues: chunk.map { working[$0] },
+                estimateCost: estimateSubRangeCost,
+                beforeAttempt: { range in
+                    let subCueIds = Array(chunkCueIds[range])
+                    try TaskLifecycleGuards.verifyTargetCuesStillWritable(
+                        in: attemptStore,
+                        projectId: attemptProjectId,
+                        expectedRevision: expectedRevForAttempt,
+                        cueIds: subCueIds,
+                        alternateOnly: attemptAlternateOnly
+                    )
+                },
+                onUsageSettled: onUsageSettled,
+                onPendingReceiptMarked: onPendingReceiptMarked
+            ) { range, strict in
+                // Every actual attempt, including repairs and bisected children, uses the same
+                // prompt bound as the SQLite hold. Rejection releases that hold before any I/O.
+                try await verifyAttemptCost?(chunkPos, expectedRevForAttempt, estimateSubRangeCost(range, strict))
                 let selection = Array(chunk[range])
                 let (prev, next) = self.slidingContext(cues: working, chunkIndices: selection)
                 let prompt = self.buildStructuredPrompt(
@@ -433,15 +584,25 @@ public final class TranslationPipeline: @unchecked Sendable {
             }
             totalSaved += callResult.reusedUSD
 
-            let chunkCost = pricing.costUSD(
-                inputTokens: callResult.inputTokens,
-                cachedInputTokens: callResult.cachedInputTokens,
-                outputTokens: callResult.outputTokens
-            )
+            let chunkCost = callResult.usageSettleable
+                ? pricing.costUSD(
+                    inputTokens: callResult.inputTokens,
+                    cachedInputTokens: callResult.cachedInputTokens,
+                    outputTokens: callResult.outputTokens
+                )
+                : 0.0
 
-            // 4. Atomic Commit: Cache + Cues + Usage Ledger
-            applyTranslations(callResult.items, to: &working, indices: chunk, provider: provider, modelId: modelId, hash: hash, alternateOnly: storeAsAlternateOnly)
-            let usage = UsageRecord(
+            // 5. Atomic Commit: Cache + Cues + Usage Ledger (keep reservation 'unknown' if usage was missing/incomplete!)
+            applyTranslations(
+                callResult.items,
+                to: &working,
+                indices: chunk,
+                provider: provider,
+                modelId: modelId,
+                hash: hash,
+                alternateOnly: storeAsAlternateOnly
+            )
+            let usage: UsageRecord? = (callResult.recorded || !callResult.usageSettleable) ? nil : UsageRecord(
                 projectId: project.id,
                 projectTitle: project.title,
                 provider: provider.rawValue,
@@ -452,11 +613,26 @@ public final class TranslationPipeline: @unchecked Sendable {
                 costUSD: chunkCost,
                 savedUSD: 0
             )
-            revision = try store.saveTranslationCheckpoint(
-                hash: hash, provider: provider, modelId: modelId, translations: callResult.items,
-                costUSD: chunkCost + callResult.reusedUSD, cues: working, projectId: project.id, revision: revision,
-                usage: callResult.recorded ? nil : usage
-            )
+            let unknownDetail: String? = (!callResult.recorded && !callResult.usageSettleable)
+                ? "HTTP 200 有效译文缺少完整可核算的 token 用量回执，已保留费用占用待人工核销"
+                : nil
+            do {
+                revision = try store.saveTranslationCheckpoint(
+                    hash: hash, provider: provider, modelId: modelId, translations: callResult.items,
+                    costUSD: chunkCost + callResult.reusedUSD, cues: working, projectId: project.id, revision: revision,
+                    usage: usage,
+                    reservationId: callResult.unsettledReservationId,
+                    markReservationUnknownDetail: unknownDetail,
+                    completedCueIds: chunkCueIds
+                )
+                if let usage { onUsageSettled?(usage.costUSD) }
+                else if unknownDetail != nil { onPendingReceiptMarked?() }
+            } catch let writeErr as SQLiteStore.ProjectWriteError {
+                // `saveTranslationCheckpoint` commits usage/pending receipt inside SQLite BEFORE throwing conflict/deleted (`F29`/`F30`).
+                if let usage { onUsageSettled?(usage.costUSD) }
+                else if unknownDetail != nil { onPendingReceiptMarked?() }
+                throw writeErr
+            }
 
             apiCalls += 1
             completedCuesCount += chunk.count
@@ -521,41 +697,26 @@ public final class TranslationPipeline: @unchecked Sendable {
         chunkIndex: Int,
         totalChunks: Int
     ) async throws -> ProviderCallResult {
-        let retryDelaysNs: [UInt64] = [2_000_000_000, 4_000_000_000]
-        var attempt = 0
-        while true {
-            do {
-                switch provider {
-                case .openAI:
-                    return try await callOpenAI(
-                        modelId: modelId,
-                        apiKey: apiKey,
-                        baseURL: baseURL,
-                        prompt: prompt,
-                        expectedCount: expectedCount,
-                        chunkIndex: chunkIndex,
-                        totalChunks: totalChunks
-                    )
-                case .gemini:
-                    return try await callGemini(
-                        modelId: modelId,
-                        apiKey: apiKey,
-                        prompt: prompt,
-                        expectedCount: expectedCount,
-                        chunkIndex: chunkIndex,
-                        totalChunks: totalChunks
-                    )
-                }
-            } catch let err as TranslationError {
-                if case .httpFailure(let code, _, _) = err,
-                   (code == 500 || code == 502 || code == 503 || code == 504 || code == 529),
-                   attempt < retryDelaysNs.count {
-                    try await Task.sleep(nanoseconds: retryDelaysNs[attempt])
-                    attempt += 1
-                    continue
-                }
-                throw err
-            }
+        switch provider {
+        case .openAI:
+            return try await callOpenAI(
+                modelId: modelId,
+                apiKey: apiKey,
+                baseURL: baseURL,
+                prompt: prompt,
+                expectedCount: expectedCount,
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks
+            )
+        case .gemini:
+            return try await callGemini(
+                modelId: modelId,
+                apiKey: apiKey,
+                prompt: prompt,
+                expectedCount: expectedCount,
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks
+            )
         }
     }
 
@@ -573,8 +734,10 @@ public final class TranslationPipeline: @unchecked Sendable {
             throw TranslationError.httpFailure(statusCode: 0, chunkIndex: chunkIndex, detail: "无效的 OpenAI Base URL")
         }
 
+        let maxCompletionTokens = Self.maxOutputTokenCap(provider: .openAI, expectedCount: expectedCount)
         let bodyObj: [String: Any] = [
             "model": modelId,
+            "max_completion_tokens": maxCompletionTokens,
             "messages": [
                 ["role": "system", "content": prompt.system],
                 ["role": "user", "content": prompt.user],
@@ -646,6 +809,7 @@ public final class TranslationPipeline: @unchecked Sendable {
 
         var genConfig: [String: Any] = [
             "responseMimeType": "application/json",
+            "maxOutputTokens": Self.maxOutputTokenCap(provider: .gemini, expectedCount: expectedCount),
             "responseSchema": [
                 "type": "OBJECT",
                 "properties": [
@@ -811,10 +975,11 @@ public final class TranslationPipeline: @unchecked Sendable {
         alternateOnly: Bool
     ) {
         let engineKey = "\(provider.rawValue):\(modelId)"
-        for (offset, cueIdx) in indices.enumerated() where cueIdx < cues.count {
+        for (offset, cueIdx) in indices.enumerated() where cueIdx < cues.count && offset < lines.count {
             let text = lines[offset]
             cues[cueIdx].altTranslations[engineKey] = text
-            if !alternateOnly {
+            let isProtected = cues[cueIdx].isProtectedFromAutomatedOverwrite
+            if !alternateOnly && !isProtected {
                 cues[cueIdx].targetText = text
                 cues[cueIdx].lastEngineUsed = engineKey
                 cues[cueIdx].chunkHash = hash

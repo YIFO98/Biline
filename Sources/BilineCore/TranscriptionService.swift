@@ -54,18 +54,80 @@ public struct TranscriptionResult: Sendable {
     }
 }
 
+public struct OpenAIASRUsage: Codable, Equatable, Sendable {
+    public enum BillingUnit: String, Codable, Equatable, Sendable {
+        case duration
+        case tokens
+        case none
+    }
+
+    public var unit: BillingUnit
+    public var seconds: Double?
+    public var audioInputTokens: Int
+    public var textInputTokens: Int
+    public var inputTokens: Int
+    public var outputTokens: Int
+    public var hasCompleteBillableUnits: Bool
+
+    public init(
+        unit: BillingUnit = .none,
+        seconds: Double? = nil,
+        audioInputTokens: Int = 0,
+        textInputTokens: Int = 0,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        hasCompleteBillableUnits: Bool = true
+    ) {
+        self.unit = unit
+        self.seconds = seconds
+        self.audioInputTokens = max(0, audioInputTokens)
+        self.textInputTokens = max(0, textInputTokens)
+        self.inputTokens = max(0, inputTokens)
+        self.outputTokens = max(0, outputTokens)
+        self.hasCompleteBillableUnits = hasCompleteBillableUnits
+    }
+
+    public var hasBillableReport: Bool {
+        guard hasCompleteBillableUnits else { return false }
+        switch unit {
+        case .duration:
+            return (seconds ?? 0) > 0
+        case .tokens:
+            return inputTokens > 0 || outputTokens > 0 || audioInputTokens > 0 || textInputTokens > 0
+        case .none:
+            return false
+        }
+    }
+}
+
 public struct OpenAIChunkParseResult: Sendable {
     public var words: [WordTiming]
     public var fallbackCues: [SubtitleCue]
     public var plainText: String?
     public var hadNativeTimestamps: Bool
+    public var billedDurationSeconds: Double?
+    public var asrUsage: OpenAIASRUsage
 
-    public init(words: [WordTiming], fallbackCues: [SubtitleCue], plainText: String?, hadNativeTimestamps: Bool) {
+    public init(
+        words: [WordTiming],
+        fallbackCues: [SubtitleCue],
+        plainText: String?,
+        hadNativeTimestamps: Bool,
+        billedDurationSeconds: Double? = nil,
+        asrUsage: OpenAIASRUsage = OpenAIASRUsage()
+    ) {
         self.words = words
         self.fallbackCues = fallbackCues
         self.plainText = plainText
         self.hadNativeTimestamps = hadNativeTimestamps
+        self.billedDurationSeconds = billedDurationSeconds
+        self.asrUsage = asrUsage
     }
+}
+
+private struct RejectedOpenAIASRPayload: Error {
+    let reason: TranslationError
+    let asrUsage: OpenAIASRUsage
 }
 
 public struct AudioChunkSlice: Sendable {
@@ -110,8 +172,16 @@ public enum TranscriptionService {
                 ? Double(max(60, engine.defaultChunkSeconds))
                 : 60.0
             let chunks = max(1, Int(ceil(dur / chunkSec)))
-            let ratePerMin = modelId.lowercased().contains("mini") ? 0.003 : 0.006
-            let estCost = (dur / 60.0) * ratePerMin
+            let estCost: Double
+            if dur <= 0 {
+                estCost = 0
+            } else if isTokenBilledOpenAIASRModel(modelId) {
+                let perChunkDur = dur / Double(chunks)
+                estCost = Double(chunks) * estimateOpenAIASRHoldUSD(modelId: modelId, durationSeconds: perChunkDur, promptText: "transcribe", keywordCount: 4)
+            } else {
+                let ratePerMin = modelId.lowercased().contains("mini") ? 0.003 : 0.006
+                estCost = (dur / 60.0) * ratePerMin
+            }
             return ASRCostEstimate(
                 engine: engine,
                 modelId: modelId,
@@ -160,6 +230,192 @@ public enum TranscriptionService {
 
     // MARK: Unified Transcription Entry Point (Cloud Gemini / OpenAI + Local Offline)
 
+    public static func isTokenBilledOpenAIASRModel(_ modelId: String) -> Bool {
+        let low = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return low.hasPrefix("gpt-4o-transcribe") || low.hasPrefix("gpt-4o-mini-transcribe")
+    }
+
+    public static func openAIASRTokenRates(for modelId: String) -> (audioInPerM: Double, textInPerM: Double, textOutPerM: Double)? {
+        let low = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if low.hasPrefix("gpt-4o-mini-transcribe") {
+            return (3.0, 1.25, 5.0)
+        }
+        if low.hasPrefix("gpt-4o-transcribe") {
+            return (6.0, 2.5, 10.0)
+        }
+        return nil
+    }
+
+    /// Conservative pre-send hold estimate for OpenAI audio transcription:
+    /// - `whisper-1`: official `$0.006 / minute` rounded up to whole seconds.
+    /// - `gpt-4o-transcribe` / `gpt-4o-mini-transcribe`: audio input (`~16 tok/s` ceiling) + prompt text tokens + output text tokens (`~8 tok/s`, min 24),
+    ///   guaranteeing `heldUSD >= computedUSD` across short and long windows (`P0-D`).
+    public static func estimateOpenAIASRHoldUSD(
+        modelId: String,
+        durationSeconds: Double,
+        promptText: String = "",
+        keywordCount: Int = 0
+    ) -> Double {
+        let safeDur = max(0.2, durationSeconds)
+        if let rates = openAIASRTokenRates(for: modelId) {
+            let estAudioTokens = max(16, Int(ceil(safeDur * 16.0)))
+            let promptTok = promptText.isEmpty ? 0 : TranslationPipeline.estimatePromptTokenCount(promptText)
+            let estTextTokens = promptTok + max(0, keywordCount) * 4 + 28
+            let estOutTokens = max(24, Int(ceil(safeDur * 8.0)))
+            return (Double(estAudioTokens) * rates.audioInPerM
+                    + Double(estTextTokens) * rates.textInPerM
+                    + Double(estOutTokens) * rates.textOutPerM) / 1_000_000.0
+        }
+        let low = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ratePerMin = low.contains("mini") ? 0.003 : 0.006
+        return (max(1.0, ceil(safeDur)) / 60.0) * ratePerMin
+    }
+
+    /// Exact server-usage pricing for OpenAI audio endpoints (`whisper-1` duration vs `gpt-4o-transcribe` / `gpt-4o-mini-transcribe` audio/text/output tokens).
+    /// If an unrecognized model reports token-based usage without a known rate table, returns `costUSD: nil` + `requiresManualReconciliation: true`
+    /// while preserving raw token counts so the reservation stays `'unknown'` for manual verification (`P0-D`).
+    public static func computeOpenAIASRCost(
+        modelId: String,
+        usage: OpenAIASRUsage,
+        fallbackDurationSeconds: Double
+    ) -> (costUSD: Double?, inputTokens: Int, outputTokens: Int, requiresManualReconciliation: Bool) {
+        let low = modelId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch usage.unit {
+        case .tokens:
+            let totalIn = max(usage.inputTokens, usage.audioInputTokens + usage.textInputTokens)
+            guard usage.hasCompleteBillableUnits else {
+                return (nil, totalIn, usage.outputTokens, true)
+            }
+            guard let rates = openAIASRTokenRates(for: modelId) else {
+                return (nil, totalIn, usage.outputTokens, true)
+            }
+            let explicitText = min(totalIn, usage.textInputTokens)
+            let effectiveAudio = max(usage.audioInputTokens, totalIn - explicitText)
+            let cost = (Double(effectiveAudio) * rates.audioInPerM
+                        + Double(explicitText) * rates.textInPerM
+                        + Double(usage.outputTokens) * rates.textOutPerM) / 1_000_000.0
+            return (cost, totalIn, usage.outputTokens, false)
+        case .duration:
+            guard usage.hasCompleteBillableUnits, let secs = usage.seconds else {
+                // Provider returned `"type":"duration"` without valid `seconds` -> require manual reconciliation!
+                return (nil, 0, 0, true)
+            }
+            let safeSecs = max(0, secs)
+            if low == "whisper-1" || low.contains("whisper") {
+                return ((safeSecs / 60.0) * 0.006, 0, 0, false)
+            }
+            if let rates = openAIASRTokenRates(for: modelId) {
+                let approxAudioTok = safeSecs * 12.5
+                return ((approxAudioTok * rates.audioInPerM) / 1_000_000.0, 0, 0, false)
+            }
+            return (nil, 0, 0, true)
+        case .none:
+            if low == "whisper-1" || low.contains("whisper") {
+                return ((max(0, fallbackDurationSeconds) / 60.0) * 0.006, 0, 0, false)
+            }
+            if isTokenBilledOpenAIASRModel(modelId) {
+                // Response omitted usage object on a token-billed model -> flag unknown for manual verification!
+                return (nil, 0, 0, true)
+            }
+            return (nil, 0, 0, true)
+        }
+    }
+
+    public static func parseOpenAIASRUsage(from root: [String: Any]) -> OpenAIASRUsage {
+        if let usageObj = root["usage"] as? [String: Any] {
+            let rawType = (usageObj["type"] as? String)?.lowercased() ?? ""
+            if rawType == "duration" || usageObj["seconds"] != nil {
+                if let secs = TaskLifecycleGuards.strictNonNegativeDouble(usageObj["seconds"]) {
+                    return OpenAIASRUsage(unit: .duration, seconds: secs, hasCompleteBillableUnits: true)
+                }
+                return OpenAIASRUsage(unit: .duration, seconds: nil, hasCompleteBillableUnits: false)
+            }
+            let details = usageObj["input_token_details"] as? [String: Any]
+            let parsedAudio = TaskLifecycleGuards.strictNonNegativeInt(details?["audio_tokens"])
+            let parsedText = TaskLifecycleGuards.strictNonNegativeInt(details?["text_tokens"])
+            let parsedIn = TaskLifecycleGuards.strictNonNegativeInt(usageObj["input_tokens"])
+            let parsedOut = TaskLifecycleGuards.strictNonNegativeInt(usageObj["output_tokens"])
+            let parsedTotal = TaskLifecycleGuards.strictNonNegativeInt(usageObj["total_tokens"])
+            let hasAnyTokenField = rawType == "tokens"
+                || details != nil
+                || usageObj["input_tokens"] != nil
+                || usageObj["output_tokens"] != nil
+                || usageObj["total_tokens"] != nil
+            if hasAnyTokenField {
+                let hasInvalidInputField = usageObj["input_tokens"] != nil && !(usageObj["input_tokens"] is NSNull) && parsedIn == nil
+                let hasInvalidOutputField = usageObj["output_tokens"] != nil && !(usageObj["output_tokens"] is NSNull) && parsedOut == nil
+                let hasInvalidTotalField = usageObj["total_tokens"] != nil && !(usageObj["total_tokens"] is NSNull) && parsedTotal == nil
+                let hasInvalidAudioField = details?["audio_tokens"] != nil && !(details?["audio_tokens"] is NSNull) && parsedAudio == nil
+                let hasInvalidTextField = details?["text_tokens"] != nil && !(details?["text_tokens"] is NSNull) && parsedText == nil
+                let anyInvalidField = hasInvalidInputField || hasInvalidOutputField || hasInvalidTotalField || hasInvalidAudioField || hasInvalidTextField
+
+                let effectiveIn: Int? = {
+                    guard !hasInvalidInputField else { return nil }
+                    if let pIn = parsedIn { return pIn }
+                    if parsedAudio != nil || parsedText != nil {
+                        return (parsedAudio ?? 0) + (parsedText ?? 0)
+                    }
+                    return nil
+                }()
+                let audioTok = parsedAudio ?? 0
+                let textTok = parsedText ?? 0
+                let isComplete: Bool = {
+                    guard !anyInvalidField, let validIn = effectiveIn, let validOut = parsedOut else { return false }
+                    if audioTok + textTok > validIn { return false }
+                    if let tot = parsedTotal {
+                        if tot < validIn + validOut || (validIn + validOut == 0 && tot > 0) {
+                            return false
+                        }
+                    }
+                    return true
+                }()
+                return OpenAIASRUsage(
+                    unit: .tokens,
+                    seconds: nil,
+                    audioInputTokens: audioTok,
+                    textInputTokens: textTok,
+                    inputTokens: effectiveIn ?? 0,
+                    outputTokens: parsedOut ?? 0,
+                    hasCompleteBillableUnits: isComplete
+                )
+            }
+        }
+        if let dur = TaskLifecycleGuards.strictNonNegativeDouble(root["duration"]), dur > 0 {
+            return OpenAIASRUsage(unit: .duration, seconds: dur, hasCompleteBillableUnits: true)
+        }
+        return OpenAIASRUsage(unit: .none, hasCompleteBillableUnits: false)
+    }
+
+    /// A transport failure after dispatch remains ambiguous. Only the local guard
+    /// below can prove the reserved request never reached the provider.
+    struct UnsentRequest: LocalizedError, Sendable {
+        let underlying: Error
+        var errorDescription: String? { underlying.localizedDescription }
+    }
+
+    private struct CheckedAudioTransport: HTTPTransport {
+        let network: HTTPTransport
+        let input: TaskLifecycleGuards.TranscriptionInput?
+        let onSettled: (@Sendable (Double) -> Void)?
+        let onPending: (@Sendable () -> Void)?
+
+        func send(_ request: URLRequest) async throws -> HTTPResponseData {
+            do {
+                try Task.checkCancellation()
+                try input?.verify()
+            } catch {
+                throw UnsentRequest(underlying: error)
+            }
+            // No catch around the real transport. A dropped reply must stay pending.
+            return try await network.send(request)
+        }
+
+        func accountForFailure(_ error: Error, reservation: UUID?, store: SQLiteStore?) {
+            store?.settleOrFlagReservationOnError(reservation, error: error)
+            if reservation != nil && !SQLiteStore.isDefinitelyUnchargedError(error) { onPending?() }
+        }
+    }
+
     public static func transcribe(
         videoURL: URL,
         engine: TranscriptionEngine,
@@ -167,6 +423,7 @@ public enum TranscriptionService {
         videoTitle: String = "",
         glossary: [GlossaryEntry] = [],
         timeRangeMs: (startMs: Int, endMs: Int)? = nil,
+        recognitionPreRollMs: Int = 0,
         settings: AppSettings,
         preset: SubtitleStylePreset,
         workingDir: URL,
@@ -175,20 +432,59 @@ public enum TranscriptionService {
         transport: HTTPTransport = URLSessionHTTPTransport(),
         allowCloudIntroForLocal: Bool = false,
         usageProject: BilineProject? = nil,
+        input: TaskLifecycleGuards.TranscriptionInput? = nil,
+        onUsageSettled: (@Sendable (Double) -> Void)? = nil,
+        onPendingReceiptMarked: (@Sendable () -> Void)? = nil,
         reviewIntro: IntroReviewer? = nil,
         onProgress: (@Sendable (Double, String) -> Void)? = nil
     ) async throws -> TranscriptionResult {
         try Task.checkCancellation()
+        if let input {
+            guard input.matches(project: usageProject, store: store, source: videoURL) else {
+                throw MediaPreflightError.sourceChanged
+            }
+            try input.verify()
+        }
+        let transport = CheckedAudioTransport(network: transport, input: input,
+                                              onSettled: onUsageSettled, onPending: onPendingReceiptMarked)
         try FileManager.default.createDirectory(at: workingDir, withIntermediateDirectories: true)
+
+        let pasteRangeMs = timeRangeMs
+        let safePreRollMs: Int = {
+            guard let r = pasteRangeMs, recognitionPreRollMs > 0 else { return 0 }
+            return max(0, min(r.startMs, recognitionPreRollMs))
+        }()
+        let recognitionRangeMs: (startMs: Int, endMs: Int)? = pasteRangeMs.map {
+            (startMs: $0.startMs - safePreRollMs, endMs: $0.endMs)
+        }
+
+        func clampToPasteRange(_ raw: TranscriptionResult) -> TranscriptionResult {
+            guard let paste = pasteRangeMs, safePreRollMs > 0 else { return raw }
+            var copy = raw
+            copy.words = raw.words.compactMap { w in
+                guard w.endMs > paste.startMs + 25, w.startMs < paste.endMs else { return nil }
+                let cs = max(paste.startMs, min(paste.endMs - 30, w.startMs))
+                let ce = max(cs + 30, min(paste.endMs, w.endMs))
+                return WordTiming(word: w.word, startMs: cs, endMs: ce, confidence: w.confidence)
+            }
+            copy.cues = raw.cues.compactMap { c in
+                guard c.endMs > paste.startMs + 35, c.startMs < paste.endMs else { return nil }
+                var cc = c
+                cc.startMs = max(paste.startMs, min(paste.endMs - 80, cc.startMs))
+                cc.endMs = max(cc.startMs + 80, min(paste.endMs, cc.endMs))
+                return cc
+            }
+            return copy
+        }
 
         switch engine {
         case .geminiAPI:
-            return try await runGeminiAPITranscription(
+            let raw = try await runGeminiAPITranscription(
                 videoURL: videoURL,
                 language: language,
                 videoTitle: videoTitle,
                 glossary: glossary,
-                timeRangeMs: timeRangeMs,
+                timeRangeMs: recognitionRangeMs,
                 settings: settings,
                 preset: preset,
                 workingDir: workingDir,
@@ -199,13 +495,14 @@ public enum TranscriptionService {
                 transport: transport,
                 onProgress: onProgress
             )
+            return clampToPasteRange(raw)
         case .openAIWhisper:
-            return try await runOpenAIWhisperTranscription(
+            let raw = try await runOpenAIWhisperTranscription(
                 videoURL: videoURL,
                 language: language,
                 videoTitle: videoTitle,
                 glossary: glossary,
-                timeRangeMs: timeRangeMs,
+                timeRangeMs: recognitionRangeMs,
                 settings: settings,
                 preset: preset,
                 workingDir: workingDir,
@@ -216,6 +513,7 @@ public enum TranscriptionService {
                 transport: transport,
                 onProgress: onProgress
             )
+            return clampToPasteRange(raw)
         case .localWhisper:
             var localSettings = settings
             localSettings.localASREngine = .whisperCLI
@@ -223,12 +521,13 @@ public enum TranscriptionService {
                 videoURL: videoURL,
                 language: language,
                 glossary: glossary,
-                timeRangeMs: timeRangeMs,
+                timeRangeMs: recognitionRangeMs,
                 settings: localSettings,
                 preset: preset,
                 workingDir: workingDir,
                 onProgress: onProgress
             )
+            result = clampToPasteRange(result)
             if timeRangeMs == nil && allowCloudIntroForLocal {
                 let (energyBins, _) = await ForcedAligner.extractAudioEnergyBins(from: videoURL, timeRangeMs: nil, binMs: 100)
                 result = await attemptOpeningIntroRescue(
@@ -251,16 +550,17 @@ public enum TranscriptionService {
         case .localAppleSpeech:
             var localSettings = settings
             localSettings.localASREngine = .appleSpeech
-            return try await transcribeLocal(
+            let raw = try await transcribeLocal(
                 videoURL: videoURL,
                 language: language,
                 glossary: glossary,
-                timeRangeMs: timeRangeMs,
+                timeRangeMs: recognitionRangeMs,
                 settings: localSettings,
                 preset: preset,
                 workingDir: workingDir,
                 onProgress: onProgress
             )
+            return clampToPasteRange(raw)
         }
     }
 
@@ -279,7 +579,7 @@ public enum TranscriptionService {
         usageProject: BilineProject?,
         reviewIntro: IntroReviewer?,
         keyStore: APIKeyStore,
-        transport: HTTPTransport,
+        transport: CheckedAudioTransport,
         onProgress: (@Sendable (Double, String) -> Void)?
     ) async throws -> TranscriptionResult {
         let modelId = settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : settings.geminiASRModel
@@ -336,29 +636,94 @@ public enum TranscriptionService {
             guard let apiKey = keyStore.loadKey(for: .gemini), !apiKey.isEmpty else {
                 throw TranslationError.missingAPIKey(.gemini)
             }
-            try store?.checkBudget(settings.monthlyBudgetLimitUSD)
-            let (rawSegments, inTok, outTok) = try await callGeminiAudioChunk(
-                audioData: audioData,
-                mimeType: chunk.mimeType,
-                chunkDurationSec: chunk.durationSeconds,
+            let estGemIn = Int((chunk.durationSeconds * 25.0).rounded()) + 350
+            let estGemOut = max(140, Int((chunk.durationSeconds / 60.0 * 950.0).rounded()))
+            let estGemCost = pricing.costUSD(inputTokens: estGemIn, cachedInputTokens: 0, outputTokens: estGemOut)
+            let reservationId = try store?.reserveBudget(
+                limitUSD: settings.monthlyBudgetLimitUSD,
+                amountUSD: estGemCost,
+                projectId: usageProject?.id,
+                provider: "gemini_api",
                 modelId: modelId,
-                apiKey: apiKey,
-                language: language,
-                videoTitle: videoTitle,
-                glossary: glossary,
-                prevTailLines: prevTailLines,
-                preset: preset,
-                chunkIndex: idx,
-                totalChunks: chunks.count,
-                transport: transport
+                scopeKey: hash
             )
+            let rawSegments: [RawASRSegment]
+            let inTok: Int
+            let outTok: Int
+            let hasUsageMetadata: Bool
+            do {
+                (rawSegments, inTok, outTok, hasUsageMetadata) = try await callGeminiAudioChunk(
+                    audioData: audioData,
+                    mimeType: chunk.mimeType,
+                    chunkDurationSec: chunk.durationSeconds,
+                    modelId: modelId,
+                    apiKey: apiKey,
+                    language: language,
+                    videoTitle: videoTitle,
+                    glossary: glossary,
+                    prevTailLines: prevTailLines,
+                    preset: preset,
+                    chunkIndex: idx,
+                    totalChunks: chunks.count,
+                    transport: transport
+                )
+            } catch let rejected as RejectedGeminiASRPayload {
+                if rejected.inputTokens > 0 || rejected.outputTokens > 0 {
+                    let billedCost = pricing.costUSD(
+                        inputTokens: rejected.inputTokens,
+                        cachedInputTokens: 0,
+                        outputTokens: rejected.outputTokens
+                    )
+                    let rec = usage(
+                        usageProject,
+                        engine: "gemini_api",
+                        model: modelId,
+                        cost: billedCost,
+                        input: rejected.inputTokens,
+                        output: rejected.outputTokens
+                    ) ?? UsageRecord(
+                        projectId: nil,
+                        projectTitle: videoTitle.isEmpty ? "Gemini Audio" : videoTitle,
+                        provider: "gemini_api",
+                        modelId: modelId,
+                        inputTokens: rejected.inputTokens,
+                        outputTokens: rejected.outputTokens,
+                        costUSD: billedCost
+                    )
+                    try? store?.settleBudgetReservation(reservationId, usage: rec)
+                    transport.onSettled?(billedCost)
+                } else if rejected.hasUsageMetadata {
+                    store?.releaseBudgetReservation(reservationId)
+                } else {
+                    transport.onPending?()
+                    store?.markBudgetReservationUnknown(
+                        reservationId,
+                        detail: "Gemini 音频 HTTP 200 异常回复缺少 usageMetadata：\(rejected.reason.localizedDescription)"
+                    )
+                }
+                throw rejected.reason
+            } catch {
+                transport.accountForFailure(error, reservation: reservationId, store: store)
+                throw (error as? UnsentRequest)?.underlying ?? error
+            }
 
             let chunkCost = pricing.costUSD(inputTokens: inTok, cachedInputTokens: 0, outputTokens: outTok)
             let localCues = buildSanitizedCuesFromSegments(rawSegments, maxChunkDurationMs: Int((chunk.durationSeconds * 1000.0).rounded()))
-            try store?.saveASRCheckpoint(
-                hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: chunkCost,
-                usage: usage(usageProject, engine: "gemini_api", model: modelId, cost: chunkCost, input: inTok, output: outTok)
-            )
+            if hasUsageMetadata {
+                try store?.saveASRCheckpoint(
+                    hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: chunkCost,
+                    usage: usage(usageProject, engine: "gemini_api", model: modelId, cost: chunkCost, input: inTok, output: outTok),
+                    reservationId: reservationId
+                )
+                transport.onSettled?(chunkCost)
+            } else {
+                transport.onPending?()
+                store?.markBudgetReservationUnknown(
+                    reservationId,
+                    detail: "Gemini 音频 HTTP 200 回复缺少 usageMetadata (\(modelId))"
+                )
+                try store?.saveASRCache(hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: 0)
+            }
 
             let shifted = shiftCues(localCues, byOffsetMs: chunk.offsetMs)
             allCues.append(contentsOf: shifted)
@@ -370,7 +735,10 @@ public enum TranscriptionService {
             totalCost += chunkCost
         }
 
-        let cleaned = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
+        var cleaned = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
+        if timeRangeMs != nil {
+            cleaned = TimelineGapDetector.filterNonSpeechHallucinations(cleaned)
+        }
         onProgress?(1.0, String(format: "Gemini 转写完成（%d 句 · 实花 $%.4f）", cleaned.count, totalCost))
         return TranscriptionResult(
             cues: cleaned,
@@ -387,6 +755,12 @@ public enum TranscriptionService {
         )
     }
 
+    private struct RejectedGeminiASRPayload: Error {
+        let reason: Error
+        let inputTokens: Int
+        let outputTokens: Int
+        let hasUsageMetadata: Bool
+    }
     private struct RawASRSegment {
         let startSec: Double
         let endSec: Double
@@ -407,7 +781,7 @@ public enum TranscriptionService {
         chunkIndex: Int,
         totalChunks: Int,
         transport: HTTPTransport
-    ) async throws -> (segments: [RawASRSegment], inputTokens: Int, outputTokens: Int) {
+    ) async throws -> (segments: [RawASRSegment], inputTokens: Int, outputTokens: Int, hasUsageMetadata: Bool) {
         guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(modelId):generateContent") else {
             throw TranslationError.httpFailure(statusCode: 0, chunkIndex: chunkIndex, detail: "无效的 Gemini 模型 ID")
         }
@@ -498,19 +872,37 @@ public enum TranscriptionService {
 
         let resp = try await sendWithTransient5xxRetry(req, transport: transport, chunkIndex: chunkIndex, totalChunks: totalChunks, providerLabel: "Gemini")
 
-        guard let root = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any],
-              let candidates = root["candidates"] as? [[String: Any]],
+        guard let root = try? JSONSerialization.jsonObject(with: resp.body) as? [String: Any] else {
+            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "Gemini 音频转写响应不是合法 JSON")
+        }
+        // Extract billable token usage FIRST on any HTTP 2xx payload so rejected/malformed replies still get charged (`P0-D`)!
+        let usage = root["usageMetadata"] as? [String: Any]
+        let parsedIn = TaskLifecycleGuards.strictNonNegativeInt(usage?["promptTokenCount"])
+        let parsedCand = TaskLifecycleGuards.strictNonNegativeInt(usage?["candidatesTokenCount"])
+        let parsedThoughts = TaskLifecycleGuards.strictNonNegativeInt(usage?["thoughtsTokenCount"]) ?? 0
+        let hasUsageMetadata = (parsedIn != nil && parsedCand != nil)
+        let inTok = parsedIn ?? 0
+        let outTok = (parsedCand ?? 0) + parsedThoughts
+
+        guard let candidates = root["candidates"] as? [[String: Any]],
               let content = candidates.first?["content"] as? [String: Any],
               let parts = content["parts"] as? [[String: Any]],
-              let text = parts.first?["text"] as? String else {
-            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "Gemini 音频转写未返回有效 JSON 文本")
+              let text = parts.filter({ $0["thought"] as? Bool != true }).compactMap({ $0["text"] as? String }).first,
+              !text.isEmpty else {
+            throw RejectedGeminiASRPayload(
+                reason: TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "Gemini 音频转写未返回有效 JSON 文本"),
+                inputTokens: inTok,
+                outputTokens: outTok,
+                hasUsageMetadata: hasUsageMetadata
+            )
         }
 
-        let segments = try parseGeminiASRRawSegments(text, chunkIndex: chunkIndex)
-        let usage = root["usageMetadata"] as? [String: Any]
-        let inTok = (usage?["promptTokenCount"] as? Int) ?? 0
-        let outTok = ((usage?["candidatesTokenCount"] as? Int) ?? 0) + ((usage?["thoughtsTokenCount"] as? Int) ?? 0)
-        return (segments, inTok, outTok)
+        do {
+            let segments = try parseGeminiASRRawSegments(text, chunkIndex: chunkIndex)
+            return (segments, inTok, outTok, hasUsageMetadata)
+        } catch {
+            throw RejectedGeminiASRPayload(reason: error, inputTokens: inTok, outputTokens: outTok, hasUsageMetadata: hasUsageMetadata)
+        }
     }
 
     public static func parseGeminiASRJSON(_ jsonText: String, chunkIndex: Int = 0) throws -> [SubtitleCue] {
@@ -574,7 +966,7 @@ public enum TranscriptionService {
         usageProject: BilineProject?,
         reviewIntro: IntroReviewer?,
         keyStore: APIKeyStore,
-        transport: HTTPTransport,
+        transport: CheckedAudioTransport,
         onProgress: (@Sendable (Double, String) -> Void)?
     ) async throws -> TranscriptionResult {
         let modelId = settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
@@ -610,6 +1002,11 @@ public enum TranscriptionService {
         }
 
         let isTargetedOpeningRange = (timeRangeMs?.startMs == 0 && (timeRangeMs?.endMs ?? Int.max) <= 45_000)
+        let isTargetedShortGapRange: Bool = {
+            guard let r = timeRangeMs else { return false }
+            let span = r.endMs - r.startMs
+            return span > 0 && span <= 60_000
+        }()
         onProgress?(0.07, timeRangeMs == nil
             ? (isWhisper1 ? "正在提取音频分块（whisper-1 原生词级时间戳）…" : "正在按人声停顿谷切分 ~60 秒短块（杜绝时间轴漂移）…")
             : "正在切取目标区间音频…")
@@ -707,12 +1104,14 @@ public enum TranscriptionService {
             let pct = 0.10 + 0.80 * (Double(idx) / Double(max(1, chunks.count)))
             let audioData = try Data(contentsOf: chunk.url)
             let isOpeningChunk = (chunk.offsetMs == 0 && idx == 0)
+            let isMultilingualShortGap = isTargetedShortGapRange && !isOpeningChunk && (language.isEmpty || language.lowercased() == "auto")
             let chunkPromptHint = buildWhisperPromptHint(
                 videoTitle: videoTitle,
                 glossary: glossary,
                 language: language,
                 modelId: modelId,
-                isOpeningChunk: isOpeningChunk
+                isOpeningChunk: isOpeningChunk,
+                isMultilingualGapRescue: isMultilingualShortGap
             )
             let hash = chunkFingerprint(
                 audioData: audioData,
@@ -755,23 +1154,85 @@ public enum TranscriptionService {
             guard let apiKey = keyStore.loadKey(for: .openAI), !apiKey.isEmpty else {
                 throw TranslationError.missingAPIKey(.openAI)
             }
-            try store?.checkBudget(settings.monthlyBudgetLimitUSD)
-            let (parsed, winningProfileIdx) = try await callOpenAIWhisperChunkWithProfileHint(
-                audioData: audioData,
-                filename: chunk.url.lastPathComponent,
-                mimeType: chunk.mimeType,
+            let activeKeywords = isWhisper1 || chunkPromptHint.isEmpty ? [] : glossaryKeywords
+            let estOpenAICost = estimateOpenAIASRHoldUSD(
                 modelId: modelId,
-                apiKey: apiKey,
-                baseURL: settings.openAIBaseURL,
-                language: language,
-                promptHint: chunkPromptHint,
-                keywords: isWhisper1 || chunkPromptHint.isEmpty ? [] : glossaryKeywords,
-                chunkDurationSec: chunk.durationSeconds,
-                chunkIndex: idx,
-                totalChunks: chunks.count,
-                preferredProfileIndex: negotiatedProfileHint,
-                transport: transport
+                durationSeconds: chunk.durationSeconds,
+                promptText: chunkPromptHint,
+                keywordCount: activeKeywords.count
             )
+            let reservationId = try store?.reserveBudget(
+                limitUSD: settings.monthlyBudgetLimitUSD,
+                amountUSD: estOpenAICost,
+                projectId: usageProject?.id,
+                provider: "openai_whisper",
+                modelId: modelId,
+                scopeKey: hash
+            )
+            let parsed: OpenAIChunkParseResult
+            let winningProfileIdx: Int
+            do {
+                (parsed, winningProfileIdx) = try await callOpenAIWhisperChunkWithProfileHint(
+                    audioData: audioData,
+                    filename: chunk.url.lastPathComponent,
+                    mimeType: chunk.mimeType,
+                    modelId: modelId,
+                    apiKey: apiKey,
+                    baseURL: settings.openAIBaseURL,
+                    language: language,
+                    promptHint: chunkPromptHint,
+                    keywords: activeKeywords,
+                    chunkDurationSec: chunk.durationSeconds,
+                    chunkIndex: idx,
+                    totalChunks: chunks.count,
+                    preferredProfileIndex: negotiatedProfileHint,
+                    transport: transport
+                )
+            } catch let rejected as RejectedOpenAIASRPayload {
+                if rejected.asrUsage.hasBillableReport {
+                    let priced = computeOpenAIASRCost(
+                        modelId: modelId,
+                        usage: rejected.asrUsage,
+                        fallbackDurationSeconds: chunk.durationSeconds
+                    )
+                    if let billedCost = priced.costUSD, !priced.requiresManualReconciliation {
+                        let rec = usage(
+                            usageProject,
+                            engine: "openai_whisper",
+                            model: modelId,
+                            cost: billedCost,
+                            input: priced.inputTokens,
+                            output: priced.outputTokens
+                        ) ?? UsageRecord(
+                            projectId: nil,
+                            projectTitle: videoTitle.isEmpty ? "OpenAI Audio" : videoTitle,
+                            provider: "openai_whisper",
+                            modelId: modelId,
+                            inputTokens: priced.inputTokens,
+                            outputTokens: priced.outputTokens,
+                            costUSD: billedCost
+                        )
+                        try? store?.settleBudgetReservation(reservationId, usage: rec)
+                        transport.onSettled?(billedCost)
+                    } else {
+                        transport.onPending?()
+                        store?.markBudgetReservationUnknown(
+                            reservationId,
+                            detail: "OpenAI 音频未知计价模型 (\(modelId)) 异常回复：audio_in=\(rejected.asrUsage.audioInputTokens), text_in=\(rejected.asrUsage.textInputTokens), in=\(priced.inputTokens), out=\(priced.outputTokens)"
+                        )
+                    }
+                } else {
+                    transport.onPending?()
+                    store?.markBudgetReservationUnknown(
+                        reservationId,
+                        detail: "OpenAI 音频 HTTP 200 异常回复缺少用量明细：\(rejected.reason.localizedDescription)"
+                    )
+                }
+                throw rejected.reason
+            } catch {
+                transport.accountForFailure(error, reservation: reservationId, store: store)
+                throw (error as? UnsentRequest)?.underlying ?? error
+            }
             if negotiatedProfileHint == nil {
                 negotiatedProfileHint = winningProfileIdx
             }
@@ -853,6 +1314,7 @@ public enum TranscriptionService {
                     finalChunkCues = aligned.cues
                 }
             } else if finalChunkCues.isEmpty,
+                      timeRangeMs == nil,
                       canUseLocalMetalAnchors,
                       let cli = localCLI,
                       let modelURL = localModelURL {
@@ -882,15 +1344,37 @@ public enum TranscriptionService {
                 }
             }
 
-            let ratePerMin = modelId.lowercased().contains("mini") ? 0.003 : 0.006
-            let chunkCost = (chunk.durationSeconds / 60.0) * ratePerMin
+            let priced = computeOpenAIASRCost(
+                modelId: modelId,
+                usage: parsed.asrUsage,
+                fallbackDurationSeconds: chunk.durationSeconds
+            )
+            let chunkCost = priced.costUSD ?? 0
             finalChunkWords = ForcedAligner.boundedWords(finalChunkWords, durationMs: chunkDurMs)
             finalChunkCues = boundedCues(finalChunkCues, durationMs: chunkDurMs)
-            try store?.saveASRCheckpoint(
-                hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues,
-                words: finalChunkWords, costUSD: chunkCost,
-                usage: usage(usageProject, engine: "openai_whisper", model: modelId, cost: chunkCost)
-            )
+            if priced.requiresManualReconciliation {
+                transport.onPending?()
+                store?.markBudgetReservationUnknown(
+                    reservationId,
+                    detail: "OpenAI 音频未知计价或缺少用量回执 (\(modelId))：audio_in=\(parsed.asrUsage.audioInputTokens), text_in=\(parsed.asrUsage.textInputTokens), in=\(priced.inputTokens), out=\(priced.outputTokens)"
+                )
+                try store?.saveASRCache(hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues, words: finalChunkWords, costUSD: 0)
+            } else {
+                try store?.saveASRCheckpoint(
+                    hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues,
+                    words: finalChunkWords, costUSD: chunkCost,
+                    usage: usage(
+                        usageProject,
+                        engine: "openai_whisper",
+                        model: modelId,
+                        cost: chunkCost,
+                        input: priced.inputTokens,
+                        output: priced.outputTokens
+                    ),
+                    reservationId: reservationId
+                )
+                transport.onSettled?(chunkCost)
+            }
 
             let shiftedWords = shiftWords(finalChunkWords, byOffsetMs: chunk.offsetMs)
             allWords.append(contentsOf: shiftedWords)
@@ -901,6 +1385,9 @@ public enum TranscriptionService {
 
         // Strict single-line + overlap sanitization across the entire timeline
         var mergedCues = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
+        if timeRangeMs != nil {
+            mergedCues = TimelineGapDetector.filterNonSpeechHallucinations(mergedCues)
+        }
         mergedCues = SegmentationAndQC.fixOverlaps(mergedCues, minGapMs: 40)
 
         let alignmentLabel: String = {
@@ -964,7 +1451,7 @@ public enum TranscriptionService {
         usageProject: BilineProject?,
         reviewIntro: IntroReviewer?,
         keyStore: APIKeyStore,
-        transport: HTTPTransport,
+        transport: CheckedAudioTransport,
         onProgress: (@Sendable (Double, String) -> Void)?
     ) async -> TranscriptionResult {
         guard reviewIntro != nil, !Task.isCancelled, !energyBins.isEmpty, let gap = ForcedAligner.detectOpeningSpeechGap(
@@ -1020,6 +1507,10 @@ public enum TranscriptionService {
                     switch err {
                     case .rateLimited, .missingAPIKey, .budgetExceeded:
                         return true
+                    case .cacheInvalidatedRequiresApproval,
+                         .pendingReceiptRequiresReconciliation,
+                         .duplicateRequestInFlight:
+                        return false
                     case .httpFailure(let code, _, _):
                         return code == 400 || code == 401 || code == 403 || code == 404 || code == 429
                     case .malformedJSON:
@@ -1066,24 +1557,87 @@ public enum TranscriptionService {
                         updated.cacheHitChunks += 1
                     } else {
                         guard let openAIKey = keyStore.loadKey(for: .openAI), !openAIKey.isEmpty else { return updated }
-                        try store?.checkBudget(settings.monthlyBudgetLimitUSD)
-                        let parsed = try await callOpenAIWhisperChunk(
-                            audioData: audioData,
-                            filename: slice.url.lastPathComponent,
-                            mimeType: slice.mimeType,
+                        let estIntroCost = estimateOpenAIASRHoldUSD(
                             modelId: rescueModel,
-                            apiKey: openAIKey,
-                            baseURL: settings.openAIBaseURL,
-                            language: "auto",
-                            promptHint: rescuePrompt,
-                            keywords: [],
-                            chunkDurationSec: slice.durationSeconds,
-                            chunkIndex: 0,
-                            totalChunks: 1,
-                            transport: transport
+                            durationSeconds: slice.durationSeconds,
+                            promptText: rescuePrompt
                         )
-                        let ratePerMin = rescueModel.lowercased().contains("mini") ? 0.003 : 0.006
-                        let cost = (slice.durationSeconds / 60.0) * ratePerMin
+                        let introResId = try store?.reserveBudget(
+                            limitUSD: settings.monthlyBudgetLimitUSD,
+                            amountUSD: estIntroCost,
+                            projectId: usageProject?.id,
+                            provider: "openai_whisper",
+                            modelId: rescueModel,
+                            scopeKey: hash
+                        )
+                        let parsed: OpenAIChunkParseResult
+                        do {
+                            parsed = try await callOpenAIWhisperChunk(
+                                audioData: audioData,
+                                filename: slice.url.lastPathComponent,
+                                mimeType: slice.mimeType,
+                                modelId: rescueModel,
+                                apiKey: openAIKey,
+                                baseURL: settings.openAIBaseURL,
+                                language: "auto",
+                                promptHint: rescuePrompt,
+                                keywords: [],
+                                chunkDurationSec: slice.durationSeconds,
+                                chunkIndex: 0,
+                                totalChunks: 1,
+                                transport: transport
+                            )
+                        } catch let rejected as RejectedOpenAIASRPayload {
+                            if rejected.asrUsage.hasBillableReport {
+                                let priced = computeOpenAIASRCost(
+                                    modelId: rescueModel,
+                                    usage: rejected.asrUsage,
+                                    fallbackDurationSeconds: slice.durationSeconds
+                                )
+                                if let billedCost = priced.costUSD, !priced.requiresManualReconciliation {
+                                    let rec = usage(
+                                        usageProject,
+                                        engine: "openai_whisper",
+                                        model: rescueModel,
+                                        cost: billedCost,
+                                        input: priced.inputTokens,
+                                        output: priced.outputTokens
+                                    ) ?? UsageRecord(
+                                        projectId: nil,
+                                        projectTitle: "OpenAI Intro Rescue",
+                                        provider: "openai_whisper",
+                                        modelId: rescueModel,
+                                        inputTokens: priced.inputTokens,
+                                        outputTokens: priced.outputTokens,
+                                        costUSD: billedCost
+                                    )
+                                    try? store?.settleBudgetReservation(introResId, usage: rec)
+                                    transport.onSettled?(billedCost)
+                                } else {
+                                    transport.onPending?()
+                                    store?.markBudgetReservationUnknown(
+                                        introResId,
+                                        detail: "OpenAI 片头音频未知计价模型 (\(rescueModel))：in=\(priced.inputTokens), out=\(priced.outputTokens)"
+                                    )
+                                }
+                            } else {
+                                transport.onPending?()
+                                store?.markBudgetReservationUnknown(
+                                    introResId,
+                                    detail: "OpenAI 片头音频 HTTP 200 异常回复缺少用量回执"
+                                )
+                            }
+                            throw rejected.reason
+                        } catch {
+                            transport.accountForFailure(error, reservation: introResId, store: store)
+                            throw (error as? UnsentRequest)?.underlying ?? error
+                        }
+                        let introPriced = computeOpenAIASRCost(
+                            modelId: rescueModel,
+                            usage: parsed.asrUsage,
+                            fallbackDurationSeconds: slice.durationSeconds
+                        )
+                        let cost = introPriced.costUSD ?? 0
                         updated.actualCostUSD += cost
                         updated.apiCalledChunks += 1
 
@@ -1127,11 +1681,28 @@ public enum TranscriptionService {
                                 rescuedCues = aligned.cues
                             }
                         }
-                        try store?.saveASRCheckpoint(
-                            hash: hash, engine: "openai_whisper", modelId: rescueModel, cues: rescuedCues,
-                            words: parsed.words, costUSD: cost,
-                            usage: usage(usageProject, engine: "openai_whisper", model: rescueModel, cost: cost)
-                        )
+                        if introPriced.requiresManualReconciliation {
+                            transport.onPending?()
+                            store?.markBudgetReservationUnknown(
+                                introResId,
+                                detail: "OpenAI 片头音频未知计价或缺少用量回执 (\(rescueModel))：in=\(introPriced.inputTokens), out=\(introPriced.outputTokens)"
+                            )
+                        } else {
+                            try store?.saveASRCheckpoint(
+                                hash: hash, engine: "openai_whisper", modelId: rescueModel, cues: rescuedCues,
+                                words: parsed.words, costUSD: cost,
+                                usage: usage(
+                                    usageProject,
+                                    engine: "openai_whisper",
+                                    model: rescueModel,
+                                    cost: cost,
+                                    input: introPriced.inputTokens,
+                                    output: introPriced.outputTokens
+                                ),
+                                reservationId: introResId
+                            )
+                            transport.onSettled?(cost)
+                        }
                     }
                     if !rescuedCues.isEmpty, updated.warningMessage != nil {
                         updated.warningMessage = "Google Gemini 额度受限未完成，已改用 OpenAI 增强人声补听片头。"
@@ -1549,14 +2120,19 @@ public enum TranscriptionService {
     }
 
     /// Parses OpenAI `verbose_json`, `diarized_json`, or plain `json` responses without fabricating fake linear timestamps.
+    /// Extracts server-reported `usage.seconds` first so HTTP 200 billed responses are never lost from the usage ledger on malformed text.
     public static func parseOpenAITranscriptionPayload(_ data: Data, chunkDurationSec: Double = 60, chunkIndex: Int = 0) throws -> OpenAIChunkParseResult {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "OpenAI 音频返回 JSON 解析失败")
         }
+        let asrUsage = parseOpenAIASRUsage(from: root)
+        let billedSeconds: Double? = (asrUsage.unit == .duration) ? asrUsage.seconds : nil
+
         guard chunkDurationSec.isFinite, chunkDurationSec > 0,
               chunkDurationSec < Double(Int.max / 2) / 1_000,
               root["text"] is String || root["words"] is [[String: Any]] || root["segments"] is [[String: Any]] else {
-            throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "缺少有效的转写正文或时长")
+            let err = TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "缺少有效的转写正文或时长")
+            throw RejectedOpenAIASRPayload(reason: err, asrUsage: asrUsage)
         }
         let durationMs = max(1, Int((chunkDurationSec * 1000).rounded()))
         func times(_ obj: [String: Any], fallback: Int, minimum: Int) -> (Int, Int)? {
@@ -1591,7 +2167,9 @@ public enum TranscriptionService {
             words: ForcedAligner.boundedWords(restoredWords, durationMs: durationMs),
             fallbackCues: boundedCues(fallbackCues, durationMs: durationMs),
             plainText: (plainText?.isEmpty == false) ? plainText : nil,
-            hadNativeTimestamps: hasNative
+            hadNativeTimestamps: hasNative,
+            billedDurationSeconds: billedSeconds,
+            asrUsage: asrUsage
         )
     }
 
@@ -1678,6 +2256,21 @@ public enum TranscriptionService {
             result.append(words[wi])
             wi += 1
         }
+        // Preserve terminal punctuation (e.g. `?` in unspaced Japanese `"この艶、見える?"`) when `words` are sub-word tokens
+        if !result.isEmpty,
+           let lastSegChar = segmentTexts.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines).last,
+           "?！？!。.".contains(lastSegChar),
+           let lastWordChar = result[result.count - 1].word.last,
+           !"?！？!。.".contains(lastWordChar) {
+            func cjkAlphaNorm(_ s: String) -> String {
+                s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0.value > 0x2E80 }.map(String.init).joined()
+            }
+            let segNorm = cjkAlphaNorm(segmentTexts.joined())
+            let wordNorm = cjkAlphaNorm(result.map(\.word).joined())
+            if !wordNorm.isEmpty && (segNorm == wordNorm || segNorm.hasSuffix(wordNorm)) {
+                result[result.count - 1].word.append(lastSegChar)
+            }
+        }
         return result
     }
 
@@ -1698,18 +2291,29 @@ public enum TranscriptionService {
         guard mediaDuration.isFinite, mediaDuration > 0 else {
             throw NSError(domain: "Biline.ASR", code: 51, userInfo: [NSLocalizedDescriptionKey: "无法读取音视频时长。"])
         }
-        if let requested = timeRangeMs, requested.startMs < 0 || requested.endMs <= requested.startMs ||
-            Double(requested.startMs) / 1000 >= mediaDuration {
-            throw NSError(domain: "Biline.ASR", code: 52, userInfo: [NSLocalizedDescriptionKey: "补转区间超出视频时长。"])
-        }
-        let rangeStart = max(0.0, min(mediaDuration, Double(timeRangeMs?.startMs ?? 0) / 1000.0))
-        let rangeEnd: Double = {
-            if let r = timeRangeMs, r.endMs > r.startMs {
-                return min(mediaDuration, Double(r.endMs) / 1000.0)
+        let mediaDurationMs = max(1, Int((mediaDuration * 1000.0).rounded()))
+        if let requested = timeRangeMs {
+            if requested.startMs < 0
+                || requested.endMs <= requested.startMs
+                || (requested.endMs - requested.startMs) < 200
+                || requested.startMs >= mediaDurationMs - 50 {
+                throw NSError(domain: "Biline.ASR", code: 52, userInfo: [NSLocalizedDescriptionKey: "补转区间无效、过短（需 ≥200ms）或超出音视频实际时长。"])
             }
-            return mediaDuration
+        }
+        let startMsClamped = max(0, min(mediaDurationMs, timeRangeMs?.startMs ?? 0))
+        let endMsClamped: Int = {
+            if let r = timeRangeMs, r.endMs > r.startMs {
+                return min(mediaDurationMs, r.endMs)
+            }
+            return mediaDurationMs
         }()
-        let effectiveDuration = rangeEnd - rangeStart
+        let effectiveDurationMs = endMsClamped - startMsClamped
+        if timeRangeMs != nil && effectiveDurationMs < 200 {
+            throw NSError(domain: "Biline.ASR", code: 52, userInfo: [NSLocalizedDescriptionKey: "有效补转区间不足 200ms，已停止发送。"])
+        }
+        let rangeStart = Double(startMsClamped) / 1000.0
+        let rangeEnd = Double(endMsClamped) / 1000.0
+        let effectiveDuration = Double(effectiveDurationMs) / 1000.0
         let step = max(30.0, chunkSeconds)
 
         let plannedRangesSec: [(start: Double, len: Double)] = {
@@ -1737,13 +2341,16 @@ public enum TranscriptionService {
         guard !plannedRangesSec.isEmpty else {
             throw NSError(domain: "Biline.ASR", code: 53, userInfo: [NSLocalizedDescriptionKey: "没有可用的分块区间。"])
         }
+        let isShortLosslessSubWindow = (timeRangeMs != nil && (timeRangeMs?.startMs ?? 0) > 0 && !voiceIsolateFilter && effectiveDuration <= 25.0)
         if let ffmpeg = ShellRunner.locateBinary("ffmpeg") {
             var slices: [AudioChunkSlice] = []
             let isoTag = voiceIsolateFilter ? "_iso" : ""
             for (idx, item) in plannedRangesSec.enumerated() {
                 try Task.checkCancellation()
                 let startTag = Int((item.start * 1000.0).rounded())
-                let outMP3 = outputDir.appendingPathComponent(String(format: "asr_chunk_%d_%04d%@.mp3", startTag, idx, isoTag))
+                let ext = isShortLosslessSubWindow ? "wav" : "mp3"
+                let mime = isShortLosslessSubWindow ? "audio/wav" : "audio/mp3"
+                let outAudio = outputDir.appendingPathComponent(String(format: "asr_chunk_%d_%04d%@.%@", startTag, idx, isoTag, ext))
                 var args: [String] = [
                     "-y",
                     "-ss", String(format: "%.3f", item.start),
@@ -1752,21 +2359,26 @@ public enum TranscriptionService {
                     "-vn", "-ac", "1", "-ar", "16000",
                 ]
                 if voiceIsolateFilter {
-                    // Band-pass human voice & normalize dynamic range to lift quiet anime/movie lines above loud BGM
+                    // Opening BGM rescue only: band-pass human voice & normalize dynamic range
                     args += ["-af", "highpass=f=120,lowpass=f=7500,dynaudnorm=f=150:g=15"]
                 }
-                args += ["-b:a", "48k", outMP3.path]
+                if isShortLosslessSubWindow {
+                    // Uncompressed 16kHz PCM WAV (~32 KB/s): zero MP3 encoder priming delay, zero consonant smearing on short multilingual inserts!
+                    args += ["-c:a", "pcm_s16le", outAudio.path]
+                } else {
+                    args += ["-b:a", "64k", outAudio.path]
+                }
                 let res = try await ShellRunner.run(
                     executable: ffmpeg,
                     arguments: args,
                     timeoutSeconds: 120
                 )
-                if res.exitCode == 0 && FileManager.default.fileExists(atPath: outMP3.path) {
+                if res.exitCode == 0 && FileManager.default.fileExists(atPath: outAudio.path) {
                     slices.append(AudioChunkSlice(
-                        url: outMP3,
+                        url: outAudio,
                         offsetMs: startTag,
                         durationSeconds: item.len,
-                        mimeType: "audio/mp3"
+                        mimeType: mime
                     ))
                 } else {
                     throw NSError(domain: "Biline.ASR", code: 50, userInfo: [
@@ -1794,7 +2406,8 @@ public enum TranscriptionService {
         let wavSlices = try sliceWAVIntoChunks(wavURL: fullWav, chunkSeconds: step, outputDir: outputDir)
         let baseOffsetMs = Int((rangeStart * 1000.0).rounded())
         let mapped = wavSlices.enumerated().map { _, item in
-            let remaining = max(0.5, effectiveDuration - Double(item.offsetMs) / 1000.0)
+            let minFloor = timeRangeMs != nil ? 0.20 : 0.5
+            let remaining = max(minFloor, effectiveDuration - Double(item.offsetMs) / 1000.0)
             return AudioChunkSlice(url: item.url, offsetMs: baseOffsetMs + item.offsetMs, durationSeconds: min(step, remaining), mimeType: "audio/wav")
         }
         return (mapped, effectiveDuration)
@@ -1807,30 +2420,20 @@ public enum TranscriptionService {
         totalChunks: Int,
         providerLabel: String
     ) async throws -> HTTPResponseData {
-        let retryDelaysNs: [UInt64] = [2_000_000_000, 4_000_000_000]
-        var attempt = 0
-        while true {
-            try Task.checkCancellation()
-            let resp = try await transport.send(req)
-            if resp.statusCode == 429 {
-                throw TranslationError.rateLimited(
-                    chunkIndex: chunkIndex,
-                    totalChunks: totalChunks,
-                    detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: providerLabel)
-                )
-            }
-            if (200..<300).contains(resp.statusCode) {
-                return resp
-            }
-            if (resp.statusCode == 500 || resp.statusCode == 502 || resp.statusCode == 503 || resp.statusCode == 504 || resp.statusCode == 529),
-               attempt < retryDelaysNs.count {
-                try await Task.sleep(nanoseconds: retryDelaysNs[attempt])
-                attempt += 1
-                continue
-            }
-            let errText = LogRedactor.redact(String(decoding: resp.body.prefix(260), as: UTF8.self))
-            throw TranslationError.httpFailure(statusCode: resp.statusCode, chunkIndex: chunkIndex, detail: errText)
+        if Task.isCancelled { throw UnsentRequest(underlying: CancellationError()) }
+        let resp = try await transport.send(req)
+        if resp.statusCode == 429 {
+            throw TranslationError.rateLimited(
+                chunkIndex: chunkIndex,
+                totalChunks: totalChunks,
+                detail: TranslationError.describeHTTP429Body(resp.body, providerLabel: providerLabel)
+            )
         }
+        if (200..<300).contains(resp.statusCode) {
+            return resp
+        }
+        let errText = LogRedactor.redact(String(decoding: resp.body.prefix(260), as: UTF8.self))
+        throw TranslationError.httpFailure(statusCode: resp.statusCode, chunkIndex: chunkIndex, detail: errText)
     }
 
     private static func chunkFingerprint(
@@ -1981,10 +2584,12 @@ public enum TranscriptionService {
         glossary: [GlossaryEntry],
         language: String = "auto",
         modelId: String = "whisper-1",
-        isOpeningChunk: Bool = false
+        isOpeningChunk: Bool = false,
+        isMultilingualGapRescue: Bool = false
     ) -> String {
         let shortLang = String(language.prefix(2)).lowercased()
         let isGPTTranscribe = modelId.lowercased().contains("gpt-")
+        let avoidPrimaryLanguageBias = isOpeningChunk || isMultilingualGapRescue
 
         // Explicit Chinese transcription (e.g. 中文直出 / Douyin / Mandarin):
         // ALWAYS include Simplified Chinese instruction + video title + prioritized glossary terms on ALL chunks including Chunk #0!
@@ -2019,13 +2624,13 @@ public enum TranscriptionService {
 
         if isGPTTranscribe {
             // gpt-transcribe / gpt-4o-transcribe treat `prompt` as an explicit transcription instruction rather than Whisper token continuation.
-            if isOpeningChunk && (language.isEmpty || language == "auto" || ["ja", "ko"].contains(shortLang)) {
-                return "Transcribe every spoken line verbatim in its original spoken language (such as Japanese, English, Chinese, or Korean), even quiet voices over music or sound effects. Never skip or translate non-English speech."
+            if avoidPrimaryLanguageBias && (language.isEmpty || language == "auto" || ["ja", "ko"].contains(shortLang)) {
+                return "Transcribe every spoken line verbatim in its original spoken language (such as Japanese, Korean, English, or Chinese), even quiet voices over music or sound effects. Never skip or translate non-English speech."
             }
             var parts: [String] = [
                 "Transcribe all spoken speech verbatim in its original spoken language without skipping mixed-language quotes."
             ]
-            if !videoTitle.isEmpty && !isOpeningChunk {
+            if !videoTitle.isEmpty && !avoidPrimaryLanguageBias {
                 parts.append("Title: \(videoTitle).")
             }
             let terms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: language, limit: 28)
@@ -2035,12 +2640,12 @@ public enum TranscriptionService {
             return String(parts.joined(separator: " ").prefix(640))
         }
 
-        // Classic Whisper (`whisper-1` / `whisper-cli`): never inject English prompt bias on Japanese/Korean or auto-detected opening hooks
+        // Classic Whisper (`whisper-1` / `whisper-cli`): never inject English prompt bias on Japanese/Korean or auto-detected opening/gap hooks
         if ["ja", "ko"].contains(shortLang) {
             return ""
         }
         if language.isEmpty || language == "auto" {
-            if isOpeningChunk {
+            if avoidPrimaryLanguageBias {
                 return ""
             }
             let terms = prioritizedGlossaryTerms(for: videoTitle, glossary: glossary, language: language, limit: 25)
@@ -2058,15 +2663,51 @@ public enum TranscriptionService {
         return String(joined.prefix(640))
     }
 
-    /// Only replace the chosen half-open interval. Never retime adjacent manually edited cues.
+    /// Only replace the chosen half-open interval. Never retime adjacent manually edited cues outside the rescue scope.
+    /// When `mutableDraftCueIds` is provided (cues previously produced by an incomplete parent rescue), bleeding edges of
+    /// adjacent draft rescue cues are trimmed cleanly so targeted sub-window rescues keep exact millisecond bounds.
     public static func replacingCues(
-        existing: [SubtitleCue], incoming: [SubtitleCue], range: (startMs: Int, endMs: Int), wholeFile: Bool
+        existing: [SubtitleCue],
+        incoming: [SubtitleCue],
+        range: (startMs: Int, endMs: Int),
+        wholeFile: Bool,
+        mutableDraftCueIds: Set<UUID> = []
     ) throws -> (cues: [SubtitleCue], inserted: [SubtitleCue]) {
         var low = range.startMs
         var high = range.endMs
         var preserved: [SubtitleCue] = []
+        var immutableCues: [SubtitleCue] = []
         if !wholeFile {
             for cue in existing {
+                // Human-confirmed or locked cues are strictly immutable across all sub-window / gap rescue splices (`P0-B`)!
+                if cue.isLocked || cue.effectiveReviewState == .humanConfirmed {
+                    preserved.append(cue)
+                    immutableCues.append(cue)
+                    continue
+                }
+                if mutableDraftCueIds.contains(cue.id) {
+                    let overlapStart = max(range.startMs, cue.startMs)
+                    let overlapEnd = min(range.endMs, cue.endMs)
+                    let overlap = max(0, overlapEnd - overlapStart)
+                    let dur = max(1, cue.durationMs)
+                    let mid = cue.startMs + dur / 2
+                    // Replace draft cue if its midpoint falls in sub-window or >= 45% of it is covered
+                    if (mid >= range.startMs && mid < range.endMs) || Double(overlap) / Double(dur) >= 0.45 {
+                        continue
+                    }
+                    // Otherwise trim slight boundary bleed on the sibling draft cue without squeezing `low`/`high`
+                    var trimmed = cue
+                    if trimmed.startMs < range.startMs && trimmed.endMs > range.startMs {
+                        trimmed.endMs = max(trimmed.startMs + 80, range.startMs - 40)
+                    } else if trimmed.startMs < range.endMs && trimmed.endMs > range.endMs {
+                        trimmed.startMs = min(trimmed.endMs - 80, range.endMs + 40)
+                    }
+                    if trimmed.endMs > trimmed.startMs + 60 {
+                        preserved.append(trimmed)
+                    }
+                    continue
+                }
+
                 let mid = cue.startMs + (cue.endMs - cue.startMs) / 2
                 if mid < range.startMs {
                     low = max(low, cue.endMs)
@@ -2077,15 +2718,47 @@ public enum TranscriptionService {
                 }
             }
         }
+        func normKey(_ s: String) -> String {
+            s.lowercased().unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) || $0.value > 0x2E80 }.map(String.init).joined()
+        }
+        let preservedWithNorms: [(cue: SubtitleCue, norm: String)] = preserved.compactMap { p in
+            let n = normKey(p.sourceText)
+            return n.count >= 6 ? (p, n) : nil
+        }
+
         let inserted = incoming.compactMap { cue -> SubtitleCue? in
             var c = cue
             c.startMs = max(low, c.startMs)
             c.endMs = min(high, c.endMs)
-            guard c.startMs < c.endMs, !c.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            // Carve around any immutable (locked / humanConfirmed) cues inside the sub-window so we never overwrite or overlap them
+            for imm in immutableCues {
+                let blockLo = imm.startMs - 40
+                let blockHi = imm.endMs + 40
+                if c.startMs < blockHi && c.endMs > blockLo {
+                    let leftRoom = blockLo - c.startMs
+                    let rightRoom = c.endMs - blockHi
+                    if leftRoom >= rightRoom && leftRoom >= 160 {
+                        c.endMs = blockLo
+                    } else if rightRoom >= 160 {
+                        c.startMs = blockHi
+                    } else {
+                        return nil
+                    }
+                }
+            }
+            let cleanSrc = c.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard c.startMs < c.endMs, !cleanSrc.isEmpty else { return nil }
+            let nk = normKey(cleanSrc)
+            // Only deduplicate against preserved cues that sit immediately adjacent to or overlap THIS incoming cue (±450ms),
+            // never deleting legitimate repeated phrases seconds apart (`P1-02`)!
+            if nk.count >= 6,
+               preservedWithNorms.contains(where: { $0.norm == nk && $0.cue.endMs >= c.startMs - 450 && $0.cue.startMs <= c.endMs + 450 }) {
+                return nil
+            }
             c.words = c.words.compactMap { word in
                 var w = word
-                w.startMs = max(low, w.startMs)
-                w.endMs = min(high, w.endMs)
+                w.startMs = max(c.startMs, word.startMs)
+                w.endMs = min(c.endMs, word.endMs)
                 return w.endMs > w.startMs ? w : nil
             }
             return c
@@ -2186,7 +2859,7 @@ public enum TranscriptionService {
         let rangeStart = max(0.0, Double(timeRangeMs?.startMs ?? 0) / 1000.0)
         let rangeDur: Double? = {
             if let r = timeRangeMs, r.endMs > r.startMs {
-                return max(0.5, min(mediaDuration - rangeStart, Double(r.endMs - r.startMs) / 1000.0))
+                return max(0.20, min(mediaDuration - rangeStart, Double(r.endMs - r.startMs) / 1000.0))
             }
             return nil
         }()
@@ -2227,6 +2900,7 @@ public enum TranscriptionService {
             AVLinearPCMIsNonInterleaved: false,
         ]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+        output.alwaysCopiesSampleData = true
         reader.add(output)
         guard reader.startReading() else {
             throw reader.error ?? NSError(domain: "Biline.ASR", code: 21, userInfo: [NSLocalizedDescriptionKey: "音频轨道读取失败"])
@@ -2237,15 +2911,14 @@ public enum TranscriptionService {
         while let sampleBuffer = output.copyNextSampleBuffer() {
             if Task.isCancelled { reader.cancelReading(); throw CancellationError() }
             guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-            var length = 0
-            var ptr: UnsafeMutablePointer<Int8>?
-            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
-                  let ptr, length > 0 else { continue }
-            let frameCount = AVAudioFrameCount(length / 2)
+            let totalBytes = CMBlockBufferGetDataLength(block)
+            let validBytes = totalBytes - (totalBytes % 2)
+            guard validBytes >= 2 else { continue }
+            let frameCount = AVAudioFrameCount(validBytes / 2)
             guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { continue }
             pcm.frameLength = frameCount
-            if let dst = pcm.int16ChannelData?[0] {
-                memcpy(dst, ptr, length)
+            if let dst = pcm.int16ChannelData?[0],
+               CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: validBytes, destination: dst) == kCMBlockBufferNoErr {
                 try audioFile.write(from: pcm)
             }
         }

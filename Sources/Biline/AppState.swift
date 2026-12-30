@@ -88,6 +88,18 @@ enum CueFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum CueIssueCategory: String, CaseIterable, Identifiable {
+    case all = "全部"
+    case widthOverflow = "真实越界"
+    case needsReview = "待复审"
+    case tooShort = "短时长"
+    case overlap = "时间重叠"
+    case charLength = "字数提醒"
+    case highCPS = "阅读过快"
+
+    var id: String { rawValue }
+}
+
 enum EditorialScopeMode: String, CaseIterable, Identifiable {
     case translatedOnly = "全部已译句"
     case selectedCues = "当前已选句"
@@ -209,6 +221,13 @@ private final class RemainingSelection: @unchecked Sendable {
         lock.unlock()
         let remaining = Set(ids.dropFirst(offset))
         return cues.indices.filter { remaining.contains(cues[$0].id) }
+    }
+
+    func remainingIDs() -> [UUID] {
+        lock.lock()
+        let offset = completed
+        lock.unlock()
+        return Array(ids.dropFirst(offset))
     }
 }
 
@@ -357,10 +376,57 @@ final class AppState: ObservableObject {
     @Published var trashItems: [BilineTrashItem] = []
     @Published var activeProject: BilineProject?
     @Published var cues: [SubtitleCue] = []
-    @Published var selectedCueId: UUID?
-    @Published var cueFilter: CueFilter = .all
-    @Published var searchText: String = ""
+    @Published var selectedCueId: UUID? {
+        didSet {
+            guard oldValue != selectedCueId else { return }
+            if let editingId = activeEditingCueId, editingId != selectedCueId {
+                commitInlineCueEdit(id: editingId, clearPins: true)
+            } else if activeEditingCueId == nil && !pinnedFilterCueIds.isEmpty {
+                pinnedFilterCueIds.removeAll()
+            }
+        }
+    }
+    @Published var cueFilter: CueFilter = .all {
+        didSet {
+            guard oldValue != cueFilter else { return }
+            commitInlineCueEdit(clearPins: true)
+            pinnedFilterCueIds.removeAll()
+        }
+    }
+    @Published var selectedIssueCategory: CueIssueCategory = .all {
+        didSet {
+            guard oldValue != selectedIssueCategory else { return }
+            commitInlineCueEdit(clearPins: true)
+            pinnedFilterCueIds.removeAll()
+        }
+    }
+    @Published var searchText: String = "" {
+        didSet {
+            guard oldValue != searchText else { return }
+            commitInlineCueEdit(clearPins: true)
+            pinnedFilterCueIds.removeAll()
+        }
+    }
     @Published var qcSummary = QCSummary()
+
+    // P0-3 Stable-ID Inline Editing Pin & Snapshot State
+    @Published var activeEditingCueId: UUID? = nil
+    @Published var pinnedFilterCueIds: Set<UUID> = []
+    private var inlineEditSnapshots: [UUID: SubtitleCue] = [:]
+    private var cancellingInlineCueIds: Set<UUID> = []
+
+    // P0-1 / P0-2 Suspected Speech Gap Detection, Residual Sub-Windows, Audition & Task Safety State
+    @Published var showGapRescueSheet: Bool = false
+    @Published var suspectedGaps: [SuspectedSpeechGap] = []
+    @Published var isScanningGaps: Bool = false
+    @Published var gapAuditionEndMs: Int? = nil
+    private var cancelledJobIds: Set<UUID> = []
+    private var pendingProjectSwitchFence: UUID? = nil
+    private var cachedAcousticProfile: (videoPath: String, bins: [AcousticGapBin], durationMs: Int)? = nil
+
+    // P0-2 Smart Fragment Merge State
+    @Published var showSmartMergeSheet: Bool = false
+    @Published var smartMergeProposals: [SmartMergeProposal] = []
 
     @Published var glossaryPacks: [GlossaryPack] = [GlossaryPack.defaultPack]
     @Published var selectedGlossaryPackIdInEditor: String = GlossaryPack.defaultPack.id
@@ -586,7 +652,7 @@ final class AppState: ObservableObject {
         #endif
     }
 
-    func startBatchPipelineRun(on batchStore: BatchPipelineStore? = nil) {
+    func startBatchPipelineRun(on batchStore: BatchPipelineStore? = nil, approval: BatchPipelineStore.BatchApproval? = nil) {
         let targetBatch = batchStore ?? .shared
         let storeRef = self.store
         let keyStoreRef = self.keyStore
@@ -631,6 +697,7 @@ final class AppState: ObservableObject {
             store: storeRef,
             keyStore: keyStoreRef,
             transport: transportRef,
+            approval: approval,
             workRootResolver: workResolver,
             bilineTrashDir: trashRootSnap,
             onOriginalVideoTrashed: { [weak self] title, originalPath, trashedPath, bytes in
@@ -654,7 +721,7 @@ final class AppState: ObservableObject {
     }
 
     private var waveformTask: Task<Void, Never>?
-    private var cueRevision: Double?
+    private(set) var cueRevision: Double?
     private var lastStoredProject: BilineProject?
     private var lastStoredCues: [SubtitleCue] = []
     @Published private(set) var saveProblem: DraftProblem?
@@ -708,6 +775,9 @@ final class AppState: ObservableObject {
     }
 
     private var activeJobId: UUID?
+    private(set) var burnEncoder: BurnEncodingSession?
+    private var queuedBurn: (owner: UUID, start: @MainActor () -> Void)?
+    private var scheduledBurn: UUID?
     private static var runningProjects = Set<UUID>()
     weak var workspaceHost: NSView?
 
@@ -750,6 +820,16 @@ final class AppState: ObservableObject {
         qcSummary = QCSummary()
         selectedCueId = nil
         selectedCueIds.removeAll()
+        activeEditingCueId = nil
+        pinnedFilterCueIds.removeAll()
+        inlineEditSnapshots.removeAll()
+        suspectedGaps = []
+        smartMergeProposals = []
+        cachedAcousticProfile = nil
+        gapAuditionEndMs = nil
+        showGapRescueSheet = false
+        showSmartMergeSheet = false
+        selectedIssueCategory = .all
         liveTask = nil
         lastResumeAction = nil
         pendingCostGate = nil
@@ -812,6 +892,9 @@ final class AppState: ObservableObject {
         player.volume = volume
         player.isMuted = isMuted
         Self.applyAppearance(settings.appearanceMode)
+        studioFocus.onEscapeExit = { [weak self] in
+            self?.cancelActiveInlineCueEdit()
+        }
 
         loadInitialData(preferredProjectId: initialProjectId)
         setupPlayerObserver()
@@ -823,6 +906,13 @@ final class AppState: ObservableObject {
                 case "translate", "polish":
                     self.studioTranslationInitialMode = (previewSheet == "polish") ? .polishExisting : .translateAndPolish
                     self.showTranslateSheet = true
+                case "delta":
+                    self.studioTranslationInitialMode = .pendingDeltaReview
+                    self.showTranslateSheet = true
+                case "gaps":
+                    self.openGapRescueSheet()
+                case "merge":
+                    self.openSmartMergeSheet()
                 case "transcribe":
                     self.showTranscribeSheet = true
                 case "export":
@@ -880,9 +970,12 @@ final class AppState: ObservableObject {
                 }
                 me.resetClosedProject()
                 if let next = me.projects.first { me.openProject(next) }
-            } else if let activeId = me.activeProject?.id, !me.isBusy,
-                      me.cueRevision != me.store.cueRevision(for: activeId) {
-                me.saveProblem = .newer
+            } else if let activeId = me.activeProject?.id, !me.isBusy {
+                let changedBinding = me.lastStoredProject?.id == activeId
+                    && me.projects.first(where: { $0.id == activeId })?.videoPath != me.lastStoredProject?.videoPath
+                if changedBinding || me.cueRevision != me.store.cueRevision(for: activeId) {
+                    me.saveProblem = .newer
+                }
             }
         }
         add(.bilineGlossaryChanged) { me in
@@ -1267,12 +1360,33 @@ final class AppState: ObservableObject {
     @discardableResult
     func openProject(_ project: BilineProject) -> Bool {
         guard !isBusy else { showToast("当前任务未完成，请用新窗口打开其他工程。"); return false }
+        let previousProject = activeProject
+        commitInlineCueEdit(clearPins: true)
         finishStyleAdjustment()
         guard saveProblem == nil || !hasUnsavedDraft else {
             showToast("请先另存本窗草稿，或确认重载。")
             return false
         }
-        return loadLatestProject(id: project.id)
+        if previousProject?.id != project.id {
+            // Cancel any queued Task that was scheduled on the outgoing project before entering `beginJob` (`P0-A`)!
+            runningTaskHandle?.cancel()
+            runningTaskHandle = nil
+        }
+        let ok = loadLatestProject(id: project.id)
+        if ok,
+           let prev = previousProject,
+           prev.id != project.id,
+           !Self.isBuiltInWelcomeSample(prev) {
+            // Fence against unapproved queued MainActor tasks that were scheduled on a real project before this synchronous switch!
+            let fence = UUID()
+            pendingProjectSwitchFence = fence
+            Task { @MainActor [weak self] in
+                if self?.pendingProjectSwitchFence == fence {
+                    self?.pendingProjectSwitchFence = nil
+                }
+            }
+        }
+        return ok
     }
 
     @discardableResult
@@ -1291,6 +1405,13 @@ final class AppState: ObservableObject {
         pendingCostGate = nil
         waveform = nil
         currentTimeMs = 0
+        gapAuditionEndMs = nil
+        activeEditingCueId = nil
+        pinnedFilterCueIds.removeAll()
+        inlineEditSnapshots.removeAll()
+        suspectedGaps = []
+        smartMergeProposals = []
+        cachedAcousticProfile = nil
         player.pause()
         isPlaying = false
         activeProject = project
@@ -1308,18 +1429,42 @@ final class AppState: ObservableObject {
         showSafeZone = project.customStyle.isVerticalSafeZone || project.height > project.width
         mediaDurationMs = max(1000, Int((project.durationSeconds * 1000.0).rounded()))
 
-        // Surface a calm resumable banner if this project was previously paused/interrupted mid-translation
+        // Surface a calm resumable banner if this project was previously paused/interrupted mid-translation or editorial review
         if !isBusy {
             let doneCount = cues.filter { !$0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
             let remainingCount = cues.count - doneCount
-            let latestTranslateJob = jobs.first(where: { $0.projectId == project.id && $0.kind == "translate" })
+            let latestTranslateJob = jobs.first(where: { $0.projectId == project.id && ($0.kind == "translate" || $0.kind == "editorial") })
+            let checkpoint = project.pendingResumeCheckpoint
+            let approvedIdSet: Set<UUID>? = checkpoint.map { Set($0.remainingCueIds) }
+            let scopedRemainingIndices: [Int] = {
+                if let approved = approvedIdSet {
+                    return cues.indices.filter { idx in
+                        guard approved.contains(cues[idx].id) else { return false }
+                        if checkpoint?.kind == "editorial" {
+                            return checkpoint?.isDeltaReviewScope == true
+                                ? cues[idx].needsTargetedAIReview
+                                : (cues[idx].effectiveReviewState != .humanConfirmed && !cues[idx].isLocked)
+                        }
+                        if checkpoint?.alternateOnly == true || checkpoint?.forceBypassCache == true {
+                            return cues[idx].effectiveReviewState != .humanConfirmed && !cues[idx].isLocked
+                        }
+                        return cues[idx].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            && cues[idx].effectiveReviewState != .humanConfirmed
+                            && !cues[idx].isLocked
+                    }
+                }
+                return untranslatedCueIndices.filter {
+                    cues[$0].effectiveReviewState != .humanConfirmed && !cues[$0].isLocked
+                }
+            }()
             let wasInterrupted: Bool = {
+                if checkpoint != nil && !scopedRemainingIndices.isEmpty { return true }
                 if case .failed = project.plan[.translate] { return true }
                 if latestTranslateJob?.status == .pausedResumable { return true }
                 return false
             }()
-            if wasInterrupted && remainingCount > 0 && !cues.isEmpty {
-                let nextCue = cues.first(where: { $0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+            if wasInterrupted && !scopedRemainingIndices.isEmpty && !cues.isEmpty {
+                let nextCue = scopedRemainingIndices.first.map { cues[$0] }
                 let nextLabel = nextCue.map { "#\($0.index)" } ?? ""
                 let frac = Double(doneCount) / Double(max(1, cues.count))
                 let rawErr: String? = {
@@ -1333,11 +1478,12 @@ final class AppState: ObservableObject {
                     }
                     return err
                 }
+                let isEditorialCheckpoint = checkpoint?.kind == "editorial"
                 liveTask = LiveTaskBanner(
-                    kind: .translate,
+                    kind: isEditorialCheckpoint ? .editorial : .translate,
                     phase: .paused,
-                    title: "上次双语翻译在 \(nextLabel.isEmpty ? "中途" : nextLabel) 暂停 · 已安全保存 \(doneCount)/\(cues.count) 句",
-                    subtitle: "保留已译的 \(doneCount) 句。继续前请核对剩余范围和预估费用。",
+                    title: "上次\(isEditorialCheckpoint ? "智能审校" : "双语翻译")在 \(nextLabel.isEmpty ? "中途" : nextLabel) 暂停 · 待续 \(scopedRemainingIndices.count) 句",
+                    subtitle: "仅对原批准范围内尚未完成的 \(scopedRemainingIndices.count) 句继续请求，人工已确认条目不会覆盖。",
                     errorReason: friendlyErr,
                     progress: max(0.02, frac),
                     completedCount: doneCount,
@@ -1346,16 +1492,72 @@ final class AppState: ObservableObject {
                     latestRangeLabel: nextLabel,
                     canResume: true
                 )
+                let savedCheckpoint = checkpoint
                 lastResumeAction = { [weak self] in
-                    guard let self else { return }
-                    let rem = self.untranslatedCueIndices
-                    guard !rem.isEmpty else { return }
-                    self.requestTranslationWithCostGate(
-                        indices: rem,
-                        forceBypassCache: false,
-                        skipCostGate: false,
-                        title: "从断点继续翻译剩余 \(rem.count) 句"
-                    )
+                    guard let self, self.activeProject?.id == project.id else { return }
+                    let rem: [Int]
+                    if let cp = savedCheckpoint {
+                        let allowed = Set(cp.remainingCueIds)
+                        rem = self.cues.indices.filter { idx in
+                            guard allowed.contains(self.cues[idx].id) else { return false }
+                            if cp.kind == "editorial" {
+                                return cp.isDeltaReviewScope
+                                    ? self.cues[idx].needsTargetedAIReview
+                                    : (self.cues[idx].effectiveReviewState != .humanConfirmed && !self.cues[idx].isLocked)
+                            }
+                            if cp.alternateOnly || cp.forceBypassCache {
+                                return self.cues[idx].effectiveReviewState != .humanConfirmed && !self.cues[idx].isLocked
+                            }
+                            return self.cues[idx].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                && self.cues[idx].effectiveReviewState != .humanConfirmed
+                                && !self.cues[idx].isLocked
+                        }
+                        guard !rem.isEmpty else {
+                            self.showToast("原批准范围内的待处理条目已全部完成或人工确认")
+                            return
+                        }
+                        if cp.kind == "editorial" {
+                            self.requestEditorialPolish(
+                                indices: rem,
+                                providerOverride: cp.provider,
+                                modelOverride: cp.modelId,
+                                styleOverride: cp.editorialStyle,
+                                fixObviousASRTypos: cp.fixObviousASRTypos,
+                                glossaryPackIdOverride: cp.glossaryPackId,
+                                forceBypassCache: cp.forceBypassCache,
+                                skipCostGate: false,
+                                onlyExisting: cp.onlyExisting,
+                                allowSourceResplit: cp.allowSourceResplit,
+                                isDeltaReviewScope: cp.isDeltaReviewScope,
+                                title: "从断点继续智能审校剩余 \(rem.count) 句"
+                            )
+                        } else {
+                            self.requestTranslationWithCostGate(
+                                indices: rem,
+                                providerOverride: cp.provider,
+                                modelOverride: cp.modelId,
+                                glossaryPackIdOverride: cp.glossaryPackId,
+                                alternateOnly: cp.alternateOnly,
+                                forceBypassCache: cp.forceBypassCache,
+                                skipCostGate: false,
+                                allowAutoConfirm: false,
+                                title: "从断点继续翻译剩余 \(rem.count) 句"
+                            )
+                        }
+                    } else {
+                        guard remainingCount > 0 else { return }
+                        rem = self.untranslatedCueIndices.filter {
+                            self.cues[$0].effectiveReviewState != .humanConfirmed && !self.cues[$0].isLocked
+                        }
+                        guard !rem.isEmpty else { return }
+                        self.requestTranslationWithCostGate(
+                            indices: rem,
+                            forceBypassCache: false,
+                            skipCostGate: false,
+                            allowAutoConfirm: false,
+                            title: "从断点继续翻译剩余 \(rem.count) 句"
+                        )
+                    }
                 }
             } else {
                 liveTask = nil
@@ -1405,7 +1607,7 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func persistActiveProject() -> Bool {
+    func persistActiveProject(checkingSourceStamp: MediaStamp? = nil, checkingTextInputs: Bool = false) -> Bool {
         guard var project = activeProject else { return false }
         guard let revision = cueRevision else {
             saveProblem = .unavailable
@@ -1423,7 +1625,11 @@ final class AppState: ObservableObject {
         project.updatedAt = Date()
         activeProject = project
         do {
-            cueRevision = try store.saveProjectSnapshot(project, cues: cues, expectedCueRevision: revision)
+            cueRevision = try store.saveProjectSnapshot(
+                project, cues: cues, expectedCueRevision: revision,
+                checkingMediaAgainst: lastStoredProject?.id == project.id ? lastStoredProject : nil,
+                expectedMediaStamp: checkingSourceStamp, checkingTextInputs: checkingTextInputs
+            )
         } catch {
             noteSaveProblem(error)
             return false
@@ -1446,13 +1652,21 @@ final class AppState: ObservableObject {
                 showToast("所选字幕文件中未解析出有效条目")
                 return
             }
-            cues = parsed.cues
+            let imported = try store.linkingImportedCues(parsed.cues, to: project.id)
+            commitInlineCueEdit(clearPins: true)
+            inlineEditSnapshots.removeAll()
+            cues = imported
             selectedCueId = cues.first?.id
             project.sourceSubtitlePath = url.path
+            // Clear stale undo snapshots, rescue completion locks, and resume checkpoints from the replaced track
+            project.batchUndoHistory.removeAll()
+            project.completedGapRescues.removeAll()
+            project.pendingResumeCheckpoint = nil
             project.plan[.transcribe] = .skipped(reason: "已导入外挂字幕（\(parsed.cues.count) 句）")
             project.plan[.translate] = parsed.isFullyBilingual ? .skipped(reason: "检测到已是双语字幕") : .pending
             activeProject = project
             guard persistActiveProject() else { return }
+            refreshSmartMergeProposals()
             log(.success, tag: "IMPORT", "已为当前工程导入外挂字幕：\(url.lastPathComponent)（\(parsed.cues.count) 句）。")
             showToast("已导入 \(parsed.cues.count) 句字幕（\(url.lastPathComponent)）")
         } catch {
@@ -1550,15 +1764,9 @@ final class AppState: ObservableObject {
     }
 
     func recordReplacedOriginalInTrash(title: String, originalPath: String, trashedPath: String, byteSize: Int64) {
-        let entry = TrashedFileEntry(originalPath: originalPath, trashedPath: trashedPath, byteSize: byteSize)
-        let item = BilineTrashItem(
-            kind: .sourceVideo,
-            title: title,
-            detail: "烧录成片替换后的原视频 · \(Self.formatBytes(byteSize))",
-            deletedAt: Date(),
-            movedFiles: [entry]
+        try? store.ensureSourceVideoTrashRecord(
+            title: title, originalPath: originalPath, trashedPath: trashedPath, byteSize: byteSize
         )
-        try? store.saveTrashItem(item)
         trashItems = store.loadTrashItems()
         broadcastSync(.bilineTrashChanged)
     }
@@ -1572,27 +1780,64 @@ final class AppState: ObservableObject {
             showToast("该工程正在处理，已保留工程与缓存。")
             return
         }
-        let cuesSnap = store.loadCues(for: project.id)
-        var moved: [TrashedFileEntry] = []
-        if trashLocalFiles, let entry = moveProjectWorkDirToBilineTrash(for: project) {
-            moved.append(entry)
+        var expectedRevisions: [UUID: Double] = [:]
+        if activeProject?.id == project.id, let rev = cueRevision {
+            expectedRevisions[project.id] = rev
         }
-        let trashItem = BilineTrashItem(
-            kind: .project,
-            title: project.title,
-            detail: "\(cuesSnap.count) 句字幕" + (moved.isEmpty ? "" : " · 含缓存 \(Self.formatBytes(moved.reduce(0) { $0 + $1.byteSize }))"),
-            deletedAt: Date(),
-            projects: [project],
-            cuesByProjectId: [project.id.uuidString: cuesSnap],
-            movedFiles: moved
-        )
+        let trashed: (projects: [BilineProject], trashItem: BilineTrashItem, skippedMissingCount: Int)?
         do {
-            try store.saveTrashItem(trashItem)
-            try store.deleteProject(id: project.id)
+            trashed = try store.trashProjectsAtomically(
+                ids: [project.id],
+                expectedCueRevisions: expectedRevisions,
+                kind: .project,
+                title: project.title
+            )
+        } catch SQLiteStore.ProjectWriteError.conflict {
+            projects = store.loadProjects()
+            trashItems = store.loadTrashItems()
+            jobs = store.loadJobs()
+            if activeProject?.id == project.id && !hasUnsavedDraft {
+                _ = reloadAfterConflict(discardLocalEdits: true)
+            }
+            showToast("此工程在其他窗口已有更新内容，未移入回收站。已刷新最新手稿。")
+            return
         } catch {
             showToast(error.localizedDescription)
             return
         }
+
+        guard let trashed, !trashed.projects.isEmpty else {
+            projects = store.loadProjects()
+            trashItems = store.loadTrashItems()
+            jobs = store.loadJobs()
+            BatchPipelineStore.shared.removeProjects(ids: [project.id])
+            if activeProject?.id == project.id {
+                if let next = projects.first {
+                    openProject(next)
+                } else {
+                    resetClosedProject()
+                }
+            }
+            showToast("该工程已被移入回收站，未重复创建空快照")
+            return
+        }
+
+        if trashLocalFiles {
+            var moved: [TrashedFileEntry] = []
+            for p in trashed.projects {
+                if let entry = moveProjectWorkDirToBilineTrash(for: p) {
+                    moved.append(entry)
+                }
+            }
+            if !moved.isEmpty {
+                var updatedItem = trashed.trashItem
+                updatedItem.movedFiles = moved
+                let totalCues = updatedItem.totalCueCount
+                updatedItem.detail = "\(totalCues) 句字幕 · 含缓存 \(Self.formatBytes(moved.reduce(0) { $0 + $1.byteSize }))"
+                try? store.saveTrashItem(updatedItem)
+            }
+        }
+
         projects = store.loadProjects()
         trashItems = store.loadTrashItems()
         jobs = store.loadJobs()
@@ -1620,34 +1865,65 @@ final class AppState: ObservableObject {
             showToast("本批中有工程正在处理，已取消移除。")
             return
         }
-        var cuesMap: [String: [SubtitleCue]] = [:]
-        var moved: [TrashedFileEntry] = []
-        for p in memberProjects {
-            cuesMap[p.id.uuidString] = store.loadCues(for: p.id)
-            if trashLocalFiles, let entry = moveProjectWorkDirToBilineTrash(for: p) {
-                moved.append(entry)
-            }
+        var expectedRevisions: [UUID: Double] = [:]
+        if let activeId = activeProject?.id,
+           memberProjects.contains(where: { $0.id == activeId }),
+           let rev = cueRevision {
+            expectedRevisions[activeId] = rev
         }
-        let totalCues = cuesMap.values.reduce(0) { $0 + $1.count }
-        let trashItem = BilineTrashItem(
-            kind: .batchGroup,
-            title: groupName,
-            detail: "\(memberProjects.count) 条视频 · 共 \(totalCues) 句字幕" + (moved.isEmpty ? "" : " · 含缓存 \(Self.formatBytes(moved.reduce(0) { $0 + $1.byteSize }))"),
-            deletedAt: Date(),
-            projects: memberProjects,
-            cuesByProjectId: cuesMap,
-            movedFiles: moved
-        )
+        let trashed: (projects: [BilineProject], trashItem: BilineTrashItem, skippedMissingCount: Int)?
         do {
-            try store.saveTrashItem(trashItem)
-            for p in memberProjects {
-                try store.deleteProject(id: p.id)
+            trashed = try store.trashProjectsAtomically(
+                ids: memberProjects.map(\.id),
+                expectedCueRevisions: expectedRevisions,
+                kind: .batchGroup,
+                title: groupName
+            )
+        } catch SQLiteStore.ProjectWriteError.conflict {
+            projects = store.loadProjects()
+            trashItems = store.loadTrashItems()
+            jobs = store.loadJobs()
+            if let activeId = activeProject?.id,
+               memberProjects.contains(where: { $0.id == activeId }),
+               !hasUnsavedDraft {
+                _ = reloadAfterConflict(discardLocalEdits: true)
             }
+            showToast("批量组合中有工程已在其他窗口更新，未移入回收站。")
+            return
         } catch {
             showToast(error.localizedDescription)
             return
         }
+
         let removedIds = Set(memberProjects.map(\.id))
+        guard let trashed, !trashed.projects.isEmpty else {
+            projects = store.loadProjects()
+            trashItems = store.loadTrashItems()
+            jobs = store.loadJobs()
+            BatchPipelineStore.shared.removeProjects(ids: removedIds)
+            if let cur = activeProject?.id, removedIds.contains(cur) {
+                if let next = projects.first { openProject(next) } else { resetClosedProject() }
+            }
+            showToast("该批量组合已被移入回收站，未重复生成空备份")
+            return
+        }
+
+        if trashLocalFiles {
+            var moved: [TrashedFileEntry] = []
+            for p in trashed.projects {
+                if let entry = moveProjectWorkDirToBilineTrash(for: p) {
+                    moved.append(entry)
+                }
+            }
+            if !moved.isEmpty {
+                var updatedItem = trashed.trashItem
+                updatedItem.movedFiles = moved
+                let totalCues = updatedItem.totalCueCount
+                updatedItem.detail = "\(trashed.projects.count) 条视频 · 共 \(totalCues) 句字幕 · 含缓存 \(Self.formatBytes(moved.reduce(0) { $0 + $1.byteSize }))"
+                try? store.saveTrashItem(updatedItem)
+            }
+        }
+
         projects = store.loadProjects()
         trashItems = store.loadTrashItems()
         jobs = store.loadJobs()
@@ -1664,46 +1940,62 @@ final class AppState: ObservableObject {
     func clearAllProjects(trashLocalFiles: Bool) {
         guard !hasUnsavedDraft else { showToast("请先处理本窗未保存的修改。"); return }
         guard Self.runningProjects.isEmpty else { showToast("有工程正在处理，已取消清空。"); return }
-        let snapshot = projects
-        guard !snapshot.isEmpty else { return }
+        let cleared: (projects: [BilineProject], trashItem: BilineTrashItem)?
+        do {
+            // Atomically snapshot ALL live SQLite projects & cues before deleting so stale `self.projects`
+            // never drops projects created in another window (`P0-B` `testTrashStale`)!
+            cleared = try store.clearAllProjectsToTrashAtomically()
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        guard let cleared, !cleared.projects.isEmpty else { return }
 
-        var cuesMap: [String: [SubtitleCue]] = [:]
-        var moved: [TrashedFileEntry] = []
-        for p in snapshot {
-            cuesMap[p.id.uuidString] = store.loadCues(for: p.id)
-            if trashLocalFiles, let entry = moveProjectWorkDirToBilineTrash(for: p) {
-                moved.append(entry)
+        if trashLocalFiles {
+            var moved: [TrashedFileEntry] = []
+            for p in cleared.projects {
+                if let entry = moveProjectWorkDirToBilineTrash(for: p) {
+                    moved.append(entry)
+                }
+            }
+            if !moved.isEmpty {
+                var updatedItem = cleared.trashItem
+                updatedItem.movedFiles = moved
+                try? store.saveTrashItem(updatedItem)
             }
         }
-        let trashItem = BilineTrashItem(
-            kind: snapshot.count > 1 ? .batchGroup : .project,
-            title: snapshot.count > 1 ? "全部历史清空（\(snapshot.count) 个工程）" : snapshot[0].title,
-            detail: "\(snapshot.count) 个工程 · 共 \(cuesMap.values.reduce(0) { $0 + $1.count }) 句字幕",
-            deletedAt: Date(),
-            projects: snapshot,
-            cuesByProjectId: cuesMap,
-            movedFiles: moved
-        )
-        do {
-            try store.saveTrashItem(trashItem)
-            try store.deleteAllProjects()
-        } catch { showToast(error.localizedDescription); return }
-        projects = []
+
+        projects = store.loadProjects()
         trashItems = store.loadTrashItems()
-        jobs = []
-        BatchPipelineStore.shared.removeProjects(ids: Set(snapshot.map(\.id)))
+        jobs = store.loadJobs()
+        BatchPipelineStore.shared.removeProjects(ids: Set(cleared.projects.map(\.id)))
         broadcastSync(.bilineProjectsChanged)
         broadcastSync(.bilineTrashChanged)
         broadcastSync(.bilineJobsChanged)
         resetClosedProject()
-        log(.info, tag: "CLEAN", "已将 \(snapshot.count) 个工程移入 Biline 回收站（可还原，二次确认后才彻底清理）。")
-        showToast("已将 \(snapshot.count) 个工程移入「回收站」，可随时还原")
+        log(.info, tag: "CLEAN", "已将 \(cleared.projects.count) 个工程移入 Biline 回收站（可还原，二次确认后才彻底清理）。")
+        showToast("已将 \(cleared.projects.count) 个工程移入「回收站」，可随时还原")
     }
 
     func restoreTrashItem(_ item: BilineTrashItem) {
+        // Atomically pop `item.id` from `trash_items` and restore only project IDs not already live in SQLite,
+        // preventing stale duplicate restores from clobbering newer edits (`P0-B` `testTrashStale`)!
+        let outcome: (item: BilineTrashItem, restoredProjects: [BilineProject], skippedExistingCount: Int)?
+        do {
+            outcome = try store.restoreTrashItemAtomically(id: item.id)
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        guard let outcome else {
+            trashItems = store.loadTrashItems()
+            showToast("该回收站记录已被还原或清理，未覆盖现有最新工程")
+            return
+        }
+
         let fm = FileManager.default
         var restoredFiles = 0
-        for file in item.movedFiles {
+        for file in outcome.item.movedFiles {
             guard fm.fileExists(atPath: file.trashedPath) else { continue }
             let origURL = URL(fileURLWithPath: file.originalPath)
             let parent = origURL.deletingLastPathComponent()
@@ -1726,33 +2018,76 @@ final class AppState: ObservableObject {
             }
         }
 
-        for proj in item.projects {
-            let cues = item.cuesByProjectId[proj.id.uuidString] ?? []
-            _ = try? store.saveProjectSnapshot(proj, cues: cues, creating: true)
-        }
-        try? store.deleteTrashItem(id: item.id)
-
         projects = store.loadProjects()
         trashItems = store.loadTrashItems()
         broadcastSync(.bilineProjectsChanged)
         broadcastSync(.bilineTrashChanged)
-        if activeProject == nil, let firstRestored = item.projects.first {
+        if activeProject == nil, let firstRestored = outcome.restoredProjects.first {
             openProject(firstRestored)
         }
-        if !item.projects.isEmpty {
-            showToast("已还原「\(item.title)」（\(item.projects.count) 个工程）")
+        if !outcome.restoredProjects.isEmpty {
+            if outcome.skippedExistingCount > 0 && trashItems.contains(where: { $0.id == item.id }) {
+                showToast("已还原 \(outcome.restoredProjects.count) 个工程，同 ID 冲突备份已保留在回收站")
+            } else {
+                showToast("已还原「\(outcome.item.title)」（\(outcome.restoredProjects.count) 个工程）")
+            }
+        } else if outcome.skippedExistingCount > 0 {
+            if trashItems.contains(where: { $0.id == item.id }) {
+                showToast("工作区已有同 ID 不同手稿，已保留回收站备份（可点「另存副本还原」）")
+            } else {
+                showToast("工程已在工作区存在最新手稿，已跳过旧备份覆盖")
+            }
         } else {
-            showToast("已还原「\(item.title)」\(restoredFiles > 0 ? "（文件已回到原目录）" : "")")
+            showToast("已还原「\(outcome.item.title)」\(restoredFiles > 0 ? "（文件已回到原目录）" : "")")
         }
     }
 
+    func restoreTrashItemAsCopy(_ item: BilineTrashItem) {
+        let copies: [BilineProject]
+        do {
+            copies = try store.restoreConflictingTrashItemAsCopy(id: item.id)
+        } catch {
+            showToast(error.localizedDescription)
+            return
+        }
+        guard !copies.isEmpty else {
+            trashItems = store.loadTrashItems()
+            showToast("该回收站记录已被还原或清理")
+            return
+        }
+        projects = store.loadProjects()
+        trashItems = store.loadTrashItems()
+        broadcastSync(.bilineProjectsChanged)
+        broadcastSync(.bilineTrashChanged)
+        if activeProject == nil, let first = copies.first {
+            openProject(first)
+        }
+        showToast("已作为独立备份副本还原 \(copies.count) 个工程")
+    }
+
     func restoreAllTrashItems() {
-        let all = trashItems
-        guard !all.isEmpty else { return }
+        let all = store.loadTrashItems().sorted { lhs, rhs in
+            if (lhs.totalCueCount > 0) != (rhs.totalCueCount > 0) {
+                return lhs.totalCueCount > 0
+            }
+            if lhs.totalCueCount != rhs.totalCueCount {
+                return lhs.totalCueCount > rhs.totalCueCount
+            }
+            return lhs.deletedAt > rhs.deletedAt
+        }
+        guard !all.isEmpty else {
+            trashItems = []
+            return
+        }
         for item in all {
             restoreTrashItem(item)
         }
-        showToast("已全部还原 \(all.count) 条回收站项目")
+        trashItems = store.loadTrashItems()
+        if trashItems.isEmpty {
+            showToast("已全部还原 \(all.count) 条回收站项目")
+        } else {
+            showToast("已还原无冲突项目，保留 \(trashItems.count) 条同 ID 差异备份供副本还原")
+        }
     }
 
     /// Step-2 confirmed permanent deletion: hands physical files safely to macOS Trash (`trashItem`, never `rm`) and deletes SQLite record.
@@ -1770,21 +2105,44 @@ final class AppState: ObservableObject {
     }
 
     /// Step-2 confirmed direct permanent delete from History (skips Biline Trash, hands any managed caches safely to macOS Trash, never touches original video).
-    func permanentlyWipeProjects(_ targets: [BilineProject], label: String) {
+    func permanentlyWipeProjects(_ targets: [BilineProject], label: String, expectedRevisions: [UUID: Double] = [:]) {
         guard !targets.isEmpty else { return }
-        if targets.contains(where: { $0.id == activeProject?.id }) && hasUnsavedDraft {
-            showToast("请先处理本窗未保存的修改。")
+        if targets.contains(where: { $0.id == activeProject?.id }) && (hasUnsavedDraft || saveProblem != nil) {
+            showToast("该工程存在未保存或外部更新冲突，已取消彻底删除以防误删新稿。")
             return
         }
         if targets.contains(where: { Self.runningProjects.contains($0.id) }) {
             showToast("有工程正在处理，已取消彻底删除。")
             return
         }
-        for p in targets {
-            _ = trashProjectLocalFiles(for: p, silent: true)
-            try? store.deleteProject(id: p.id)
+        var revMap = expectedRevisions
+        if let curId = activeProject?.id, let curRev = cueRevision,
+           targets.contains(where: { $0.id == curId }), revMap[curId] == nil {
+            revMap[curId] = curRev
         }
-        let removedIds = Set(targets.map(\.id))
+        let updatedAtMap = Dictionary(uniqueKeysWithValues: targets.map { ($0.id, $0.updatedAt) })
+        let deletedIds: [UUID]
+        do {
+            deletedIds = try store.permanentlyDeleteProjectsAtomically(
+                ids: targets.map(\.id),
+                expectedCueRevisions: revMap,
+                expectedUpdatedAt: updatedAtMap
+            )
+        } catch SQLiteStore.ProjectWriteError.conflict {
+            if targets.contains(where: { $0.id == activeProject?.id }) {
+                saveProblem = .newer
+            }
+            projects = store.loadProjects()
+            showToast("目标工程在确认期间已被其他窗口更新，已中止彻底删除以保护新稿。")
+            return
+        } catch {
+            showToast("彻底删除失败：\(error.localizedDescription)")
+            return
+        }
+        let removedIds = Set(deletedIds)
+        for p in targets where removedIds.contains(p.id) {
+            _ = trashProjectLocalFiles(for: p, silent: true)
+        }
         projects = store.loadProjects()
         jobs = store.loadJobs()
         BatchPipelineStore.shared.removeProjects(ids: removedIds)
@@ -1796,20 +2154,35 @@ final class AppState: ObservableObject {
         showToast("已彻底清除「\(label)」记录（原视频完好保留）")
     }
 
-    /// Step-2 confirmed empty trash bin.
-    func emptyBilineTrash() {
+    /// Step-2 confirmed empty trash bin (atomically scoped strictly to user-confirmed trash item IDs;
+    /// aborts and refreshes if another window/connection added an unseen backup since confirmation, `R5 #03`).
+    func emptyBilineTrash(expectedIds: Set<UUID>? = nil) {
+        let confirmedIds = expectedIds ?? Set(trashItems.map(\.id))
+        guard !confirmedIds.isEmpty else { return }
+        let deletedItems: [BilineTrashItem]
+        do {
+            deletedItems = try store.emptyConfirmedTrashItemsAtomically(expectedIds: confirmedIds)
+        } catch SQLiteStore.ProjectWriteError.conflict {
+            trashItems = store.loadTrashItems()
+            broadcastSync(.bilineTrashChanged)
+            showToast("回收站已有其他窗口新增的备份项，已中止清空以防误删，请核对最新列表后再确认。")
+            log(.warning, tag: "CLEAN", "清空回收站中止：检测到未在确认清单内的新增回收备份。")
+            return
+        } catch {
+            trashItems = store.loadTrashItems()
+            showToast("清空回收站失败：\(error.localizedDescription)")
+            return
+        }
         let fm = FileManager.default
-        let all = trashItems
-        for item in all {
+        for item in deletedItems {
             for file in item.movedFiles where fm.fileExists(atPath: file.trashedPath) {
                 try? fm.trashItem(at: URL(fileURLWithPath: file.trashedPath), resultingItemURL: nil)
             }
         }
-        try? store.deleteAllTrashItems()
-        trashItems = []
+        trashItems = store.loadTrashItems()
         broadcastSync(.bilineTrashChanged)
-        log(.info, tag: "CLEAN", "已二次确认清空 Biline 回收站（共 \(all.count) 项）。")
-        showToast("回收站已清空（\(all.count) 项）")
+        log(.info, tag: "CLEAN", "已二次确认清空 Biline 回收站（共 \(deletedItems.count) 项）。")
+        showToast("回收站已清空（\(deletedItems.count) 项）")
     }
 
     func projectWorkDirIfExists(for projectId: UUID) -> URL? {
@@ -2214,7 +2587,8 @@ final class AppState: ObservableObject {
         catch { showToast(error.localizedDescription); return }
         usageRecords = []
         broadcastSync(.bilineJobsChanged)
-        showToast("已清空费用账单记录")
+        let pendingCount = store.loadPendingBudgetReceipts().count
+        showToast(pendingCount > 0 ? "已清空历史账单记录（\(pendingCount) 条待核预留已安全保留）" : "已清空费用账单记录")
     }
 
     func clearLogs() {
@@ -2271,7 +2645,11 @@ final class AppState: ObservableObject {
                 if sec.isFinite {
                     let ms = max(0, Int((sec * 1000.0).rounded()))
                     self.currentTimeMs = ms
-                    if self.loopActiveCue, let cue = self.selectedCue, self.isPlaying, ms >= cue.endMs {
+                    if let stopEndMs = self.gapAuditionEndMs, self.isPlaying, ms >= stopEndMs {
+                        self.player.pause()
+                        self.isPlaying = false
+                        self.gapAuditionEndMs = nil
+                    } else if self.loopActiveCue, let cue = self.selectedCue, self.isPlaying, ms >= cue.endMs {
                         self.seek(toMs: cue.startMs, fromCueSelection: true)
                     } else if self.isPlaying {
                         self.syncSelectionToPlayheadIfNeeded()
@@ -2401,7 +2779,8 @@ final class AppState: ObservableObject {
     }
 
     func syncSelectionToPlayheadIfNeeded() {
-        guard autoFollowPlayhead, let active = activeCueAtPlayhead else { return }
+        // Never yank focus or unpin a row while the user is actively editing inline subtitle text (P1-05)!
+        guard autoFollowPlayhead, activeEditingCueId == nil, let active = activeCueAtPlayhead else { return }
         if selectedCueId != active.id {
             selectedCueId = active.id
         }
@@ -2455,6 +2834,57 @@ final class AppState: ObservableObject {
         cues.filter(\.isPolished).count
     }
 
+    var humanConfirmedCueCount: Int {
+        cues.filter { $0.effectiveReviewState == .humanConfirmed }.count
+    }
+
+    var pendingModifiedReviewIndices: [Int] {
+        cues.indices.filter { cues[$0].effectiveReviewState == .needsPolishReview }
+    }
+
+    var pendingDeltaReviewIndices: [Int] {
+        cues.indices.filter { cues[$0].needsTargetedAIReview }
+    }
+
+    var pendingDeltaReviewCount: Int {
+        pendingDeltaReviewIndices.count
+    }
+
+    var suspectedDialogueGapCount: Int {
+        suspectedGaps.filter { $0.classification == .suspectedDialogue }.count
+    }
+
+    var canUndoCueBatchOperation: Bool {
+        !(activeProject?.batchUndoHistory.isEmpty ?? true)
+    }
+
+    var latestCueBatchUndoLabel: String? {
+        activeProject?.batchUndoHistory.last?.label
+    }
+
+    func cueMatchesIssueCategory(_ cue: SubtitleCue, category: CueIssueCategory) -> Bool {
+        switch category {
+        case .all:
+            return !cue.flags.isEmpty || cue.needsTargetedAIReview
+        case .widthOverflow:
+            return cue.flags.contains(.widthOverflow)
+        case .needsReview:
+            return cue.needsTargetedAIReview || cue.flags.contains(.needsReview)
+        case .tooShort:
+            return cue.flags.contains(.tooShort)
+        case .overlap:
+            return cue.flags.contains(.overlap)
+        case .charLength:
+            return (cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)) && !cue.flags.contains(.widthOverflow)
+        case .highCPS:
+            return cue.flags.contains(.highCPS)
+        }
+    }
+
+    func issueCount(for category: CueIssueCategory) -> Int {
+        cues.filter { cueMatchesIssueCategory($0, category: category) }.count
+    }
+
     var selectedCueIndicesSorted: [Int] {
         cues.indices.filter { selectedCueIds.contains(cues[$0].id) }
     }
@@ -2496,6 +2926,8 @@ final class AppState: ObservableObject {
             resolvedMode = mode
         } else if forceRetranslate {
             resolvedMode = settings.defaultStudioTranslationMode == .polishExisting ? .translateAndPolish : settings.defaultStudioTranslationMode
+        } else if !pendingDeltaReviewIndices.isEmpty && (polishedCueCount > 0 || humanConfirmedCueCount > 0) {
+            resolvedMode = .pendingDeltaReview
         } else if untranslatedCueIndices.isEmpty && !translatedCueIndices.isEmpty {
             resolvedMode = .polishExisting
         } else {
@@ -2507,6 +2939,8 @@ final class AppState: ObservableObject {
             translateSheetInitialScope = scope
         } else if !selectedCueIds.isEmpty {
             translateSheetInitialScope = .selectedCues
+        } else if resolvedMode == .pendingDeltaReview {
+            translateSheetInitialScope = .untranslatedOnly
         } else if resolvedMode == .polishExisting {
             translateSheetInitialScope = translatedCueIndices.isEmpty ? .allCues : .untranslatedOnly
         } else if !untranslatedCueIndices.isEmpty {
@@ -2555,7 +2989,7 @@ final class AppState: ObservableObject {
     }
 
     /// Splits overlong untranslated source cues into clean single-line slots before translation/editorial polish.
-    private struct PreparedSelection {
+    private struct PreparedSelection: Sendable {
         let cues: [SubtitleCue]
         let indices: [Int]?
         let changed: Bool
@@ -2578,7 +3012,7 @@ final class AppState: ObservableObject {
         for cue in cues {
             let isTargeted = targetIds.contains(cue.id)
             let isUntranslated = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if isTargeted && isUntranslated && !cue.isLocked && cue.durationMs >= 1400 {
+            if isTargeted && isUntranslated && !cue.isProtectedFromAutomatedOverwrite && cue.mergeOrigin == nil && cue.durationMs >= 1400 {
                 let splitParts = SegmentationAndQC.splitAllOverlongCues(
                     [cue], preset: preset, videoWidth: project.width, videoHeight: project.height
                 )
@@ -2603,11 +3037,16 @@ final class AppState: ObservableObject {
         return PreparedSelection(cues: updatedCues, indices: indices == nil ? nil : remapped, changed: true)
     }
 
+    func previewSingleLineSelection(indices: [Int]?, strictSingleLine: Bool) -> (cues: [SubtitleCue], indices: [Int]?) {
+        let sel = prepareSingleLineSource(indices: indices, strictSingleLine: strictSingleLine)
+        return (sel.cues, sel.indices)
+    }
+
     private func applyApprovedSelection(_ selection: PreparedSelection) -> Bool {
         guard selection.changed else { return true }
         let original = cues
         cues = selection.cues
-        guard persistActiveProject() else {
+        guard persistActiveProject(checkingTextInputs: true) else {
             cues = original
             recomputeQC()
             return false
@@ -2623,6 +3062,9 @@ final class AppState: ObservableObject {
     var filteredCues: [SubtitleCue] {
         let activeGloss = activeProjectGlossaryEntries()
         return cues.filter { cue in
+            if cue.id == activeEditingCueId || pinnedFilterCueIds.contains(cue.id) {
+                return true
+            }
             let matchesFilter: Bool
             switch cueFilter {
             case .all: matchesFilter = true
@@ -2630,12 +3072,13 @@ final class AppState: ObservableObject {
                 matchesFilter = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             case .polished:
                 matchesFilter = cue.isPolished
-            case .overlong: matchesFilter = cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)
+            case .overlong: matchesFilter = cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong) || cue.flags.contains(.widthOverflow)
             case .glossary:
                 matchesFilter = cue.flags.contains(.glossaryAffected) || activeGloss.contains { g in
                     SegmentationAndQC.matchesGlossaryTerm(g.sourceTerm, in: cue.sourceText, caseSensitive: g.caseSensitive)
                 }
-            case .issues: matchesFilter = !cue.flags.isEmpty
+            case .issues:
+                matchesFilter = cueMatchesIssueCategory(cue, category: selectedIssueCategory)
             }
             guard matchesFilter else { return false }
             let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2644,27 +3087,1168 @@ final class AppState: ObservableObject {
         }
     }
 
-    // MARK: Cue Editing & QC Actions
+    // MARK: Cue Editing (P0-3 Stable-ID Search-Safe Editing & Cancel/Commit) & QC Actions
+
+    func beginInlineCueEdit(id: UUID) {
+        if let prevId = activeEditingCueId, prevId != id {
+            commitInlineCueEdit(id: prevId, clearPins: false)
+        }
+        guard let idx = cues.firstIndex(where: { $0.id == id }) else { return }
+        if inlineEditSnapshots[id] == nil {
+            inlineEditSnapshots[id] = cues[idx]
+        }
+        activeEditingCueId = id
+        pinnedFilterCueIds.insert(id)
+    }
+
+    func updateCueTextInline(id: UUID, sourceText: String? = nil, targetText: String? = nil) {
+        guard !cancellingInlineCueIds.contains(id) else { return }
+        guard let idx = cues.firstIndex(where: { $0.id == id }) else { return }
+        if let prevId = activeEditingCueId, prevId != id {
+            commitInlineCueEdit(id: prevId, clearPins: false)
+        }
+        if inlineEditSnapshots[id] == nil {
+            inlineEditSnapshots[id] = cues[idx]
+        }
+        activeEditingCueId = id
+        pinnedFilterCueIds.insert(id)
+
+        var updated = cues[idx]
+        var changed = false
+        if let newSrc = sourceText, newSrc != updated.sourceText {
+            updated.sourceText = newSrc
+            if !updated.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.reviewStateOverride = .needsPolishReview
+                updated.flags.insert(.needsReview)
+            }
+            changed = true
+        }
+        if let newTgt = targetText, newTgt != updated.targetText {
+            updated.targetText = newTgt
+            let trimmed = newTgt.trimmingCharacters(in: .whitespacesAndNewlines)
+            updated.reviewStateOverride = trimmed.isEmpty ? .untranslated : .humanConfirmed
+            if !trimmed.isEmpty {
+                updated.flags.remove(.needsReview)
+                // Detach old AI pre-polish snapshot once human manually finalizes target text so batch AI revert never clobbers it (P0-05)
+                updated.prePolishTargetText = nil
+            }
+            changed = true
+        }
+        guard changed else { return }
+        updated.clearSplitOffsetsIfChanged(from: cues[idx])
+        cues[idx] = updated
+        _ = persistActiveProject()
+    }
+
+    func commitInlineCueEdit(id: UUID? = nil, clearPins: Bool = true) {
+        let targetId = id ?? activeEditingCueId
+        guard let targetId else {
+            if clearPins { pinnedFilterCueIds.removeAll() }
+            return
+        }
+        guard !cancellingInlineCueIds.contains(targetId) else { return }
+        let hadSnapshot = inlineEditSnapshots.removeValue(forKey: targetId) != nil
+        if activeEditingCueId == targetId {
+            activeEditingCueId = nil
+        }
+        if clearPins {
+            pinnedFilterCueIds.remove(targetId)
+        }
+        if hadSnapshot {
+            _ = persistActiveProject()
+        }
+    }
+
+    func cancelInlineCueEdit(id: UUID? = nil) {
+        let targetId = id ?? activeEditingCueId
+        guard let targetId else { return }
+        cancellingInlineCueIds.insert(targetId)
+        defer { cancellingInlineCueIds.remove(targetId) }
+        if let snapshot = inlineEditSnapshots.removeValue(forKey: targetId),
+           let idx = cues.firstIndex(where: { $0.id == targetId }) {
+            cues[idx] = snapshot
+            _ = persistActiveProject()
+        }
+        if activeEditingCueId == targetId {
+            activeEditingCueId = nil
+        }
+        pinnedFilterCueIds.remove(targetId)
+    }
+
+    func cancelActiveInlineCueEdit() {
+        cancelInlineCueEdit(id: activeEditingCueId)
+    }
+
+    func markCueHumanConfirmed(id: UUID) {
+        guard let idx = cues.firstIndex(where: { $0.id == id }) else { return }
+        guard !cues[idx].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        cues[idx].reviewStateOverride = .humanConfirmed
+        cues[idx].flags.remove(.needsReview)
+        _ = persistActiveProject()
+        showToast("已将第 #\(cues[idx].index) 句标为人工已确认（不再纳入自动复审）")
+    }
+
+    func confirmAllPendingMergedCues() {
+        var count = 0
+        for idx in cues.indices where cues[idx].effectiveReviewState == .needsPolishReview {
+            if !cues[idx].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                cues[idx].reviewStateOverride = .humanConfirmed
+                cues[idx].flags.remove(.needsReview)
+                count += 1
+            }
+        }
+        guard count > 0 else { return }
+        _ = persistActiveProject()
+        showToast("已将 \(count) 句合并/已改字幕标为人工已确认（$0）")
+    }
+
+    // MARK: P0-1 Full-Timeline Suspected Speech Gap Scan & Batch API Rescue
+
+    func openGapRescueSheet() {
+        guard activeProject != nil else {
+            showToast("请先打开工程")
+            return
+        }
+        showGapRescueSheet = true
+        Task { await scanTimelineSpeechGaps() }
+    }
+
+    func scanTimelineSpeechGaps(forceRescanAudio: Bool = false) async {
+        guard let project = activeProject else {
+            suspectedGaps = []
+            return
+        }
+        guard let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
+            suspectedGaps = []
+            return
+        }
+        isScanningGaps = true
+        defer { isScanningGaps = false }
+
+        let profile: (bins: [AcousticGapBin], durationMs: Int)
+        if !forceRescanAudio, let cached = cachedAcousticProfile, cached.videoPath == vPath, !cached.bins.isEmpty {
+            profile = (cached.bins, cached.durationMs)
+        } else {
+            let extracted = await TimelineGapDetector.extractAcousticProfile(from: URL(fileURLWithPath: vPath), binMs: 50)
+            guard activeProject?.id == project.id else { return }
+            cachedAcousticProfile = (vPath, extracted.bins, extracted.durationMs)
+            profile = extracted
+        }
+
+        let effectiveTotalMs = max(profile.durationMs, mediaDurationMs, Int((project.durationSeconds * 1000.0).rounded()))
+        suspectedGaps = TimelineGapDetector.detectGaps(
+            cues: cues,
+            profileBins: profile.bins,
+            binMs: 50,
+            totalDurationMs: effectiveTotalMs
+        )
+    }
+
+    func activeASRModelId(for engine: TranscriptionEngine, modelOverride: String? = nil) -> String {
+        if let m = modelOverride, !m.isEmpty { return m }
+        switch engine {
+        case .geminiAPI:
+            return settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : settings.geminiASRModel
+        case .openAIWhisper:
+            return settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
+        case .localWhisper:
+            return TranscriptionService.discoverWhisperModels(extraPath: settings.whisperModelPath).first?.lastPathComponent ?? "local-whisper"
+        case .localAppleSpeech:
+            return "Apple Speech"
+        }
+    }
+
+    var pendingResidualSubWindows: [ResidualSubWindowProposal] {
+        guard let project = activeProject else { return [] }
+        let liveCueIds = Set(cues.map(\.id))
+        let records = project.completedGapRescues
+        var out: [ResidualSubWindowProposal] = []
+        var seen = Set<String>()
+        for (recIdx, rec) in records.enumerated() where rec.coverageState == .partialUncovered {
+            for sub in rec.residualSubWindows {
+                let subLen = max(1, sub.endMs - sub.startMs)
+                // Only a LATER rescue (`otherIdx > recIdx`) whose produced cues still exist on the timeline
+                // can clear an earlier residual sub-window (`P1-02` `testNestedWindowsAndMissingProducts`)!
+                let coveredByLater = records.enumerated().contains { otherIdx, other in
+                    guard otherIdx > recIdx,
+                         other.coverageState.isAppliedWithSpeech,
+                         other.insertedCount > 0 else { return false }
+                    let hasLiveProducts = other.producedCueIds.isEmpty
+                        ? cues.contains { $0.endMs > other.startMs + 40 && $0.startMs < other.endMs - 40 }
+                        : other.producedCueIds.contains { liveCueIds.contains($0) }
+                    guard hasLiveProducts else { return false }
+                    let overlap = min(other.endMs, sub.endMs) - max(other.startMs, sub.startMs)
+                    guard overlap >= Int(Double(subLen) * 0.65) else { return false }
+                    if other.coverageState == .partialUncovered {
+                        return !other.residualSubWindows.isEmpty
+                    }
+                    return true
+                }
+                if !coveredByLater && seen.insert(sub.id).inserted {
+                    out.append(sub)
+                }
+            }
+        }
+        return out.sorted { $0.startMs < $1.startMs }
+    }
+
+    func splitIntervalIntoVoiceIslands(startMs: Int, endMs: Int, visualTransitionMs: [Int] = []) -> [(startMs: Int, endMs: Int)] {
+        TimelineGapDetector.proposeVoiceIslandSubWindows(
+            in: (startMs, endMs),
+            profileBins: cachedAcousticProfile?.bins ?? [],
+            binMs: 50,
+            referenceCues: cues,
+            visualTransitionMs: visualTransitionMs
+        ).map { (startMs: $0.startMs, endMs: $0.endMs) }
+    }
+
+    func splitIntervalIntoVoiceIslandsAsync(startMs: Int, endMs: Int) async -> [(startMs: Int, endMs: Int)] {
+        await proposeVoiceIslandSubWindowsAsync(startMs: startMs, endMs: endMs).map { (startMs: $0.startMs, endMs: $0.endMs) }
+    }
+
+    func proposeVoiceIslandSubWindowsAsync(startMs: Int, endMs: Int) async -> [ResidualSubWindowProposal] {
+        let boundId = activeProject?.id
+        let boundPath = activeProject?.videoPath
+        var cuts: [Int] = []
+        if let vPath = boundPath, FileManager.default.fileExists(atPath: vPath) {
+            cuts = await TimelineGapDetector.detectVisualTransitionTimestampsMs(
+                from: URL(fileURLWithPath: vPath),
+                in: (startMs, endMs)
+            )
+            guard activeProject?.id == boundId, activeProject?.videoPath == boundPath else { return [] }
+        }
+        return TimelineGapDetector.proposeVoiceIslandSubWindows(
+            in: (startMs, endMs),
+            profileBins: cachedAcousticProfile?.bins ?? [],
+            binMs: 50,
+            referenceCues: cues,
+            visualTransitionMs: cuts
+        )
+    }
+
+    func isGapIntervalAlreadyCompleted(
+        engine: TranscriptionEngine,
+        modelOverride: String? = nil,
+        language: String,
+        startMs: Int,
+        endMs: Int
+    ) -> Bool {
+        guard let project = activeProject else { return false }
+        let modelId = activeASRModelId(for: engine, modelOverride: modelOverride)
+        let matching = project.completedGapRescues.filter {
+            $0.matchesRequest(
+                engineRawValue: engine.rawValue,
+                modelId: modelId,
+                language: language,
+                startMs: startMs,
+                endMs: endMs
+            )
+        }
+        guard let latest = matching.last else { return false }
+        // Empty / 0-cue / failed insertions are NEVER locked as completed!
+        guard latest.insertedCount > 0, latest.coverageState.isAppliedWithSpeech else {
+            return false
+        }
+        let currentCueIds = Set(cues.map(\.id))
+        if !latest.producedCueIds.isEmpty {
+            return latest.producedCueIds.contains { currentCueIds.contains($0) }
+        }
+        return cues.contains { $0.endMs > startMs + 40 && $0.startMs < endMs - 40 }
+    }
+
+    struct GapRescueRequestItem: Sendable, Hashable {
+        var startMs: Int
+        var endMs: Int
+        var recognitionPreRollMs: Int
+        var language: String?
+        var parentRangeMs: (Int, Int)?
+
+        init(startMs: Int, endMs: Int, recognitionPreRollMs: Int = 0, language: String? = nil, parentRangeMs: (Int, Int)? = nil) {
+            self.startMs = startMs
+            self.endMs = endMs
+            self.recognitionPreRollMs = max(0, recognitionPreRollMs)
+            self.language = language
+            self.parentRangeMs = parentRangeMs
+        }
+
+        static func == (lhs: GapRescueRequestItem, rhs: GapRescueRequestItem) -> Bool {
+            lhs.startMs == rhs.startMs
+                && lhs.endMs == rhs.endMs
+                && lhs.recognitionPreRollMs == rhs.recognitionPreRollMs
+                && lhs.language == rhs.language
+                && lhs.parentRangeMs?.0 == rhs.parentRangeMs?.0
+                && lhs.parentRangeMs?.1 == rhs.parentRangeMs?.1
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(startMs)
+            hasher.combine(endMs)
+            hasher.combine(recognitionPreRollMs)
+            hasher.combine(language)
+            hasher.combine(parentRangeMs?.0)
+            hasher.combine(parentRangeMs?.1)
+        }
+    }
+
+    func startApprovedGapRetranscription(
+        approvedProjectId: UUID,
+        approvedMediaPath: String,
+        approvedRevision: Double?,
+        requests: [GapRescueRequestItem],
+        engine: TranscriptionEngine,
+        modelOverride: String? = nil,
+        defaultLanguage: String = "auto",
+        autoChainLocalPolish: Bool = false
+    ) {
+        guard !isBusy, saveProblem == nil,
+              activeProject?.id == approvedProjectId,
+              activeProject?.videoPath == approvedMediaPath,
+              cueRevision == approvedRevision else { return }
+        guard let stamp = try? MediaStamp(URL(fileURLWithPath: approvedMediaPath)) else {
+            showToast("无法核实原片，请检查视频关联后再补转。")
+            return
+        }
+        runningTaskHandle?.cancel()
+        runningTaskHandle = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.executeBatchGapRetranscription(
+                requests: requests,
+                engine: engine,
+                modelOverride: modelOverride,
+                defaultLanguage: defaultLanguage,
+                autoChainLocalPolish: autoChainLocalPolish,
+                boundProjectId: approvedProjectId,
+                boundMediaPath: approvedMediaPath,
+                boundInitialRevision: approvedRevision, approvedStamp: stamp
+            )
+        }
+    }
+
+    /// Previews `[startMs, endMs]` locally on the workspace player without unmuting or touching system volume.
+    func previewGapInterval(startMs: Int, endMs: Int, autoPlay: Bool = true) {
+        let clampedStart = max(0, min(mediaDurationMs, startMs))
+        let clampedEnd = max(clampedStart + 200, min(mediaDurationMs, endMs))
+        gapAuditionEndMs = clampedEnd
+        seek(toMs: clampedStart, fromCueSelection: true)
+        if autoPlay && player.currentItem != nil && !isPlaying {
+            player.volume = volume
+            player.isMuted = isMuted
+            player.playImmediately(atRate: 1.0)
+            isPlaying = true
+            playbackRate = 1.0
+        }
+    }
+
+    func stopGapAudition() {
+        gapAuditionEndMs = nil
+        if isPlaying {
+            player.pause()
+            isPlaying = false
+        }
+    }
+
+    @discardableResult
+    func runBatchGapRetranscription(
+        intervals: [(startMs: Int, endMs: Int)],
+        engine: TranscriptionEngine,
+        modelOverride: String? = nil,
+        language: String = "auto",
+        autoChainLocalPolish: Bool = false
+    ) async -> (insertedCues: [SubtitleCue], skippedDuplicateCount: Int, actualCostUSD: Double) {
+        // Reject unapproved queued tasks that were scheduled before a synchronous project switch (`P0-02` switch-before-start)
+        if pendingProjectSwitchFence != nil {
+            return ([], 0, 0)
+        }
+        guard let project = activeProject, let vPath = project.videoPath else {
+            showToast("当前工程尚未绑定本地视频文件")
+            return ([], 0, 0)
+        }
+        let items = intervals.map { GapRescueRequestItem(startMs: $0.startMs, endMs: $0.endMs, language: language) }
+        return await executeBatchGapRetranscription(
+            requests: items,
+            engine: engine,
+            modelOverride: modelOverride,
+            defaultLanguage: language,
+            autoChainLocalPolish: autoChainLocalPolish,
+            boundProjectId: project.id,
+            boundMediaPath: vPath,
+            boundInitialRevision: cueRevision
+        )
+    }
+
+    @discardableResult
+    func executeBatchGapRetranscription(
+        requests: [GapRescueRequestItem],
+        engine: TranscriptionEngine,
+        modelOverride: String? = nil,
+        defaultLanguage: String = "auto",
+        autoChainLocalPolish: Bool = false,
+        boundProjectId: UUID,
+        boundMediaPath: String,
+        boundInitialRevision: Double?, approvedStamp: MediaStamp? = nil
+    ) async -> (insertedCues: [SubtitleCue], skippedDuplicateCount: Int, actualCostUSD: Double) {
+        // Verify bound project, media, and subtitle revision BEFORE committing any active inline edit (`P0-A` `testQueuedWork`)!
+        guard activeProject?.id == boundProjectId,
+              activeProject?.videoPath == boundMediaPath,
+              cueRevision == boundInitialRevision else {
+            showToast("工程或字幕版本已变更，已安全取消过期的补转请求")
+            return ([], 0, 0)
+        }
+        commitInlineCueEdit(clearPins: true)
+        let boundRevisionAfterCommit = cueRevision
+        guard var project = activeProject,
+              project.id == boundProjectId,
+              let vPath = project.videoPath,
+              vPath == boundMediaPath,
+              FileManager.default.fileExists(atPath: vPath) else {
+            showToast("工程或字幕版本已变更，已安全取消过期的补转请求")
+            return ([], 0, 0)
+        }
+        guard !isBusy, saveProblem == nil else {
+            showToast("当前工程正在执行其他任务或有草稿冲突")
+            return ([], 0, 0)
+        }
+
+        // Probe real media duration from disk so out-of-bounds intervals (e.g. 9.8–11.0s on a 7.0s file) are strictly rejected (`P0-01`)
+        let mediaURL = URL(fileURLWithPath: vPath)
+        guard let sourceStamp = try? MediaStamp(mediaURL),
+              approvedStamp == nil || approvedStamp == sourceStamp else {
+            showToast("补转原片已变化，请核实文件后重新选择区间。")
+            return ([], 0, 0)
+        }
+        let probedAssetMs: Int? = await {
+            let asset = AVURLAsset(url: mediaURL)
+            guard let dur = try? await asset.load(.duration) else { return nil }
+            let sec = CMTimeGetSeconds(dur)
+            guard sec.isFinite, sec > 0 else { return nil }
+            return Int((sec * 1000.0).rounded())
+        }()
+
+        // Re-verify project identity & revision right after async duration probe!
+        guard let refreshedProj = activeProject,
+              refreshedProj.id == boundProjectId,
+              refreshedProj.videoPath == boundMediaPath,
+              cueRevision == boundRevisionAfterCommit,
+              !isBusy, saveProblem == nil else {
+            return ([], 0, 0)
+        }
+        project = refreshedProj
+
+        let assetCapMs = probedAssetMs ?? max(1, Int((project.durationSeconds * 1000.0).rounded()), mediaDurationMs)
+        let resolvedModel = activeASRModelId(for: engine, modelOverride: modelOverride)
+
+        var pendingRequests: [GapRescueRequestItem] = []
+        var seenInRequest = Set<String>()
+        var skippedDuplicates = 0
+        var rejectedInvalidCount = 0
+
+        for raw in requests {
+            let reqLang = (raw.language?.isEmpty == false) ? raw.language! : defaultLanguage
+            // Strict validation: never clamp an out-of-bounds start time into a different audio tail (`P0-01`)!
+            guard raw.startMs >= 0,
+                  raw.endMs > raw.startMs,
+                  (raw.endMs - raw.startMs) >= 200,
+                  raw.startMs < assetCapMs - 50 else {
+                rejectedInvalidCount += 1
+                continue
+            }
+            let clampedEnd = min(assetCapMs, raw.endMs)
+            guard clampedEnd - raw.startMs >= 200 else {
+                rejectedInvalidCount += 1
+                continue
+            }
+            let key = "\(raw.startMs)-\(clampedEnd)-\(reqLang.lowercased())"
+            guard seenInRequest.insert(key).inserted else {
+                skippedDuplicates += 1
+                continue
+            }
+            if isGapIntervalAlreadyCompleted(engine: engine, modelOverride: resolvedModel, language: reqLang, startMs: raw.startMs, endMs: clampedEnd) {
+                skippedDuplicates += 1
+                continue
+            }
+            pendingRequests.append(GapRescueRequestItem(
+                startMs: raw.startMs,
+                endMs: clampedEnd,
+                recognitionPreRollMs: raw.recognitionPreRollMs,
+                language: reqLang,
+                parentRangeMs: raw.parentRangeMs
+            ))
+        }
+
+        pendingRequests.sort { $0.startMs < $1.startMs }
+        // Deduplicate parent intervals that enclose an explicitly queued child sub-window so parent + child never double-run (`P0-01`)
+        if pendingRequests.count >= 2 {
+            pendingRequests = pendingRequests.filter { candidate in
+                let candDur = candidate.endMs - candidate.startMs
+                let enclosesSmallerChild = pendingRequests.contains { other in
+                    guard other != candidate else { return false }
+                    let otherDur = other.endMs - other.startMs
+                    guard otherDur < candDur - 150 else { return false }
+                    return other.startMs >= candidate.startMs - 80 && other.endMs <= candidate.endMs + 80
+                }
+                return !enclosesSmallerChild
+            }
+        }
+        guard !pendingRequests.isEmpty else {
+            if rejectedInvalidCount > 0 && skippedDuplicates == 0 {
+                showToast("所选补转区间无效、过短（需 ≥200ms）或超出媒体时长，未发送请求（$0.00）")
+            } else {
+                showToast("所选区间均已完成过相同参数的补转，未重复发送请求（$0.00）")
+            }
+            return ([], skippedDuplicates, 0)
+        }
+
+        var effectiveSettings = settings
+        effectiveSettings.transcriptionEngine = engine
+        if let m = modelOverride, !m.isEmpty {
+            if engine == .geminiAPI { effectiveSettings.geminiASRModel = m }
+            else if engine == .openAIWhisper { effectiveSettings.openAIASRModel = m }
+        }
+
+        if engine.isCloudAPI {
+            let firstDurSec = Double(pendingRequests[0].endMs - pendingRequests[0].startMs + pendingRequests[0].recognitionPreRollMs) / 1000.0
+            let firstEst = TranscriptionService.estimateCost(durationSeconds: firstDurSec, engine: engine, settings: effectiveSettings).estimatedCostUSD
+            let currentSpend = ((try? store.monthSpendUSD()) ?? monthSpendUSD) + ((try? store.heldBudgetUSD()) ?? 0)
+            if settings.monthlyBudgetLimitUSD > 0 && (currentSpend >= settings.monthlyBudgetLimitUSD || currentSpend + firstEst > settings.monthlyBudgetLimitUSD + 1e-9) {
+                showToast(String(format: "本月累计费用 $%.4f 加上本次预估将超出预算上限 $%.2f，已拦截发送。", currentSpend, settings.monthlyBudgetLimitUSD))
+                return ([], skippedDuplicates, 0)
+            }
+        }
+
+        var job = TaskJob(
+            projectId: project.id,
+            projectTitle: project.title,
+            kind: "transcribe",
+            status: .running,
+            progress: 0.05,
+            currentStage: .transcribe,
+            totalChunks: pendingRequests.count,
+            detailMessage: "正在批量补转 \(pendingRequests.count) 个漏句区间（\(resolvedModel)）…"
+        )
+        cancelledJobIds.remove(job.id)
+        guard beginJob(project.id, jobId: job.id) else {
+            return ([], skippedDuplicates, 0)
+        }
+        let jobId = job.id
+        var finishedNormally = false
+        defer {
+            cancelledJobIds.remove(jobId)
+            if !finishedNormally { endJob(project.id) }
+        }
+        upsertJob(job)
+        setBusy(true, label: "局部补转 \(pendingRequests.count) 个区间中…", progress: 0.05)
+        liveTask = LiveTaskBanner(
+            kind: .transcribe,
+            phase: .running,
+            title: "正在局部补转 \(pendingRequests.count) 个区间 · \(resolvedModel)",
+            subtitle: "保留区间外全部原字幕、译文与时间码不动…",
+            progress: 0.05,
+            completedCount: 0,
+            totalCount: pendingRequests.count,
+            startedAt: Date()
+        )
+
+        // Ensure acoustic profile is available for post-rescue coverage diagnosis (`P1-01`)
+        let profileBins: [AcousticGapBin]
+        if let cached = cachedAcousticProfile, cached.videoPath == vPath, !cached.bins.isEmpty {
+            profileBins = cached.bins
+        } else {
+            let extracted = await TimelineGapDetector.extractAcousticProfile(from: mediaURL, binMs: 50)
+            if activeProject?.id == boundProjectId {
+                cachedAcousticProfile = (vPath, extracted.bins, extracted.durationMs)
+            }
+            profileBins = extracted.bins
+        }
+
+        var allInserted: [SubtitleCue] = []
+        var totalCost = 0.0
+        var totalSaved = 0.0
+        var partialWarningCount = 0
+        var expectedRevision = boundRevisionAfterCommit
+        let applicableGlossary = glossaryEntries(forPackId: project.selectedGlossaryPackId, projectId: project.id)
+        let baseWorkDir = projectWorkDir(for: project.id).appendingPathComponent("gap_rescues", isDirectory: true)
+
+        do {
+            for (idx, item) in pendingRequests.enumerated() {
+                if Task.isCancelled || cancelledJobIds.contains(jobId) {
+                    throw CancellationError()
+                }
+                guard activeProject?.id == boundProjectId,
+                      activeProject?.videoPath == boundMediaPath,
+                      transcriptionStillCurrent(revision: expectedRevision, job: &job) else {
+                    return (allInserted, skippedDuplicates, totalCost)
+                }
+
+                let range = (startMs: item.startMs, endMs: item.endMs)
+                let reqLang = item.language ?? defaultLanguage
+                let rl = "\(PacificTime.formatTimecode(ms: range.startMs))–\(PacificTime.formatTimecode(ms: range.endMs))"
+                let basePct = Double(idx) / Double(max(1, pendingRequests.count))
+                liveTask?.subtitle = "正在补转第 \(idx + 1)/\(pendingRequests.count) 段（\(rl) · \(reqLang)）…"
+                liveTask?.progress = max(0.05, basePct)
+
+                let input = try TaskLifecycleGuards.TranscriptionInput(
+                    projectId: boundProjectId, revision: expectedRevision, url: mediaURL, stamp: sourceStamp, store: store)
+                let res: TranscriptionResult
+                do {
+                    res = try await TranscriptionService.transcribe(
+                        videoURL: mediaURL,
+                        engine: engine,
+                        language: reqLang,
+                        videoTitle: project.title,
+                        glossary: applicableGlossary,
+                        timeRangeMs: range,
+                        recognitionPreRollMs: item.recognitionPreRollMs,
+                        settings: effectiveSettings,
+                        preset: project.customStyle,
+                        workingDir: baseWorkDir.appendingPathComponent("\(range.startMs)_\(range.endMs)_\(reqLang)", isDirectory: true),
+                        store: store,
+                        keyStore: keyStore,
+                        transport: transport,
+                        allowCloudIntroForLocal: false,
+                        usageProject: project,
+                        input: input,
+                        reviewIntro: { [weak self] proposal in
+                            await self?.requestIntroDecision(proposal, jobId: jobId) ?? .skip
+                        },
+                        onProgress: nil
+                    )
+                } catch IntroReviewError.skipped {
+                    // Opening audition was skipped or not confirmed -> 0 requests, 0 completion lock!
+                    showToast("片头区间未完成试听确认，已跳过发送（$0.00）")
+                    continue
+                }
+
+                totalCost += res.actualCostUSD
+                totalSaved += res.savedByCacheUSD
+                usageRecords = store.loadUsageRecords()
+
+                if Task.isCancelled || cancelledJobIds.contains(jobId) {
+                    throw CancellationError()
+                }
+                guard activeProject?.id == boundProjectId,
+                      activeProject?.videoPath == boundMediaPath,
+                      transcriptionStillCurrent(revision: expectedRevision, job: &job) else {
+                    return (allInserted, skippedDuplicates, totalCost)
+                }
+
+                try input.verify()
+                let beforeSplice = cues
+                var incoming = TimelineGapDetector.filterNonSpeechHallucinations(res.cues).map { raw -> SubtitleCue in
+                    var copy = raw
+                    copy.reviewStateOverride = .untranslated
+                    return copy
+                }
+                incoming = TimelineGapDetector.flagAmbiguousShortRescueCues(
+                    incoming,
+                    rescueWindowMs: max(200, range.endMs - range.startMs)
+                )
+                if let wf = waveform, !incoming.isEmpty {
+                    incoming = SegmentationAndQC.snapCuesToWaveformVAD(
+                        cues: incoming,
+                        waveform: wf,
+                        maxSnapWindowMs: engine == .geminiAPI ? 260 : 180
+                    )
+                }
+
+                // Identify mutable draft cues ONLY from prior incomplete parent rescues covering this sub-window (`P1-01`)
+                let mutableParentDraftIds: Set<UUID> = Set(
+                    project.completedGapRescues
+                        .filter { rec in
+                            rec.coverageState == .partialUncovered
+                                && rec.startMs <= range.startMs + 80
+                                && rec.endMs >= range.endMs - 80
+                        }
+                        .flatMap(\.producedCueIds)
+                )
+
+                var insertedThisRange: [SubtitleCue] = []
+                if !incoming.isEmpty {
+                    do {
+                        let spliced = try TranscriptionService.replacingCues(
+                            existing: cues,
+                            incoming: incoming,
+                            range: range,
+                            wholeFile: false,
+                            mutableDraftCueIds: mutableParentDraftIds
+                        )
+                        cues = spliced.cues
+                        insertedThisRange = spliced.inserted
+                    } catch {
+                        // Splice rejected -> do NOT lock interval as completed (`P1-02`)!
+                        log(.warning, tag: "ASR", "区间 \(rl) 贴回未生效（\(error.localizedDescription)），保留原字幕并允许后续重试。")
+                    }
+                }
+
+                // Evaluate actual voiced speech coverage inside `range` (`P1-01` & `P1-02`)
+                let coverageEval = TimelineGapDetector.analyzeRescueCoverage(
+                    requestedRange: range,
+                    insertedCues: insertedThisRange,
+                    profileBins: profileBins,
+                    binMs: 50,
+                    referenceCues: cues
+                )
+                if coverageEval.state == .partialUncovered {
+                    partialWarningCount += 1
+                }
+
+                // Only persist completion record when valid dialogue cues were actually spliced onto the track!
+                if !insertedThisRange.isEmpty {
+                    project.completedGapRescues.append(CompletedGapRescueRecord(
+                        engineRawValue: engine.rawValue,
+                        modelId: resolvedModel,
+                        language: reqLang,
+                        startMs: range.startMs,
+                        endMs: range.endMs,
+                        insertedCount: insertedThisRange.count,
+                        coverageState: coverageEval.state,
+                        voicedCoverageRatio: coverageEval.voicedCoverageRatio,
+                        residualSubWindows: coverageEval.residualSubWindows,
+                        producedCueIds: insertedThisRange.map(\.id)
+                    ))
+                    let prior = activeProject
+                    activeProject = project
+                    guard persistActiveProject(checkingSourceStamp: sourceStamp) else {
+                        activeProject = prior
+                        cues = beforeSplice
+                        recomputeQC()
+                        stopForDraftConflict(&job)
+                        return (allInserted, skippedDuplicates, totalCost)
+                    }
+                    allInserted.append(contentsOf: insertedThisRange)
+                    expectedRevision = cueRevision
+                }
+
+                let doneFrac = Double(idx + 1) / Double(pendingRequests.count)
+                liveTask?.completedCount = idx + 1
+                liveTask?.progress = doneFrac
+                liveTask?.actualCostUSD = totalCost
+                liveTask?.savedByCacheUSD = totalSaved
+                job.completedChunks = idx + 1
+                job.progress = doneFrac
+                job.actualCostUSD = totalCost
+                job.detailMessage = "已补转 \(idx + 1)/\(pendingRequests.count) 段 · 累计新增 \(allInserted.count) 句"
+                upsertJob(job)
+            }
+
+            usageRecords = store.loadUsageRecords()
+            cacheStats = store.cacheCounts()
+            if let firstNew = allInserted.first {
+                selectedCueId = firstNew.id
+                scrollRequestCueId = firstNew.id
+            }
+
+            let residualTotal = pendingResidualSubWindows.count
+            job.status = .completed
+            job.progress = 1.0
+            job.detailMessage = String(
+                format: "补转 %d 段%@ · 新增 %d 句（$%.4f）",
+                pendingRequests.count,
+                residualTotal > 0 ? "（另有 \(residualTotal) 处漏听子窗待核）" : "完成",
+                allInserted.count,
+                totalCost
+            )
+            upsertJob(job)
+
+            liveTask = LiveTaskBanner(
+                kind: .transcribe,
+                phase: .completed,
+                title: allInserted.isEmpty
+                    ? "区间补转未产出可贴回对白（未锁定完成，可调子窗或语种重试）"
+                    : (partialWarningCount > 0
+                        ? "局部补转部分贴回 · 新增 \(allInserted.count) 句（检出 \(residualTotal) 处未覆盖子窗待补）"
+                        : "局部补转已贴回 · 新增 \(allInserted.count) 句对白"),
+                subtitle: String(
+                    format: "已处理 %d 段%@ · 实花 $%.4f",
+                    pendingRequests.count,
+                    skippedDuplicates > 0 ? "（跳过已完成重复区间 \(skippedDuplicates) 段）" : "",
+                    totalCost
+                ),
+                progress: 1.0,
+                completedCount: pendingRequests.count,
+                totalCount: pendingRequests.count,
+                actualCostUSD: totalCost,
+                savedByCacheUSD: totalSaved,
+                latestCueId: allInserted.first?.id
+            )
+            log(.success, tag: "ASR", "批量局部补转：\(pendingRequests.count) 段，新增 \(allInserted.count) 句，待补子窗 \(residualTotal) 处，跳过重复 \(skippedDuplicates) 段，实花 \(String(format: "$%.4f", totalCost))。")
+
+            endJob(project.id)
+            finishedNormally = true
+
+            await scanTimelineSpeechGaps(forceRescanAudio: false)
+            guard activeProject?.id == boundProjectId, activeProject?.videoPath == boundMediaPath else {
+                return (allInserted, skippedDuplicates, totalCost)
+            }
+            refreshSmartMergeProposals()
+
+            if autoChainLocalPolish, !allInserted.isEmpty, !isChineseDirectMode {
+                let newIds = Set(allInserted.map(\.id))
+                requestPendingDeltaPolish(onlyCueIds: newIds, skipCostGate: false)
+            }
+            return (allInserted, skippedDuplicates, totalCost)
+        } catch is CancellationError {
+            usageRecords = store.loadUsageRecords()
+            job.status = .pausedResumable
+            job.detailMessage = "已暂停局部补转（已完成区间已落盘，在途请求若已发出请核对账单）"
+            upsertJob(job)
+            liveTask?.phase = .paused
+            liveTask?.title = "局部补转已暂停 · 已新增 \(allInserted.count) 句"
+            liveTask?.subtitle = "后续未发区间已停止发送；在途请求是否计费以服务端账单为准。"
+            liveTask?.canResume = false
+            return (allInserted, skippedDuplicates, totalCost)
+        } catch {
+            usageRecords = store.loadUsageRecords()
+            job.status = .pausedResumable
+            job.errorMessage = error.localizedDescription
+            upsertJob(job)
+            liveTask?.phase = .failed
+            liveTask?.title = "局部补转中断（若服务端已返回计费，已记入账单）"
+            liveTask?.errorReason = error.localizedDescription
+            showToast(error.localizedDescription)
+            return (allInserted, skippedDuplicates, totalCost)
+        }
+    }
+
+    // MARK: P0-2 Smart Fragment Merge, Batch Undo & P1-2 Short-Cue Extension
+
+    func openSmartMergeSheet() {
+        guard !cues.isEmpty else {
+            showToast("当前还没有字幕条目")
+            return
+        }
+        commitInlineCueEdit(clearPins: true)
+        refreshSmartMergeProposals()
+        showSmartMergeSheet = true
+    }
+
+    func refreshSmartMergeProposals() {
+        guard let project = activeProject, cues.count >= 2 else {
+            smartMergeProposals = []
+            return
+        }
+        smartMergeProposals = SmartCueMerger.recommendMerges(
+            cues: cues,
+            preset: project.customStyle,
+            videoWidth: project.width,
+            videoHeight: project.height
+        )
+    }
+
+    @discardableResult
+    func applySmartMergeBatch(
+        acceptedPairIds: Set<String>,
+        customTargetsByPairId: [String: String] = [:],
+        label: String? = nil
+    ) -> Int {
+        guard var project = activeProject, !isBusy, saveProblem == nil, !acceptedPairIds.isEmpty else {
+            return 0
+        }
+        commitInlineCueEdit(clearPins: true)
+        let beforeCues = cues
+        let result = SmartCueMerger.applySelectedMergesWithUndoGroups(
+            cues: beforeCues,
+            acceptedPairIds: acceptedPairIds,
+            customTargetsByPairId: customTargetsByPairId
+        )
+        guard result.mergedCount > 0 else { return 0 }
+
+        let snapshotLabel = label ?? "智能合并 \(result.mergedCount) 组碎句（\(beforeCues.count) → \(result.cues.count) 句）"
+        project.batchUndoHistory.append(CueBatchUndoSnapshot(
+            label: snapshotLabel,
+            replacementGroups: result.undoGroups,
+            previousCues: []
+        ))
+        if project.batchUndoHistory.count > 8 {
+            project.batchUndoHistory.removeFirst(project.batchUndoHistory.count - 8)
+        }
+
+        cues = result.cues
+        activeProject = project
+        guard persistActiveProject() else {
+            cues = beforeCues
+            recomputeQC()
+            return 0
+        }
+        if let sid = selectedCueId, !cues.contains(where: { $0.id == sid }) {
+            selectedCueId = cues.first?.id
+        }
+        refreshSmartMergeProposals()
+        log(.success, tag: "MERGE", "\(snapshotLabel)，原已审校句保持不变，合并句已标为「已改待复审」。")
+        showToast("已合并 \(result.mergedCount) 组碎句（\(beforeCues.count) → \(cues.count) 句，可随时整批撤销）")
+        return result.mergedCount
+    }
+
+    @discardableResult
+    func undoLastCueBatchOperation() -> Bool {
+        guard var project = activeProject, !isBusy, saveProblem == nil else {
+            showToast("当前有任务运行中或草稿冲突，暂不能撤销")
+            return false
+        }
+        commitInlineCueEdit(clearPins: true)
+        guard let snapshot = project.batchUndoHistory.last else {
+            showToast("当前没有可撤销的批量操作记录")
+            return false
+        }
+        let previousCurrent = cues
+        let beforeUndoCount = cues.count
+
+        let nextCues: [SubtitleCue]
+        if !snapshot.replacementGroups.isEmpty {
+            // Targeted UUID-scoped undo (`P0-03`): ONLY revert the exact UUIDs produced by that batch op,
+            // leaving any subsequent edits to other cues OR newly rescued gap cues 100% untouched!
+            var groupByFirstId: [UUID: CueUndoReplacementGroup] = [:]
+            var secondaryIds = Set<UUID>()
+            for grp in snapshot.replacementGroups {
+                guard let firstId = grp.producedCueIds.first else { continue }
+                groupByFirstId[firstId] = grp
+                for extraId in grp.producedCueIds.dropFirst() {
+                    secondaryIds.insert(extraId)
+                }
+            }
+            let currentIdSet = Set(cues.map(\.id))
+            guard groupByFirstId.keys.contains(where: { currentIdSet.contains($0) }) else {
+                showToast("该批量操作对应的字幕已被替换或删除，已安全跳过过期撤销")
+                project.batchUndoHistory.removeLast()
+                activeProject = project
+                _ = persistActiveProject()
+                return false
+            }
+
+            var rebuilt: [SubtitleCue] = []
+            rebuilt.reserveCapacity(cues.count + snapshot.replacementGroups.count)
+            var appliedGroups = 0
+            for cue in cues {
+                if secondaryIds.contains(cue.id) {
+                    continue
+                }
+                if let grp = groupByFirstId[cue.id] {
+                    // Protect ANY post-batch modification (source text, target text, timecode, lock, human confirmation, or vertical placement) (`P0-A`).
+                    // Timing-only undo preserves orthogonal manual vertical placement adjustments while restoring startMs/endMs!
+                    guard let restored = grp.safeRestoredCues(for: cue) else {
+                        rebuilt.append(cue)
+                        continue
+                    }
+                    rebuilt.append(contentsOf: restored)
+                    appliedGroups += 1
+                } else {
+                    rebuilt.append(cue)
+                }
+            }
+            guard appliedGroups > 0 else {
+                showToast("合并句已被人工定稿修改，为防丢稿未回退人工定稿")
+                return false
+            }
+            rebuilt.sort { $0.startMs < $1.startMs }
+            for i in rebuilt.indices { rebuilt[i].index = i + 1 }
+            nextCues = rebuilt
+        } else if !snapshot.previousCues.isEmpty {
+            nextCues = snapshot.previousCues
+        } else {
+            return false
+        }
+
+        project.batchUndoHistory.removeLast()
+        cues = nextCues
+        activeProject = project
+        guard persistActiveProject() else {
+            cues = previousCurrent
+            recomputeQC()
+            return false
+        }
+        if let sid = selectedCueId, !cues.contains(where: { $0.id == sid }) {
+            selectedCueId = cues.first?.id
+        }
+        refreshSmartMergeProposals()
+        log(.info, tag: "MERGE", "已撤销批量操作「\(snapshot.label)」，字幕恢复为 \(cues.count) 句（原 \(beforeUndoCount) 句）。")
+        showToast("已撤销「\(snapshot.label)」，恢复至 \(cues.count) 句")
+        return true
+    }
+
+    /// Safely extends `<750ms` standalone short cues into trailing silent gaps (leaving `>=60ms` buffer before the next cue),
+    /// with targeted UUID-scoped batch undo support.
+    @discardableResult
+    func extendShortCuesIntoSafeTrailingSilence(targetMinDurationMs: Int = 820) -> Int {
+        guard var project = activeProject, !isBusy, saveProblem == nil, !cues.isEmpty else { return 0 }
+        commitInlineCueEdit(clearPins: true)
+        let beforeCues = cues
+        let maxTimelineMs = max(mediaDurationMs, Int((project.durationSeconds * 1000.0).rounded()), cues.last?.endMs ?? 1_000)
+        var updated = cues
+        var undoGroups: [CueUndoReplacementGroup] = []
+        var fixedCount = 0
+
+        for i in updated.indices where !updated[i].isLocked && updated[i].durationMs < 750 {
+            let maxEnd = (i + 1 < updated.count) ? (updated[i + 1].startMs - 60) : maxTimelineMs
+            let desiredEnd = min(maxEnd, updated[i].startMs + targetMinDurationMs)
+            if desiredEnd > updated[i].endMs + 40 {
+                let originalCue = updated[i]
+                updated[i].endMs = desiredEnd
+                undoGroups.append(CueUndoReplacementGroup(
+                    producedCueIds: [updated[i].id],
+                    expectedProducedTexts: ["\(updated[i].sourceText)\n\(updated[i].targetText)"],
+                    expectedProducedCues: [updated[i]],
+                    restoredCues: [originalCue],
+                    timingOnly: true
+                ))
+                fixedCount += 1
+            }
+        }
+        guard fixedCount > 0 else {
+            showToast("当前短时长句紧贴下一句，推荐使用「智能碎句合并」处理")
+            return 0
+        }
+
+        let snapLabel = "延展 \(fixedCount) 条短句尾停"
+        project.batchUndoHistory.append(CueBatchUndoSnapshot(label: snapLabel, replacementGroups: undoGroups))
+        if project.batchUndoHistory.count > 8 {
+            project.batchUndoHistory.removeFirst(project.batchUndoHistory.count - 8)
+        }
+        cues = updated
+        activeProject = project
+        guard persistActiveProject() else {
+            cues = beforeCues
+            recomputeQC()
+            return 0
+        }
+        showToast("已向后安全延展 \(fixedCount) 条短字幕时长（未越过下一句，可一键撤销）")
+        return fixedCount
+    }
+
+    // MARK: P1-1 Targeted Local Delta Re-Polish (Only Untranslated & Merged/Modified Cues!)
+
+    func openPendingDeltaPolishSheet() {
+        guard !cues.isEmpty else {
+            showToast("当前还没有字幕条目")
+            return
+        }
+        guard !pendingDeltaReviewIndices.isEmpty else {
+            showToast("当前没有新增未译或合并待复审条目，无需重复扣费审校")
+            return
+        }
+        openTranslateSheet(mode: .pendingDeltaReview, scope: .untranslatedOnly, forceRetranslate: false)
+    }
+
+    func requestPendingDeltaPolish(
+        onlyCueIds: Set<UUID>? = nil,
+        providerOverride: TranslationProvider? = nil,
+        modelOverride: String? = nil,
+        styleOverride: EditorialPolishStyle? = nil,
+        skipCostGate: Bool = false
+    ) {
+        let targetIndices = cues.indices.filter { idx in
+            guard cues[idx].needsTargetedAIReview else { return false }
+            if let filterIds = onlyCueIds {
+                return filterIds.contains(cues[idx].id)
+            }
+            return true
+        }
+        guard !targetIndices.isEmpty else {
+            showToast("当前没有需要局部补译或复审的异常句（原已审句免重复扣费）")
+            return
+        }
+        let untransCount = targetIndices.filter { cues[$0].effectiveReviewState == .untranslated }.count
+        let modCount = targetIndices.count - untransCount
+        let scopeDesc: String = {
+            if untransCount > 0 && modCount > 0 {
+                return "局部补译复审 \(targetIndices.count) 句（新增未译 \(untransCount) + 已改待审 \(modCount)）"
+            } else if untransCount > 0 {
+                return "仅局部补译审校新增 \(untransCount) 句"
+            } else {
+                return "仅局部复审合并/改动 \(modCount) 句"
+            }
+        }()
+        requestEditorialPolish(
+            indices: targetIndices,
+            providerOverride: providerOverride,
+            modelOverride: modelOverride,
+            styleOverride: styleOverride,
+            fixObviousASRTypos: true,
+            forceBypassCache: false,
+            skipCostGate: skipCostGate,
+            onlyExisting: false,
+            allowSourceResplit: false,
+            isDeltaReviewScope: true,
+            title: scopeDesc
+        )
+    }
+
+    // MARK: P2 Project-Scoped Higgsfield Bilingual Master Style Helper
+
+    func applyHiggsfieldProjectExportStyle() {
+        finishStyleAdjustment()
+        guard var project = activeProject, saveProblem == nil else { return }
+        ensureStyleHistoryContext(for: project)
+        let isVert = project.height > project.width
+        let nextStyle = HiggsfieldExportPreset.projectScopedStyle(inheriting: project.customStyle, isVertical: isVert)
+        if !project.customStyle.hasSameVisualStyle(as: nextStyle) {
+            pushStyleUndoSnapshot(project.customStyle)
+            project.customStyle = nextStyle
+        }
+        if project.workflowMode == .monolingualDirect {
+            project.workflowMode = .bilingual
+        }
+        activeProject = project
+        _ = persistActiveProject()
+        showToast("已为当前工程应用 Higgsfield 双语成片样式（暖黄简中在上 · 近白原文在下，不影响全局预设与其他项目）")
+    }
 
     func updateCue(_ updated: SubtitleCue, persist: Bool = true) {
-        guard let idx = cues.firstIndex(where: { $0.id == updated.id }) else { return }
-        cues[idx] = updated
+        guard let idx = cues.firstIndex(where: { $0.id == updated.id }) else {
+            // Support per-child vertical offset adjustments from Export Width Review split previews (`R5 #30`)
+            if let parentId = updated.originCueIds?.first,
+               let partIndex = updated.splitPartIndex,
+               let parentIdx = cues.firstIndex(where: { $0.id == parentId }),
+               WidthInputs.isCurrentPreviewPart(updated, of: cues[parentIdx]) {
+                var parent = cues[parentIdx]
+                var map = parent.splitPartOffsetsAt1080p ?? [:]
+                if let off = updated.verticalOffsetAt1080p {
+                    map[partIndex] = off
+                } else {
+                    map.removeValue(forKey: partIndex)
+                }
+                parent.splitPartOffsetsAt1080p = map.isEmpty ? nil : map
+                cues[parentIdx] = parent
+                if persist { persistActiveProject() }
+            }
+            return
+        }
+        let existing = cues[idx]
+        var normalized = updated
+        normalized.clearSplitOffsetsIfChanged(from: existing)
+        if normalized.targetText != existing.targetText {
+            let trimmed = normalized.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if normalized.reviewStateOverride == existing.reviewStateOverride {
+                normalized.reviewStateOverride = trimmed.isEmpty ? .untranslated : .humanConfirmed
+            }
+            if !trimmed.isEmpty && normalized.effectiveReviewState == .humanConfirmed {
+                normalized.flags.remove(.needsReview)
+                normalized.prePolishTargetText = nil
+            }
+        } else if normalized.sourceText != existing.sourceText,
+                  !normalized.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  normalized.effectiveReviewState != .humanConfirmed {
+            normalized.reviewStateOverride = .needsPolishReview
+            normalized.flags.insert(.needsReview)
+        }
+        cues[idx] = normalized
         if persist { persistActiveProject() }
     }
 
     func setActiveCueStartToPlayhead() {
+        commitInlineCueEdit(clearPins: true)
         guard var cue = selectedCue, currentTimeMs < cue.endMs - 160 else { return }
         cue.startMs = currentTimeMs
         updateCue(cue)
     }
 
     func setActiveCueEndToPlayhead() {
+        commitInlineCueEdit(clearPins: true)
         guard var cue = selectedCue, currentTimeMs > cue.startMs + 160 else { return }
         cue.endMs = currentTimeMs
         updateCue(cue)
     }
 
     func splitSelectedCue() {
+        commitInlineCueEdit(clearPins: true)
         guard let id = selectedCueId, let idx = cues.firstIndex(where: { $0.id == id }) else { return }
         let parts = SegmentationAndQC.splitCue(cues[idx], atMs: currentTimeMs)
         cues.replaceSubrange(idx...idx, with: parts)
@@ -2675,15 +4259,37 @@ final class AppState: ObservableObject {
     }
 
     func mergeSelectedWithNext() {
-        guard let id = selectedCueId, let idx = cues.firstIndex(where: { $0.id == id }), idx + 1 < cues.count else { return }
-        let merged = SegmentationAndQC.mergeCues(cues[idx], cues[idx + 1])
+        // Commit any active inline text edit FIRST so subsequent Esc never clobbers the merged cue (`P0-04`)!
+        commitInlineCueEdit(clearPins: true)
+        guard var project = activeProject, !isBusy, saveProblem == nil,
+              let id = selectedCueId, let idx = cues.firstIndex(where: { $0.id == id }), idx + 1 < cues.count else { return }
+        let left = cues[idx]
+        let right = cues[idx + 1]
+        let merged = SmartCueMerger.mergePair(left, right)
+        let grp = CueUndoReplacementGroup(
+            producedCueIds: [merged.id],
+            expectedProducedTexts: ["\(merged.sourceText)\n\(merged.targetText)"],
+            expectedProducedCues: [merged],
+            restoredCues: [left, right]
+        )
+        project.batchUndoHistory.append(CueBatchUndoSnapshot(
+            label: "单句合并 #\(left.index)+#\(right.index)",
+            replacementGroups: [grp]
+        ))
+        if project.batchUndoHistory.count > 8 {
+            project.batchUndoHistory.removeFirst(project.batchUndoHistory.count - 8)
+        }
         cues.replaceSubrange(idx...(idx + 1), with: [merged])
+        for i in cues.indices { cues[i].index = i + 1 }
         selectedCueId = merged.id
+        activeProject = project
         persistActiveProject()
-        showToast("已合并相邻两句")
+        refreshSmartMergeProposals()
+        showToast("已合并相邻两句（可撤销）")
     }
 
     func splitAllOverlongCues() {
+        commitInlineCueEdit(clearPins: true)
         guard let project = activeProject else { return }
         let before = cues.count
         cues = SegmentationAndQC.splitAllOverlongCues(
@@ -2694,12 +4300,14 @@ final class AppState: ObservableObject {
     }
 
     func fixAllOverlaps() {
+        commitInlineCueEdit(clearPins: true)
         cues = SegmentationAndQC.fixOverlaps(cues, minGapMs: 40)
         persistActiveProject()
         showToast("已消除全部时间重叠（保持 ≥40ms 间隙）")
     }
 
     func snapAllCuesToWaveform() {
+        commitInlineCueEdit(clearPins: true)
         guard let wf = waveform else {
             showToast("请先载入视频以提取人声波形")
             return
@@ -3206,7 +4814,7 @@ final class AppState: ObservableObject {
     }
 
     private func requestIntroDecision(_ proposal: IntroOffer, jobId: UUID) async -> IntroDecision {
-        guard activeJobId == jobId else { return .skip }
+        guard activeJobId == jobId, introAudition.isHostAttached else { return .skip }
         player.pause()
         liveTask?.subtitle = "正在等待本机试听和确认"
         let decision = await introAudition.ask(proposal, muted: isMuted, volume: volume)
@@ -3226,6 +4834,10 @@ final class AppState: ObservableObject {
     ) {
         guard !isBusy, saveProblem == nil, let projectID = activeProject?.id else { return }
         let revision = cueRevision
+        guard let path = activeProject?.videoPath, let stamp = try? MediaStamp(URL(fileURLWithPath: path)) else {
+            showToast("无法核实原片，请检查视频关联后再转写。")
+            return
+        }
         if let rescue = autoRescueIntroGapOverride, settings.autoRescueIntroGap != rescue {
             settings.autoRescueIntroGap = rescue
             try? store.saveSettings(settings)
@@ -3240,7 +4852,7 @@ final class AppState: ObservableObject {
                 timeRangeMs: timeRangeMs,
                 modelOverride: modelOverride,
                 glossaryPackIdOverride: glossaryPackIdOverride,
-                allowCloudIntroForLocal: allowCloudIntroForLocal
+                allowCloudIntroForLocal: allowCloudIntroForLocal, approvedStamp: stamp
             )
         }
     }
@@ -3256,10 +4868,18 @@ final class AppState: ObservableObject {
         timeRangeMs: (startMs: Int, endMs: Int)? = nil,
         modelOverride: String? = nil,
         glossaryPackIdOverride: String? = nil,
-        allowCloudIntroForLocal: Bool = false
+        allowCloudIntroForLocal: Bool = false,
+        approvedStamp: MediaStamp? = nil
     ) async {
         guard var project = activeProject, let vPath = project.videoPath else {
             showToast("当前工程尚未绑定视频文件")
+            return
+        }
+        let mediaURL = URL(fileURLWithPath: vPath)
+        guard let sourceStamp = try? MediaStamp(mediaURL),
+              approvedStamp == nil || approvedStamp == sourceStamp else {
+            lastResumeAction = nil
+            showToast("转写原片已变化，请检查视频关联后重新确认。")
             return
         }
         if !force && timeRangeMs == nil && project.plan[.transcribe].isSkipped && !cues.isEmpty {
@@ -3300,9 +4920,11 @@ final class AppState: ObservableObject {
             guard persistActiveProject() else { return }
         }
 
-        // Monthly budget guardrail for cloud ASR
-        if (engine.isCloudAPI || allowCloudIntroForLocal) && monthSpendUSD >= settings.monthlyBudgetLimitUSD {
-            showToast(String(format: "本月累计费用 $%.3f 已达预算上限 $%.2f，已暂停云端转写。", monthSpendUSD, settings.monthlyBudgetLimitUSD))
+        // Monthly budget guardrail for cloud ASR (`0` = unlimited)
+        if (engine.isCloudAPI || allowCloudIntroForLocal),
+           settings.monthlyBudgetLimitUSD > 0,
+           (monthSpendUSD + heldMonthBudgetUSD) >= settings.monthlyBudgetLimitUSD {
+            showToast(String(format: "本月已支出与冻结总额 $%.3f 已达预算上限 $%.2f，已暂停云端转写。", monthSpendUSD + heldMonthBudgetUSD, settings.monthlyBudgetLimitUSD))
             return
         }
 
@@ -3334,7 +4956,7 @@ final class AppState: ObservableObject {
                     timeRangeMs: timeRangeMs,
                     modelOverride: modelOverride,
                     glossaryPackIdOverride: glossaryPackIdOverride,
-                    allowCloudIntroForLocal: allowCloudIntroForLocal
+                    allowCloudIntroForLocal: allowCloudIntroForLocal, approvedStamp: sourceStamp
                 )
             }
         }
@@ -3352,8 +4974,10 @@ final class AppState: ObservableObject {
             let jobId = job.id
             let packId = glossaryPackIdOverride ?? project.selectedGlossaryPackId
             let applicableGlossary = glossaryEntries(forPackId: packId, projectId: project.id)
+            let input = try TaskLifecycleGuards.TranscriptionInput(
+                projectId: project.id, revision: transcriptionRevision, url: mediaURL, stamp: sourceStamp, store: store)
             let result = try await TranscriptionService.transcribe(
-                videoURL: URL(fileURLWithPath: vPath),
+                videoURL: mediaURL,
                 engine: engine,
                 language: language,
                 videoTitle: project.title,
@@ -3367,6 +4991,7 @@ final class AppState: ObservableObject {
                 transport: transport,
                 allowCloudIntroForLocal: allowCloudIntroForLocal,
                 usageProject: project,
+                input: input,
                 reviewIntro: { [weak self] proposal in
                     await self?.requestIntroDecision(proposal, jobId: jobId) ?? .skip
                 },
@@ -3389,6 +5014,7 @@ final class AppState: ObservableObject {
             guard transcriptionStillCurrent(revision: transcriptionRevision, job: &job) else { return }
             usageRecords = store.loadUsageRecords()
             cacheStats = store.cacheCounts()
+            try input.verify()
             var insertedCues = result.cues
             if let wf = waveform {
                 insertedCues = SegmentationAndQC.snapCuesToWaveformVAD(cues: insertedCues, waveform: wf, maxSnapWindowMs: engine == .geminiAPI ? 320 : 240)
@@ -3425,7 +5051,7 @@ final class AppState: ObservableObject {
                 switchedToChineseDirect = true
             }
             activeProject = project
-            guard persistActiveProject() else {
+            guard persistActiveProject(checkingSourceStamp: sourceStamp) else {
                 activeProject = previousProject
                 cues = before
                 recomputeQC()
@@ -3497,6 +5123,18 @@ final class AppState: ObservableObject {
                 )
             }
             upsertJob(job)
+        } catch MediaPreflightError.sourceChanged {
+            usageRecords = store.loadUsageRecords()
+            cacheStats = store.cacheCounts()
+            lastResumeAction = nil
+            job.status = .cancelled
+            job.detailMessage = "转写原片已更换，保留已记账的回执，未写入旧字幕。"
+            upsertJob(job)
+            liveTask?.phase = .failed
+            liveTask?.title = job.detailMessage
+            liveTask?.subtitle = "请核实关联的原片，再重新确认转写。"
+            liveTask?.canResume = false
+            showToast(job.detailMessage)
         } catch is IntroReviewError {
             job.status = .cancelled
             job.detailMessage = "已跳过片头补听，未提交本段请求。"
@@ -3522,7 +5160,7 @@ final class AppState: ObservableObject {
             if timeRangeMs == nil {
                 project.plan[.transcribe] = .failed(message: error.localizedDescription, resumeFromChunk: nil)
                 activeProject = project
-                guard persistActiveProject() else { stopForDraftConflict(&job); return }
+                guard persistActiveProject(checkingSourceStamp: sourceStamp) else { stopForDraftConflict(&job); return }
             }
             liveTask?.phase = .failed
             liveTask?.title = timeRangeMs == nil ? "语音转写中断" : "局部补转未完成"
@@ -3534,6 +5172,234 @@ final class AppState: ObservableObject {
     }
 
     // MARK: Dual-Engine Context Translation with Cost Gate, Glossary Pack & Segment Re-translation
+
+    private struct StudioTextAction: Sendable {
+        var sourceIds: [UUID]
+        let editorial: Bool
+        var provider: TranslationProvider?
+        var model: String?
+        var pack: String?
+        var style: EditorialPolishStyle?
+        var alternateOnly = false
+        var bypass = false
+        var fixASR = false
+        var onlyExisting = false
+        var allowResplit = true
+        var delta = false
+
+        func resolve(_ project: BilineProject, _ settings: AppSettings) -> TextInputs {
+            let engine = provider ?? (editorial ? settings.editorialProvider : project.activeProvider)
+            let analysis = engine == .openAI ? settings.editorialOpenAIModel : settings.editorialGeminiModel
+            return TextInputs(provider: engine, model: model ?? (editorial ? analysis : project.activeModelId),
+                pack: pack ?? project.selectedGlossaryPackId, style: editorial ? (style ?? settings.editorialPolishStyle) : nil,
+                chunkSize: editorial ? 32 : max(1, settings.chunkSizeCues),
+                strict: allowResplit && !alternateOnly && settings.strictSingleLineGuard)
+        }
+    }
+
+    private struct TextInputs: Equatable, Sendable {
+        let provider: TranslationProvider
+        let model: String
+        let pack: String
+        let style: EditorialPolishStyle?
+        let chunkSize: Int
+        let strict: Bool
+    }
+
+    private struct StudioTextQuote: Sendable {
+        let projectId: UUID
+        let revision: Double
+        let action: StudioTextAction
+        let inputs: TextInputs
+        let selection: PreparedSelection
+        let indices: [Int]
+        let terms: [GlossaryEntry]
+        let storedTerms: String
+        let estimate: CostEstimate
+
+        func accepts(_ approved: CostEstimate) -> Bool {
+            TaskLifecycleGuards.authorizesPaidPreApproval(
+                approved: approved, current: estimate, projectId: projectId, cueRevision: revision,
+                preSplitEligibleIds: estimate.approvedSourceCueIds ?? [], postSplitEligibleIds: estimate.targetCueIds,
+                expectedChunkSize: inputs.chunkSize)
+        }
+    }
+
+    private var studioQuoteID = UUID()
+
+    // A peer can save metadata without touching cueRevision. Adopt those changes when
+    // this window has no conflicting draft, otherwise keep the local edits for review.
+    @discardableResult
+    func refreshStudioProject() -> Bool {
+        guard let project = activeProject, let stored = lastStoredProject, stored.id == project.id,
+              let revision = cueRevision, saveProblem == nil else { return false }
+        do {
+            let disk = try store.projectSnapshot(id: project.id)
+            guard disk.revision == revision, disk.project.videoPath == stored.videoPath else {
+                throw SQLiteStore.ProjectWriteError.conflict
+            }
+            if !TaskLifecycleGuards.sameTextProject(stored, disk.project) {
+                guard TaskLifecycleGuards.sameTextProject(project, stored) ||
+                      TaskLifecycleGuards.sameTextProject(project, disk.project) else {
+                    throw SQLiteStore.ProjectWriteError.conflict
+                }
+                activeProject = disk.project
+                lastStoredProject = disk.project
+            }
+            return true
+        } catch {
+            noteSaveProblem(error)
+            showToast("工程内容已更新，请保留草稿或重载后重新确认。")
+            return false
+        }
+    }
+
+    private func studioSelectionIds(_ indices: [Int]?) -> [UUID] {
+        guard let indices else { return cues.map(\.id) }
+        let selected = Set(indices)
+        return cues.indices.filter { selected.contains($0) }.map { cues[$0].id }
+    }
+
+    private func studioTextQuote(_ action: StudioTextAction, prior: StudioTextQuote? = nil,
+                                 displayedTerms: String? = nil) -> StudioTextQuote? {
+        guard refreshStudioProject(), let project = activeProject, let revision = cueRevision else { return nil }
+        let inputs = action.resolve(project, settings)
+        let requested = Set(action.sourceIds)
+        let eligible = cues.indices.filter { index in
+            let cue = cues[index]
+            guard requested.contains(cue.id) else { return false }
+            if action.alternateOnly { return true }
+            if cue.isProtectedFromAutomatedOverwrite { return false }
+            if action.onlyExisting && cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
+            return !action.delta || cue.needsTargetedAIReview
+        }
+        guard !eligible.isEmpty else {
+            showToast("所选范围内已没有待处理的字幕，已保留人工定稿和锁定稿。")
+            return nil
+        }
+        let selection = prepareSingleLineSource(indices: eligible, strictSingleLine: inputs.strict)
+        let indices = selection.indices ?? eligible
+        // Check both the original lineage and any newly generated children before saving a split.
+        let sources = eligible.map { cues[$0] }
+        let items = selection.changed ? sources + indices.map { selection.cues[$0] } : sources
+        guard !store.hasUnresolvedBudgetReceipt(projectId: project.id, cues: items) else {
+            showToast("所选句段有待核回执，请先在「费用与日志」核销后再继续。")
+            return nil
+        }
+        let storedTerms = TaskLifecycleGuards.storedGlossarySignature(store: store, pack: inputs.pack, projectId: project.id)
+        var terms = glossaryEntries(forPackId: inputs.pack, projectId: project.id)
+        let missedNotification = prior.map {
+            $0.inputs.pack == inputs.pack && $0.storedTerms != storedTerms &&
+                TaskLifecycleGuards.glossarySignature(terms) == TaskLifecycleGuards.glossarySignature($0.terms)
+        } ?? false
+        if missedNotification || (displayedTerms != nil && displayedTerms != storedTerms) {
+            // A different process may update SQLite before the window receives its notification.
+            glossaryPacks = store.loadGlossaryPacks()
+            glossary = store.loadGlossaryEntries()
+            terms = glossaryEntries(forPackId: inputs.pack, projectId: project.id)
+        }
+        let language = inputs.style == .chineseTypoFix ? "zh-Hans" : project.targetLanguage
+        let sourceLimit = project.customStyle.maxSourceCharsPerLine
+        let limit = TranslationTargetLanguage.isCJKCompact(forCode: language) ? project.customStyle.maxChineseCharsPerLine : sourceLimit
+        let estimate: CostEstimate
+        if let style = inputs.style {
+            estimate = editorialPipeline.estimateCost(
+                cues: selection.cues, indicesToPolish: indices,
+                videoSummary: project.videoSummary.isEmpty ? project.title : project.videoSummary,
+                glossary: terms, provider: inputs.provider, modelId: inputs.model, style: style,
+                fixObviousASRTypos: action.fixASR, targetLanguage: language, maxZhChars: limit,
+                maxSourceChars: sourceLimit, windowSize: inputs.chunkSize, forceBypassCache: action.bypass)
+        } else {
+            estimate = translationPipeline.estimateCost(
+                cues: selection.cues, indicesToTranslate: indices,
+                videoSummary: TranslationPipeline.effectiveSummary(project.videoSummary, title: project.title),
+                glossary: terms, provider: inputs.provider, modelId: inputs.model, targetLanguage: language,
+                maxZhChars: limit, maxSourceChars: sourceLimit, chunkSize: inputs.chunkSize,
+                storeAsAlternateOnly: action.alternateOnly, forceBypassCache: action.bypass)
+        }
+        return StudioTextQuote(projectId: project.id, revision: revision, action: action, inputs: inputs,
+                               selection: selection, indices: indices, terms: terms, storedTerms: storedTerms,
+                               estimate: estimate.withApprovalContext(projectId: project.id, cueRevision: revision,
+                                                                      sourceCueIds: sources.map(\.id),
+                                                                      storedGlossaryFingerprint: storedTerms))
+    }
+
+    private func presentStudioQuote(_ quote: StudioTextQuote, title: String) {
+        let id = UUID()
+        studioQuoteID = id
+        pendingCostGate = PendingCostGate(title: title, estimate: quote.estimate) { [weak self] in
+            guard let self, self.studioQuoteID == id else { return }
+            self.pendingCostGate = nil
+            self.studioQuoteID = UUID()
+            guard let current = self.revalidateStudioQuote(quote) else { return }
+            self.dispatchStudioQuote(current)
+        }
+    }
+
+    private func revalidateStudioQuote(_ approved: StudioTextQuote) -> StudioTextQuote? {
+        guard !isBusy, activeProject?.id == approved.projectId, cueRevision == approved.revision,
+              let current = studioTextQuote(approved.action, prior: approved) else { return nil }
+        guard current.estimate.quotedPaidCueIds.isEmpty ||
+            (current.inputs == approved.inputs && current.accepts(approved.estimate)) else {
+            presentStudioQuote(current, title: "翻译或审校输入已更新，请重新确认费用")
+            return nil
+        }
+        return current
+    }
+
+    private func submitStudioText(_ action: StudioTextAction, skip: Bool, approved: CostEstimate?,
+                                  automatic: Bool, title: String) {
+        guard let quote = studioTextQuote(action, displayedTerms: approved?.storedGlossaryFingerprint) else { return }
+        let accepted = approved.map { skip && quote.accepts($0) } ??
+            (skip || (automatic && settings.autoConfirmThresholdUSD > 0 &&
+                      quote.estimate.estimatedCostUSD <= settings.autoConfirmThresholdUSD))
+        if !quote.estimate.quotedPaidCueIds.isEmpty && !accepted {
+            presentStudioQuote(quote, title: title)
+        } else {
+            dispatchStudioQuote(quote)
+        }
+    }
+
+    private func dispatchStudioQuote(_ approved: StudioTextQuote) {
+        guard !isBusy else { return }
+        studioQuoteID = UUID()
+        runningTaskHandle?.cancel()
+        runningTaskHandle = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled, let live = self.revalidateStudioQuote(approved),
+                  self.applyApprovedSelection(live.selection) else { return }
+            if live.action.editorial {
+                await self.executeEditorialPolish(live)
+            } else {
+                await self.executeTranslation(live)
+            }
+        }
+    }
+
+    private func attemptVerifier(_ quote: StudioTextQuote, project: BilineProject, jobId: UUID,
+                                 tracker: TaskLifecycleGuards.TextBillingTracker)
+        -> @Sendable (Int, Double?, Double) async throws -> Void {
+        let store = store
+        let memoryTerms = TaskLifecycleGuards.glossarySignature(quote.terms)
+        return { [weak self] chunk, revision, amount in
+            guard let self, let revision,
+                  await self.activeTextInputsMatch(quote, project: project, jobId: jobId, terms: memoryTerms),
+                  let disk = try? store.projectSnapshot(id: quote.projectId), disk.revision == revision,
+                  TaskLifecycleGuards.sameTextProject(project, disk.project),
+                  TaskLifecycleGuards.storedGlossarySignature(store: store, pack: quote.inputs.pack,
+                                                               projectId: quote.projectId) == quote.storedTerms else {
+                throw TranslationError.cacheInvalidatedRequiresApproval(chunkIndex: chunk)
+            }
+            try tracker.authorize(amount, chunk: chunk, ceiling: quote.estimate.estimatedCostUSD)
+        }
+    }
+
+    private func activeTextInputsMatch(_ quote: StudioTextQuote, project: BilineProject, jobId: UUID, terms: String) -> Bool {
+        guard !Task.isCancelled, activeJobId == jobId, let activeProject, saveProblem == nil,
+              TaskLifecycleGuards.sameTextProject(activeProject, project),
+              quote.action.resolve(activeProject, settings) == quote.inputs else { return false }
+        let live = glossaryEntries(forPackId: quote.inputs.pack, projectId: quote.projectId)
+        return TaskLifecycleGuards.glossarySignature(live) == terms
+    }
 
     func requestTranslationWithCostGate(
         indices: [Int]? = nil,
@@ -3548,55 +5414,12 @@ final class AppState: ObservableObject {
         title: String = "双语上下文翻译"
     ) {
         guard saveProblem == nil else { showToast("请先另存草稿或重载最新工程。"); return }
-        guard let project = activeProject, !cues.isEmpty else {
-            showToast("当前没有可翻译的字幕条目")
-            return
-        }
-        let provider = providerOverride ?? project.activeProvider
-        let modelId = modelOverride ?? project.activeModelId
-        let packId = glossaryPackIdOverride ?? project.selectedGlossaryPackId
-        let selection = prepareSingleLineSource(
-            indices: indices, strictSingleLine: !alternateOnly && settings.strictSingleLineGuard
-        )
-        let effectiveIndices = selection.indices
-        let applicableGlossary = glossaryEntries(forPackId: packId, projectId: project.id)
-        let estimate = translationPipeline.estimateCost(
-            cues: selection.cues,
-            indicesToTranslate: effectiveIndices,
-            videoSummary: TranslationPipeline.effectiveSummary(project.videoSummary, title: project.title),
-            glossary: applicableGlossary,
-            provider: provider,
-            modelId: modelId,
-            targetLanguage: project.targetLanguage,
-            maxZhChars: project.customStyle.maxChineseCharsPerLine,
-            chunkSize: settings.chunkSizeCues,
-            forceBypassCache: forceBypassCache
-        )
-
-        let approvedRevision = cueRevision
-        let executeBlock: () -> Void = { [weak self] in
-            guard let self, self.activeProject?.id == project.id, self.cueRevision == approvedRevision,
-                  !self.isBusy, self.applyApprovedSelection(selection) else { return }
-            self.runningTaskHandle?.cancel()
-            self.runningTaskHandle = Task { @MainActor [weak self] in
-                await self?.executeTranslation(
-                    indices: effectiveIndices,
-                    provider: provider,
-                    modelId: modelId,
-                    glossaryPackId: packId,
-                    alternateOnly: alternateOnly,
-                    forceBypassCache: forceBypassCache,
-                    estimate: estimate
-                )
-            }
-        }
-
-        let needsNewApproval = approvedEstimate.map { estimate.estimatedCostUSD > $0.estimatedCostUSD } ?? false
-        if !needsNewApproval && (skipCostGate || estimate.estimatedCostUSD == 0 || (allowAutoConfirm && estimate.estimatedCostUSD <= settings.autoConfirmThresholdUSD && indices != nil)) {
-            executeBlock()
-        } else {
-            pendingCostGate = PendingCostGate(title: title, estimate: estimate, onConfirm: executeBlock)
-        }
+        guard activeProject != nil, !cues.isEmpty else { showToast("当前没有可翻译的字幕条目"); return }
+        let action = StudioTextAction(sourceIds: studioSelectionIds(indices), editorial: false,
+                                      provider: providerOverride, model: modelOverride, pack: glossaryPackIdOverride,
+                                      alternateOnly: alternateOnly, bypass: forceBypassCache)
+        submitStudioText(action, skip: skipCostGate, approved: approvedEstimate,
+                         automatic: allowAutoConfirm && indices != nil, title: title)
     }
 
     /// A later writer may have committed while a response was in flight. Never
@@ -3650,24 +5473,63 @@ final class AppState: ObservableObject {
         cacheStats = store.cacheCounts()
     }
 
-    private func executeTranslation(
-        indices: [Int]?,
-        provider: TranslationProvider,
-        modelId: String,
-        glossaryPackId: String,
-        alternateOnly: Bool,
-        forceBypassCache: Bool,
-        estimate: CostEstimate
-    ) async {
-        guard var project = activeProject else { return }
+    private func pauseStudioJob(_ quote: StudioTextQuote, remaining: RemainingSelection,
+                                tracker: TaskLifecycleGuards.TextBillingTracker, job: inout TaskJob) {
+        job.actualCostUSD = tracker.settledUSD
+        guard restoreJobCheckpoint(remaining, job: &job) else { return }
+        guard refreshStudioProject() else { stopForDraftConflict(&job); return }
+        // The checkpoint was already advanced transactionally by the engine. Re-saving
+        // the old job's copy of the project here would overwrite the new peer summary.
+        job.status = .pausedResumable
+        job.detailMessage = "稿件、词库、缓存或费用已变化，等待重新确认"
+        upsertJob(job)
+        liveTask?.phase = .paused
+        liveTask?.title = job.detailMessage
+        liveTask?.actualCostUSD = tracker.settledUSD
+        liveTask?.canResume = true
+        endJob(job.projectId)
+        guard !Task.isCancelled, !cancelledJobIds.contains(job.id) else { return }
+        var retry = quote.action
+        retry.sourceIds = remaining.remainingIDs()
+        guard !retry.sourceIds.isEmpty, let next = studioTextQuote(retry, prior: quote) else { return }
+        if next.estimate.quotedPaidCueIds.isEmpty {
+            dispatchStudioQuote(next)
+        } else {
+            presentStudioQuote(next, title: "请重新确认剩余 \(next.indices.count) 句费用")
+        }
+    }
+
+    private func executeTranslation(_ quote: StudioTextQuote) async {
+        guard !Task.isCancelled, var project = activeProject, project.id == quote.projectId,
+              saveProblem == nil, !isBusy else { return }
+        let indices = quote.indices
+        let provider = quote.inputs.provider
+        let modelId = quote.inputs.model
+        let glossaryPackId = quote.inputs.pack
+        let forceBypassCache = quote.action.bypass
+        let boundProjectId = quote.projectId
+        let estimate = quote.estimate
+        let approvedCueIds = estimate.targetCueIds
+        let authorizedPaidIds = Set(estimate.quotedPaidCueIds)
+        let tracker = TaskLifecycleGuards.TextBillingTracker()
+        let alternateOnly = quote.action.alternateOnly
         if !alternateOnly {
             project.activeProvider = provider
             project.activeModelId = modelId
             project.selectedGlossaryPackId = glossaryPackId
-            activeProject = project
-            guard persistActiveProject() else { return }
         }
-        let applicableGlossary = glossaryEntries(forPackId: glossaryPackId, projectId: project.id)
+        project.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+            kind: "translate",
+            remainingCueIds: approvedCueIds,
+            provider: provider,
+            modelId: modelId,
+            glossaryPackId: glossaryPackId,
+            alternateOnly: alternateOnly,
+            forceBypassCache: forceBypassCache
+        )
+        activeProject = project
+        guard persistActiveProject(checkingTextInputs: true) else { return }
+        let applicableGlossary = quote.terms
         let packLabel = glossaryPackName(for: glossaryPackId)
 
         var job = TaskJob(
@@ -3682,25 +5544,36 @@ final class AppState: ObservableObject {
             estimatedCostUSD: estimate.estimatedCostUSD,
             detailMessage: "正在调用 \(provider.displayName) \(modelId)（词库：\(packLabel)）…"
         )
-        let totalTarget = indices?.count ?? cues.count
+        let totalTarget = indices.count
         let jobId = job.id
+        cancelledJobIds.remove(jobId)
         guard beginJob(project.id, jobId: jobId) else { return }
-        defer { endJob(project.id) }
+        defer {
+            cancelledJobIds.remove(jobId)
+            if activeJobId == jobId { endJob(project.id) }
+        }
         upsertJob(job)
         setBusy(true, label: forceBypassCache ? "强制重译中（\(modelId)）…" : "双语上下文翻译中（\(modelId)）…", progress: 0.04)
         let remaining = RemainingSelection(cues: cues, indices: indices, revision: cueRevision)
         lastResumeAction = { [weak self] in
-            guard let self, self.activeProject?.id == project.id else { return }
-            let resumeIndices = remaining.remaining(in: self.cues)
-            guard !resumeIndices.isEmpty else { self.showToast("原选区已完成或已变化，请重新选择。"); return }
+            guard let self, self.activeProject?.id == boundProjectId else { return }
+            let rawIndices = remaining.remaining(in: self.cues)
+            let resumeIndices = alternateOnly
+                ? rawIndices
+                : rawIndices.filter {
+                    self.cues.indices.contains($0)
+                        && !self.cues[$0].isProtectedFromAutomatedOverwrite
+                }
+            guard !resumeIndices.isEmpty else { self.showToast("原批准选区已完成或已人工定稿，无需继续计费请求。"); return }
             self.requestTranslationWithCostGate(
                 indices: resumeIndices,
                 providerOverride: provider,
                 modelOverride: modelId,
                 glossaryPackIdOverride: glossaryPackId,
                 alternateOnly: alternateOnly,
-                forceBypassCache: false,
+                forceBypassCache: forceBypassCache,
                 skipCostGate: false,
+                allowAutoConfirm: false,
                 title: "从断点继续双语翻译"
             )
         }
@@ -3726,13 +5599,21 @@ final class AppState: ObservableObject {
                 settings: settings,
                 storeAsAlternateOnly: alternateOnly,
                 forceBypassCache: forceBypassCache,
+                allowPaidNetworkCalls: !authorizedPaidIds.isEmpty,
+                authorizedPaidCueIds: authorizedPaidIds,
+                verifyAttemptCost: attemptVerifier(quote, project: project, jobId: jobId, tracker: tracker),
                 expectedCueRevision: cueRevision,
+                onUsageSettled: { tracker.addSettled($0) },
+                onPendingReceiptMarked: { tracker.markPending() },
                 onProgress: { [weak self] update in
                     if !update.isStartingChunk {
                         remaining.record(completed: update.completedCues, revision: update.committedRevision)
                     }
                     Task { @MainActor [weak self] in
-                        guard let self, self.activeJobId == jobId, self.saveProblem == nil else { return }
+                        guard let self,
+                              self.activeJobId == jobId,
+                              self.activeProject?.id == boundProjectId,
+                              self.saveProblem == nil else { return }
                         let frac = Double(update.completedChunks) / Double(max(1, update.totalChunks))
                         self.busyProgress = frac
                         self.busyLabel = update.message
@@ -3768,14 +5649,16 @@ final class AppState: ObservableObject {
                     }
                 }
             )
-            guard saveProblem == nil else { stopForDraftConflict(&job); return }
+            job.actualCostUSD = tracker.settledUSD
+            guard saveProblem == nil, activeProject?.id == boundProjectId else { stopForDraftConflict(&job); return }
             cueRevision = summary.cueRevision
             cues = updatedCues
+            project.pendingResumeCheckpoint = nil
             if !alternateOnly && cues.allSatisfy({ !$0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
                 project.plan[.translate] = .completed(summary: String(format: "%@ · $%.4f", modelId, summary.actualCostUSD))
             }
             activeProject = project
-            guard persistActiveProject() else { stopForDraftConflict(&job); return }
+            guard persistActiveProject(checkingTextInputs: true) else { stopForDraftConflict(&job); return }
             usageRecords = store.loadUsageRecords()
             cacheStats = store.cacheCounts()
 
@@ -3799,8 +5682,22 @@ final class AppState: ObservableObject {
                 latestCueId: cues.last(where: { !$0.targetText.isEmpty })?.id
             )
             log(.success, tag: "TRANSLATE", "\(provider.displayName) \(modelId)（词库：\(packLabel)）翻译完成：API \(summary.apiCalledChunks) 块 + 缓存复用 \(summary.cacheHitChunks) 块，实花 \(String(format: "$%.4f", summary.actualCostUSD))。")
+        } catch TranslationError.cacheInvalidatedRequiresApproval {
+            pauseStudioJob(quote, remaining: remaining, tracker: tracker, job: &job)
         } catch is CancellationError {
+            job.actualCostUSD = tracker.settledUSD
             guard restoreJobCheckpoint(remaining, job: &job) else { return }
+            project.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+                kind: "translate",
+                remainingCueIds: remaining.remainingIDs(),
+                provider: provider,
+                modelId: modelId,
+                glossaryPackId: glossaryPackId,
+                alternateOnly: alternateOnly,
+                forceBypassCache: forceBypassCache
+            )
+            activeProject = project
+            _ = persistActiveProject(checkingTextInputs: true)
             let doneNow = cues.filter { !$0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
             let nextUntranslated = cues.first(where: { $0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
             job.status = .pausedResumable
@@ -3808,12 +5705,22 @@ final class AppState: ObservableObject {
             upsertJob(job)
             liveTask?.phase = .paused
             liveTask?.title = "双语翻译已暂停 · 已保存 \(doneNow)/\(cues.count) 句"
-            liveTask?.subtitle = "继续时将跳过本次已保存的句子。未收到回执的请求请先核实是否已扣费。"
+            liveTask?.subtitle = "继续时将仅在原批准范围内跳过本次已保存的句子。未收到回执的请求请先核实是否已扣费。"
             liveTask?.latestCueId = nextUntranslated?.id ?? liveTask?.latestCueId
             liveTask?.canResume = true
             log(.info, tag: "TRANSLATE", "双语翻译已由用户暂停，已安全落盘 \(doneNow)/\(cues.count) 句。")
         } catch {
+            job.actualCostUSD = tracker.settledUSD
             guard restoreJobCheckpoint(remaining, job: &job) else { return }
+            project.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+                kind: "translate",
+                remainingCueIds: remaining.remainingIDs(),
+                provider: provider,
+                modelId: modelId,
+                glossaryPackId: glossaryPackId,
+                alternateOnly: alternateOnly,
+                forceBypassCache: forceBypassCache
+            )
             let doneNow = cues.filter { !$0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
             let nextUntranslated = cues.first(where: { $0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
             let nextIdxLabel = nextUntranslated.map { "#\($0.index)" } ?? ""
@@ -3822,7 +5729,7 @@ final class AppState: ObservableObject {
             upsertJob(job)
             project.plan[.translate] = .failed(message: error.localizedDescription, resumeFromChunk: nil)
             activeProject = project
-            guard persistActiveProject() else { stopForDraftConflict(&job); return }
+            guard persistActiveProject(checkingTextInputs: true) else { stopForDraftConflict(&job); return }
             liveTask?.phase = .failed
             liveTask?.title = "双语翻译在 \(nextIdxLabel.isEmpty ? "中途" : nextIdxLabel) 中断 · 已保存 \(doneNow)/\(cues.count) 句"
             liveTask?.errorReason = error.localizedDescription
@@ -3845,106 +5752,74 @@ final class AppState: ObservableObject {
         skipCostGate: Bool = false,
         approvedEstimate: CostEstimate? = nil,
         onlyExisting: Bool = false,
+        allowSourceResplit: Bool = true,
+        isDeltaReviewScope: Bool = false,
         title: String = "AI 智能审校与上下文重排"
     ) {
+        commitInlineCueEdit(clearPins: true)
         guard saveProblem == nil else { showToast("请先另存草稿或重载最新工程。"); return }
-        guard let project = activeProject, !cues.isEmpty else {
-            showToast("当前没有可审校的字幕条目")
-            return
-        }
-        let provider = providerOverride ?? settings.editorialProvider
-        let modelId = modelOverride ?? (provider == .openAI ? settings.editorialOpenAIModel : settings.editorialGeminiModel)
-        let style = styleOverride ?? settings.editorialPolishStyle
-        let packId = glossaryPackIdOverride ?? project.selectedGlossaryPackId
-        let applicableGlossary = glossaryEntries(forPackId: packId, projectId: project.id)
-        let requested = indices ?? (translatedCueIndices.isEmpty ? Array(cues.indices) : translatedCueIndices)
-        let rawTargetIndices = (onlyExisting ? StudioTranslationMode.polishExisting : .translateAndPolish)
-            .eligibleIndices(requested, in: cues)
-        let selection = prepareSingleLineSource(
-            indices: rawTargetIndices, strictSingleLine: settings.strictSingleLineGuard
-        )
-        let targetIndices = selection.indices ?? rawTargetIndices
-        guard !targetIndices.isEmpty else {
-            showToast("所选范围内没有待审校的字幕条目")
-            return
-        }
-
-        // Remember chosen editorial analysis model & style in settings
-        var settingsChanged = false
-        if settings.editorialProvider != provider {
-            settings.editorialProvider = provider
-            settingsChanged = true
-        }
-        if provider == .openAI && settings.editorialOpenAIModel != modelId {
-            settings.editorialOpenAIModel = modelId
-            settingsChanged = true
-        } else if provider == .gemini && settings.editorialGeminiModel != modelId {
-            settings.editorialGeminiModel = modelId
-            settingsChanged = true
-        }
-        if settings.editorialPolishStyle != style {
-            settings.editorialPolishStyle = style
-            settingsChanged = true
-        }
-        if settingsChanged {
-            try? store.saveSettings(settings)
-        }
-
-        let estimate = editorialPipeline.estimateCost(
-            cues: selection.cues,
-            indicesToPolish: targetIndices,
-            videoSummary: project.videoSummary.isEmpty ? project.title : project.videoSummary,
-            glossary: applicableGlossary,
-            provider: provider,
-            modelId: modelId,
-            style: style,
-            fixObviousASRTypos: fixObviousASRTypos,
-            maxZhChars: project.customStyle.maxChineseCharsPerLine,
-            windowSize: 32,
-            forceBypassCache: forceBypassCache
-        )
-
-        let approvedRevision = cueRevision
-        let executeBlock: () -> Void = { [weak self] in
-            guard let self, self.activeProject?.id == project.id, self.cueRevision == approvedRevision,
-                  !self.isBusy, self.applyApprovedSelection(selection) else { return }
-            self.runningTaskHandle?.cancel()
-            self.runningTaskHandle = Task { @MainActor [weak self] in
-                await self?.executeEditorialPolish(
-                    indices: targetIndices,
-                    provider: provider,
-                    modelId: modelId,
-                    style: style,
-                    fixObviousASRTypos: fixObviousASRTypos,
-                    glossaryPackId: packId,
-                    forceBypassCache: forceBypassCache,
-                    onlyExisting: onlyExisting,
-                    estimate: estimate
-                )
-            }
-        }
-
-        let needsNewApproval = approvedEstimate.map { estimate.estimatedCostUSD > $0.estimatedCostUSD } ?? false
-        if !needsNewApproval && (skipCostGate || estimate.estimatedCostUSD == 0) {
-            executeBlock()
-        } else {
-            pendingCostGate = PendingCostGate(title: title, estimate: estimate, onConfirm: executeBlock)
-        }
+        guard activeProject != nil, !cues.isEmpty else { showToast("当前没有可审校的字幕条目"); return }
+        let selected = indices ?? (translatedCueIndices.isEmpty ? Array(cues.indices) : translatedCueIndices)
+        let action = StudioTextAction(sourceIds: studioSelectionIds(selected), editorial: true,
+                                      provider: providerOverride, model: modelOverride, pack: glossaryPackIdOverride,
+                                      style: styleOverride, bypass: forceBypassCache, fixASR: fixObviousASRTypos,
+                                      onlyExisting: onlyExisting, allowResplit: allowSourceResplit, delta: isDeltaReviewScope)
+        submitStudioText(action, skip: skipCostGate, approved: approvedEstimate, automatic: false, title: title)
     }
 
-    private func executeEditorialPolish(
-        indices: [Int],
-        provider: TranslationProvider,
-        modelId: String,
-        style: EditorialPolishStyle,
-        fixObviousASRTypos: Bool,
-        glossaryPackId: String,
-        forceBypassCache: Bool,
-        onlyExisting: Bool,
-        estimate: CostEstimate
-    ) async {
-        guard let project = activeProject else { return }
-        let applicableGlossary = glossaryEntries(forPackId: glossaryPackId, projectId: project.id)
+    private func rememberEditorialChoice(_ inputs: TextInputs) {
+        guard let style = inputs.style else { return }
+        let provider = inputs.provider
+        let currentModel = provider == .openAI ? settings.editorialOpenAIModel : settings.editorialGeminiModel
+        guard settings.editorialProvider != provider || currentModel != inputs.model ||
+              settings.editorialPolishStyle != style else { return }
+        func apply(to value: inout AppSettings) {
+            value.editorialProvider = provider
+            if provider == .openAI { value.editorialOpenAIModel = inputs.model }
+            else { value.editorialGeminiModel = inputs.model }
+            value.editorialPolishStyle = style
+        }
+        apply(to: &settings)
+        var latest = store.loadSettings()
+        apply(to: &latest)
+        try? store.saveSettings(latest)
+    }
+
+    private func executeEditorialPolish(_ quote: StudioTextQuote) async {
+        guard !Task.isCancelled, var project = activeProject, project.id == quote.projectId,
+              saveProblem == nil, !isBusy else { return }
+        let indices = quote.indices
+        let provider = quote.inputs.provider
+        let modelId = quote.inputs.model
+        let glossaryPackId = quote.inputs.pack
+        let forceBypassCache = quote.action.bypass
+        let boundProjectId = quote.projectId
+        let estimate = quote.estimate
+        let approvedCueIds = estimate.targetCueIds
+        let authorizedPaidIds = Set(estimate.quotedPaidCueIds)
+        let tracker = TaskLifecycleGuards.TextBillingTracker()
+        guard let style = quote.inputs.style else { return }
+        let fixObviousASRTypos = quote.action.fixASR
+        let onlyExisting = quote.action.onlyExisting
+        let allowSourceResplit = quote.action.allowResplit
+        let isDeltaReviewScope = quote.action.delta
+        rememberEditorialChoice(quote.inputs)
+        project.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+            kind: "editorial",
+            remainingCueIds: approvedCueIds,
+            provider: provider,
+            modelId: modelId,
+            glossaryPackId: glossaryPackId,
+            forceBypassCache: forceBypassCache,
+            editorialStyle: style,
+            fixObviousASRTypos: fixObviousASRTypos,
+            onlyExisting: onlyExisting,
+            allowSourceResplit: allowSourceResplit,
+            isDeltaReviewScope: isDeltaReviewScope
+        )
+        activeProject = project
+        guard persistActiveProject(checkingTextInputs: true) else { return }
+        let applicableGlossary = quote.terms
         let packLabel = glossaryPackName(for: glossaryPackId)
 
         var job = TaskJob(
@@ -3960,16 +5835,28 @@ final class AppState: ObservableObject {
             detailMessage: "正在用 \(modelId) 通读段落并智能顺排（\(style.title) · 锁时间轴）…"
         )
         let jobId = job.id
+        cancelledJobIds.remove(jobId)
         guard beginJob(project.id, jobId: jobId) else { return }
-        defer { endJob(project.id) }
+        defer {
+            cancelledJobIds.remove(jobId)
+            if activeJobId == jobId { endJob(project.id) }
+        }
         upsertJob(job)
         setBusy(true, label: "智能审校重排中（\(modelId)）…", progress: 0.04)
 
         let remaining = RemainingSelection(cues: cues, indices: indices, revision: cueRevision)
         lastResumeAction = { [weak self] in
-            guard let self, self.activeProject?.id == project.id else { return }
-            let pending = remaining.remaining(in: self.cues)
-            guard !pending.isEmpty else { self.showToast("原选区已完成或已变化，请重新选择。"); return }
+            guard let self, self.activeProject?.id == boundProjectId else { return }
+            let rawPending = remaining.remaining(in: self.cues)
+            // Exclude any cue that the user manually finalized (`humanConfirmed`) or locked after interruption (`P0-B`)!
+            let pending = rawPending.filter { idx in
+                guard self.cues.indices.contains(idx), !self.cues[idx].isLocked else { return false }
+                if isDeltaReviewScope {
+                    return self.cues[idx].needsTargetedAIReview
+                }
+                return self.cues[idx].effectiveReviewState != .humanConfirmed
+            }
+            guard !pending.isEmpty else { self.showToast("原待审选区已全部人工确认或完成，无需继续计费请求。"); return }
             self.requestEditorialPolish(
                 indices: pending,
                 providerOverride: provider,
@@ -3977,9 +5864,11 @@ final class AppState: ObservableObject {
                 styleOverride: style,
                 fixObviousASRTypos: fixObviousASRTypos,
                 glossaryPackIdOverride: glossaryPackId,
-                forceBypassCache: false,
+                forceBypassCache: forceBypassCache,
                 skipCostGate: false,
                 onlyExisting: onlyExisting,
+                allowSourceResplit: allowSourceResplit,
+                isDeltaReviewScope: isDeltaReviewScope,
                 title: "从断点继续智能审校"
             )
         }
@@ -4008,13 +5897,21 @@ final class AppState: ObservableObject {
                 settings: settings,
                 windowSize: 32,
                 forceBypassCache: forceBypassCache,
+                allowPaidNetworkCalls: !authorizedPaidIds.isEmpty,
+                authorizedPaidCueIds: authorizedPaidIds,
+                verifyAttemptCost: attemptVerifier(quote, project: project, jobId: jobId, tracker: tracker),
                 expectedCueRevision: cueRevision,
+                onUsageSettled: { tracker.addSettled($0) },
+                onPendingReceiptMarked: { tracker.markPending() },
                 onProgress: { [weak self] update in
                     if !update.isStartingChunk {
                         remaining.record(completed: update.completedCues, revision: update.committedRevision)
                     }
                     Task { @MainActor [weak self] in
-                        guard let self, self.activeJobId == jobId, self.saveProblem == nil else { return }
+                        guard let self,
+                              self.activeJobId == jobId,
+                              self.activeProject?.id == boundProjectId,
+                              self.saveProblem == nil else { return }
                         let frac = Double(update.completedChunks) / Double(max(1, update.totalChunks))
                         self.busyProgress = frac
                         self.busyLabel = update.message
@@ -4049,15 +5946,48 @@ final class AppState: ObservableObject {
                     }
                 }
             )
-            guard saveProblem == nil else { stopForDraftConflict(&job); return }
+            job.actualCostUSD = tracker.settledUSD
+            guard saveProblem == nil, activeProject?.id == boundProjectId else { stopForDraftConflict(&job); return }
             cueRevision = summary.cueRevision
             cues = updatedCues
             var updatedProject = project
+            if summary.stoppedByBudgetGuard {
+                updatedProject.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+                    kind: "editorial",
+                    remainingCueIds: remaining.remainingIDs(),
+                    provider: provider,
+                    modelId: modelId,
+                    glossaryPackId: glossaryPackId,
+                    forceBypassCache: forceBypassCache,
+                    editorialStyle: style,
+                    fixObviousASRTypos: fixObviousASRTypos,
+                    onlyExisting: onlyExisting,
+                    allowSourceResplit: allowSourceResplit,
+                    isDeltaReviewScope: isDeltaReviewScope
+                )
+                activeProject = updatedProject
+                guard persistActiveProject(checkingTextInputs: true) else { stopForDraftConflict(&job); return }
+                usageRecords = store.loadUsageRecords()
+                cacheStats = store.cacheCounts()
+                let msg = summary.budgetWarningMessage ?? "剩余预算不足以覆盖本段最大请求上限，已自动暂停防超支。"
+                job.status = .pausedResumable
+                job.actualCostUSD = summary.actualCostUSD
+                job.errorMessage = msg
+                job.detailMessage = msg
+                upsertJob(job)
+                liveTask?.phase = .failed
+                liveTask?.title = "智能审校触发预算保护 · 未超支暂停"
+                liveTask?.errorReason = msg
+                liveTask?.canResume = true
+                showToast(msg)
+                return
+            }
+            updatedProject.pendingResumeCheckpoint = nil
             if !cues.contains(where: { $0.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
                 updatedProject.plan[.translate] = .completed(summary: String(format: "%@ · 边译边审 $%.4f", modelId, summary.actualCostUSD))
             }
             activeProject = updatedProject
-            guard persistActiveProject() else { stopForDraftConflict(&job); return }
+            guard persistActiveProject(checkingTextInputs: true) else { stopForDraftConflict(&job); return }
             usageRecords = store.loadUsageRecords()
             cacheStats = store.cacheCounts()
 
@@ -4082,18 +6012,52 @@ final class AppState: ObservableObject {
                 latestCueId: cues.first(where: \.isPolished)?.id ?? cues.first?.id
             )
             log(.success, tag: "POLISH", "\(provider.displayName) \(modelId) 智能审校完成（\(style.title)）：通读 \(summary.totalReviewedCues) 句，优化 \(summary.modifiedCuesCount) 句\(srcNote)，实花 \(String(format: "$%.4f", summary.actualCostUSD))。")
+        } catch TranslationError.cacheInvalidatedRequiresApproval {
+            pauseStudioJob(quote, remaining: remaining, tracker: tracker, job: &job)
         } catch is CancellationError {
+            job.actualCostUSD = tracker.settledUSD
             guard restoreJobCheckpoint(remaining, job: &job) else { return }
+            project.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+                kind: "editorial",
+                remainingCueIds: remaining.remainingIDs(),
+                provider: provider,
+                modelId: modelId,
+                glossaryPackId: glossaryPackId,
+                forceBypassCache: forceBypassCache,
+                editorialStyle: style,
+                fixObviousASRTypos: fixObviousASRTypos,
+                onlyExisting: onlyExisting,
+                allowSourceResplit: allowSourceResplit,
+                isDeltaReviewScope: isDeltaReviewScope
+            )
+            activeProject = project
+            _ = persistActiveProject(checkingTextInputs: true)
             job.status = .pausedResumable
             job.detailMessage = "已手动暂停（已完成段落已缓存）"
             upsertJob(job)
             liveTask?.phase = .paused
             liveTask?.title = "智能审校已暂停 · 已优化 \(polishedCueCount) 句"
-            liveTask?.subtitle = "继续时将跳过本次已保存的段落。未收到回执的请求请先核实是否已扣费。"
+            liveTask?.subtitle = "继续时将仅在原批准范围内跳过本次已保存的段落。未收到回执的请求请先核实是否已扣费。"
             liveTask?.canResume = true
             log(.info, tag: "POLISH", "智能审校已由用户暂停。")
         } catch {
+            job.actualCostUSD = tracker.settledUSD
             guard restoreJobCheckpoint(remaining, job: &job) else { return }
+            project.pendingResumeCheckpoint = ResumableTaskCheckpoint(
+                kind: "editorial",
+                remainingCueIds: remaining.remainingIDs(),
+                provider: provider,
+                modelId: modelId,
+                glossaryPackId: glossaryPackId,
+                forceBypassCache: forceBypassCache,
+                editorialStyle: style,
+                fixObviousASRTypos: fixObviousASRTypos,
+                onlyExisting: onlyExisting,
+                allowSourceResplit: allowSourceResplit,
+                isDeltaReviewScope: isDeltaReviewScope
+            )
+            activeProject = project
+            _ = persistActiveProject(checkingTextInputs: true)
             job.status = .pausedResumable
             job.errorMessage = error.localizedDescription
             upsertJob(job)
@@ -4106,7 +6070,12 @@ final class AppState: ObservableObject {
     }
 
     func revertPolishedCue(id: UUID) {
+        commitInlineCueEdit(clearPins: true)
         guard let idx = cues.firstIndex(where: { $0.id == id }) else { return }
+        guard cues[idx].effectiveReviewState != .humanConfirmed else {
+            showToast("该句已由人工确认定稿，未执行 AI 原译回滚")
+            return
+        }
         if let origZh = cues[idx].prePolishTargetText {
             cues[idx].targetText = origZh
         }
@@ -4116,13 +6085,15 @@ final class AppState: ObservableObject {
         cues[idx].prePolishTargetText = nil
         cues[idx].prePolishSourceText = nil
         cues[idx].polishNote = nil
+        cues[idx].reviewStateOverride = nil
         persistActiveProject()
         showToast("已将第 #\(cues[idx].index) 句还原为审校前原译")
     }
 
     func revertAllPolishedCues() {
+        commitInlineCueEdit(clearPins: true)
         var count = 0
-        for idx in cues.indices where cues[idx].isPolished {
+        for idx in cues.indices where cues[idx].isPolished && cues[idx].effectiveReviewState != .humanConfirmed {
             if let origZh = cues[idx].prePolishTargetText {
                 cues[idx].targetText = origZh
             }
@@ -4132,6 +6103,7 @@ final class AppState: ObservableObject {
             cues[idx].prePolishTargetText = nil
             cues[idx].prePolishSourceText = nil
             cues[idx].polishNote = nil
+            cues[idx].reviewStateOverride = nil
             count += 1
         }
         guard count > 0 else { return }
@@ -4142,11 +6114,14 @@ final class AppState: ObservableObject {
     }
 
     func acceptAllPolishedCues() {
+        commitInlineCueEdit(clearPins: true)
         var count = 0
         for idx in cues.indices where cues[idx].isPolished {
             cues[idx].prePolishTargetText = nil
             cues[idx].prePolishSourceText = nil
             cues[idx].polishNote = nil
+            cues[idx].reviewStateOverride = .humanConfirmed
+            cues[idx].flags.remove(.needsReview)
             count += 1
         }
         guard count > 0 else { return }
@@ -4158,6 +6133,12 @@ final class AppState: ObservableObject {
     // MARK: Live Task Controls (Pause / Resume / Jump)
 
     func cancelRunningTask() {
+        scheduledBurn = nil
+        queuedBurn = nil
+        burnEncoder?.cancel()
+        if let jid = activeJobId {
+            cancelledJobIds.insert(jid)
+        }
         introAudition.skipPending()
         runningTaskHandle?.cancel()
         runningTaskHandle = nil
@@ -4222,7 +6203,9 @@ final class AppState: ObservableObject {
     func adoptAlternateTranslation(cueId: UUID, engineKey: String) {
         guard let idx = cues.firstIndex(where: { $0.id == cueId }),
               let text = cues[idx].altTranslations[engineKey] else { return }
+        let previous = cues[idx]
         cues[idx].targetText = text
+        cues[idx].clearSplitOffsetsIfChanged(from: previous)
         cues[idx].lastEngineUsed = engineKey
         persistActiveProject()
         showToast("已采纳 \(engineKey) 译文（$0 缓存切换）")
@@ -4231,18 +6214,7 @@ final class AppState: ObservableObject {
     // MARK: Multi-Pack Glossary Management (Import / Export / Choose Pack)
 
     func glossaryEntries(forPackId packId: String, projectId: UUID? = nil) -> [GlossaryEntry] {
-        if packId == GlossaryPack.noPackId { return [] }
-        let base: [GlossaryEntry]
-        if packId == GlossaryPack.allPacksId {
-            base = glossary
-        } else if packId.hasPrefix(GlossaryPack.multiPrefix) {
-            let selectedIds = GlossaryPack.selectedPackIds(from: packId, allPackIds: glossaryPacks.map(\.id))
-            base = glossary.filter { selectedIds.contains($0.packId) }
-        } else {
-            base = glossary.filter { $0.packId == packId }
-        }
-        guard let pid = projectId else { return base }
-        return base.filter { $0.scope == .global || $0.projectId == pid }
+        TaskLifecycleGuards.selectedTerms(glossary, pack: packId, projectId: projectId, availablePacks: glossaryPacks.map(\.id))
     }
 
     func activeProjectGlossaryEntries() -> [GlossaryEntry] {
@@ -5028,52 +7000,72 @@ final class AppState: ObservableObject {
         }
     }
 
-    func exportSubtitles(
+    struct PreparedSubtitleFile {
+        let destination: ExportDestination
+        let text: String
+        let allowOverwrite: Bool
+    }
+
+    func prepareSubtitleDeliveries(
         to directory: URL,
         baseName: String? = nil,
         includeASS: Bool,
         includeSRT: Bool,
         includeVTT: Bool = false,
         includeTXT: Bool = false,
+        includesVideo: Bool = false,
         mode: SubtitleExportMode,
         reviewedCues: [SubtitleCue]? = nil,
-        revealInFinder: Bool = true
-    ) throws -> [URL] {
+        allowOverwrite: Bool = false
+    ) throws -> [PreparedSubtitleFile] {
         guard let project = activeProject else { return [] }
         let cues = reviewedCues ?? self.cues
         let rawBase = (baseName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? project.title
         let safeName = rawBase
             .replacingOccurrences(of: "/", with: "_")
             .replacingOccurrences(of: ":", with: "-")
-        var files: [(ExportDestination, String)] = []
-        if includeASS {
-            let delivery = WidthInputs(project: project, cues: [], mode: mode, media: inspection)
-            let ass = SubtitleCodec.exportASS(cues: cues, preset: project.customStyle, videoWidth: delivery.width,
-                                              videoHeight: delivery.height, mode: mode, title: project.title)
-            let url = directory.appendingPathComponent("\(safeName).ass")
-            files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), ass))
+        let delivery = TaskLifecycleGuards.resolveDelivery(
+            cues: cues, preset: project.customStyle, mode: mode, includesVideo: includesVideo, includeASS: includeASS,
+            mediaDurationSeconds: project.durationSeconds, mediaFPS: project.fps, media: inspection
+        )
+        let formats = SubtitleCodec.OutputFormat.selected(ass: includeASS, srt: includeSRT, vtt: includeVTT, txt: includeTXT)
+        return try formats.map { format in
+            let url = directory.appendingPathComponent(format.fileName(base: safeName))
+            let dest = try ExportDestination(url: url, protecting: protectedSourceURLs)
+            if !allowOverwrite && FileManager.default.fileExists(atPath: url.path) {
+                throw ExportDestination.ExportError.existingFileCollision(url.lastPathComponent)
+            }
+            let text = SubtitleCodec.serialize(format, delivery: delivery, project: project, media: inspection)
+            return PreparedSubtitleFile(destination: dest, text: text, allowOverwrite: allowOverwrite)
         }
-        if includeSRT {
-            let srt = SubtitleCodec.exportSRT(cues: cues, mode: mode, punctuation: project.customStyle.punctuationStyle, swapTrackOrder: project.customStyle.swapTrackOrder)
-            let url = directory.appendingPathComponent("\(safeName).srt")
-            files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), srt))
+    }
+
+    func commitPreparedSubtitles(_ files: [PreparedSubtitleFile], revealInFinder: Bool) throws -> [URL] {
+        guard !files.isEmpty else { return [] }
+        try TaskLifecycleGuards.verifyStagedSubtitleDeliverables(
+            files.map { ($0.destination.url.pathExtension, $0.text) }
+        )
+        let targetParentDir = files[0].destination.url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: targetParentDir, withIntermediateDirectories: true)
+        let stageDir = targetParentDir.appendingPathComponent(".biline-sub-stage-\(UUID().uuidString)", isDirectory: true)
+        let backupDir = stageDir.appendingPathComponent("rollback", isDirectory: true)
+        try FileManager.default.createDirectory(at: stageDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.trashItem(at: stageDir, resultingItemURL: nil) }
+
+        var stagedItems: [ExportDestination.StagedItem] = []
+        for (idx, item) in files.enumerated() {
+            let tmpURL = stageDir.appendingPathComponent("\(idx)_\(item.destination.url.lastPathComponent)")
+            try Data(item.text.utf8).write(to: tmpURL, options: .atomic)
+            let stagedStamp = try MediaStamp(tmpURL)
+            stagedItems.append(ExportDestination.StagedItem(
+                destination: item.destination,
+                stagedURL: tmpURL,
+                allowOverwrite: item.allowOverwrite,
+                expectedStagedStamp: stagedStamp, expectedSubtitleText: item.text
+            ))
         }
-        if includeVTT {
-            let vtt = SubtitleCodec.exportVTT(cues: cues, mode: mode, punctuation: project.customStyle.punctuationStyle, swapTrackOrder: project.customStyle.swapTrackOrder)
-            let url = directory.appendingPathComponent("\(safeName).vtt")
-            files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), vtt))
-        }
-        if includeTXT {
-            let txt = SubtitleCodec.exportPlainTextTranscript(cues: cues, mode: mode, includeTimestamps: false, punctuation: project.customStyle.punctuationStyle, swapTrackOrder: project.customStyle.swapTrackOrder)
-            let url = directory.appendingPathComponent("\(safeName)_逐字稿.txt")
-            files.append((try ExportDestination(url: url, protecting: protectedSourceURLs), txt))
-        }
-        // Validate the whole selection before writing the first subtitle file.
-        var exported: [URL] = []
-        for (destination, text) in files {
-            try destination.writeSubtitle(text)
-            exported.append(destination.url)
-        }
+
+        let exported = try ExportDestination.publishStagedGroup(stagedItems, rollbackBackupDir: backupDir)
         if !exported.isEmpty {
             if revealInFinder {
                 NSWorkspace.shared.activateFileViewerSelecting(exported)
@@ -5084,6 +7076,32 @@ final class AppState: ObservableObject {
         return exported
     }
 
+    func exportSubtitles(
+        to directory: URL,
+        baseName: String? = nil,
+        includeASS: Bool,
+        includeSRT: Bool,
+        includeVTT: Bool = false,
+        includeTXT: Bool = false,
+        mode: SubtitleExportMode,
+        reviewedCues: [SubtitleCue]? = nil,
+        allowOverwrite: Bool = false,
+        revealInFinder: Bool = true
+    ) throws -> [URL] {
+        let prepared = try prepareSubtitleDeliveries(
+            to: directory,
+            baseName: baseName,
+            includeASS: includeASS,
+            includeSRT: includeSRT,
+            includeVTT: includeVTT,
+            includeTXT: includeTXT,
+            mode: mode,
+            reviewedCues: reviewedCues,
+            allowOverwrite: allowOverwrite
+        )
+        return try commitPreparedSubtitles(prepared, revealInFinder: revealInFinder)
+    }
+
     func startBurnHardSubtitles(
         to outputURL: URL,
         mode: SubtitleExportMode,
@@ -5091,27 +7109,119 @@ final class AppState: ObservableObject {
         options: BurnCustomOptions = BurnCustomOptions(),
         sdrConsent: SDRConsent? = nil,
         reviewedCues: [SubtitleCue]? = nil,
+        companionSubtitles: [PreparedSubtitleFile] = [],
+        requiresCompanionSubtitles: Bool = false,
+        allowOverwrite: Bool = false,
+        confirmedDestination: ExportDestination? = nil,
+        persistDefaultCodec: Bool = false,
         trashOriginalAfterBurn: Bool = false,
         revealInFinder: Bool = true
     ) {
-        if settings.defaultBurnCodec != preset.codec.rawValue {
+        guard let project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
+            showToast("当前工程没有本地视频源，请先导入视频后再烧录硬字幕")
+            return
+        }
+        // A second click must never cancel unrelated work. A replacement can
+        // wait only for the exact burn whose cancellation is already in flight.
+        var waitFor: UUID?
+        if isBusy {
+            guard let id = activeJobId, cancelledJobIds.contains(id), burnEncoder != nil else {
+                showToast("当前任务仍在运行，请先暂停或等待完成。")
+                return
+            }
+            waitFor = id
+        }
+        guard queuedBurn == nil, scheduledBurn == nil else {
+            showToast("已有一项烧录等待启动，请勿重复提交。")
+            return
+        }
+        if requiresCompanionSubtitles && companionSubtitles.isEmpty {
+            let rejectedJob = TaskJob(
+                projectId: project.id,
+                projectTitle: project.title,
+                kind: "burn",
+                status: .cancelled,
+                progress: 0,
+                currentStage: .exportBurn,
+                detailMessage: "组合导出缺少字幕文件，已取消",
+                errorMessage: "组合导出（成片 + 字幕）至少需勾选一种字幕格式。"
+            )
+            upsertJob(rejectedJob)
+            showToast("组合导出至少需选择一种字幕格式")
+            return
+        }
+        // Capture BOTH destination identity and inspected source stamp synchronously at confirmation time so a racing
+        // file appearing or source video replaced before async task start is intercepted (`P0-D`)!
+        let capturedSourceStamp: MediaStamp? = inspection?.stamp ?? (try? MediaStamp(URL(fileURLWithPath: vPath)))
+        let capturedVideoDest: ExportDestination
+        do {
+            capturedVideoDest = try confirmedDestination ?? ExportDestination(url: outputURL, protecting: protectedSourceURLs)
+            if !allowOverwrite && capturedVideoDest.hasExistingFile {
+                throw ExportDestination.ExportError.existingFileCollision(outputURL.lastPathComponent)
+            }
+        } catch {
+            let rejectedJob = TaskJob(
+                projectId: project.id,
+                projectTitle: project.title,
+                kind: "burn",
+                status: .cancelled,
+                progress: 0,
+                currentStage: .exportBurn,
+                detailMessage: "导出冲突已拦截",
+                errorMessage: error.localizedDescription
+            )
+            upsertJob(rejectedJob)
+            showToast(error.localizedDescription)
+            return
+        }
+        if persistDefaultCodec && settings.defaultBurnCodec != preset.codec.rawValue {
             settings.defaultBurnCodec = preset.codec.rawValue
             try? store.saveSettings(settings)
             broadcastSync(.bilineSettingsChanged)
         }
-        runningTaskHandle?.cancel()
-        runningTaskHandle = Task { @MainActor [weak self] in
-            await self?.burnHardSubtitles(
-                to: outputURL,
-                mode: mode,
-                codec: preset.codec,
-                presetLabel: preset.title,
-                options: options,
-                sdrConsent: sdrConsent,
-                reviewedCues: reviewedCues,
-                trashOriginalAfterBurn: trashOriginalAfterBurn,
-                revealInFinder: revealInFinder
-            )
+        let boundProjectId = project.id
+        let boundMediaPath = vPath
+        let boundRevision = cueRevision
+        let boundCues = reviewedCues ?? cues
+        let archive = trashOriginalAfterBurn ? bilineTrashRoot : nil
+        guard let capturedSourceStamp, let boundRevision else {
+            showToast("未能确认当前原片或字幕版本，请重新预检。")
+            return
+        }
+        let launch: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let token = UUID()
+            self.scheduledBurn = token
+            self.runningTaskHandle = Task { @MainActor [weak self] in
+                guard let self, self.scheduledBurn == token else { return }
+                self.scheduledBurn = nil
+                guard !Task.isCancelled else { return }
+                await self.burnHardSubtitles(
+                    to: outputURL,
+                    mode: mode,
+                    codec: preset.codec,
+                    presetLabel: preset.title,
+                    options: options,
+                    sdrConsent: sdrConsent,
+                    expectedSourceStamp: capturedSourceStamp,
+                    reviewedCues: boundCues,
+                    companionSubtitles: companionSubtitles,
+                    allowOverwrite: allowOverwrite,
+                    confirmedDestination: capturedVideoDest,
+                    trashOriginalAfterBurn: trashOriginalAfterBurn,
+                    revealInFinder: revealInFinder,
+                    confirmedArchive: archive,
+                    boundProjectId: boundProjectId,
+                    boundMediaPath: boundMediaPath,
+                    boundExpectedRevision: boundRevision
+                )
+            }
+        }
+        if let waitFor {
+            queuedBurn = (waitFor, launch)
+            showToast("正在结束上次烧录，清理完成后自动开始本次导出。")
+        } else {
+            launch()
         }
     }
 
@@ -5122,14 +7232,45 @@ final class AppState: ObservableObject {
         presetLabel: String? = nil,
         options: BurnCustomOptions = BurnCustomOptions(),
         sdrConsent: SDRConsent? = nil,
+        expectedSourceStamp: MediaStamp? = nil,
         reviewedCues: [SubtitleCue]? = nil,
+        companionSubtitles: [PreparedSubtitleFile] = [],
+        allowOverwrite: Bool = false,
+        confirmedDestination: ExportDestination? = nil,
         trashOriginalAfterBurn: Bool = false,
-        revealInFinder: Bool = true
+        revealInFinder: Bool = true,
+        confirmedArchive: URL? = nil,
+        boundProjectId: UUID? = nil,
+        boundMediaPath: String? = nil,
+        boundExpectedRevision: Double? = nil
     ) async {
-        guard var project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
+        guard !Task.isCancelled else { return }
+        if let expectedId = boundProjectId {
+            guard activeProject?.id == expectedId,
+                  activeProject?.videoPath == boundMediaPath,
+                  cueRevision == boundExpectedRevision,
+                  saveProblem == nil, !isBusy else {
+                showToast("等待期间工程或任务状态已变更，未启动烧录。请重新确认。")
+                return
+            }
+        }
+        guard let project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
             showToast("当前工程没有本地视频源，请先导入视频后再烧录硬字幕")
             return
         }
+        let srcURL = URL(fileURLWithPath: vPath)
+        guard let revision = boundExpectedRevision ?? cueRevision,
+              let sourceStamp = expectedSourceStamp ?? (try? MediaStamp(srcURL)) else {
+            showToast("无法确认当前工程或源片，请刷新后重试。")
+            return
+        }
+        let effectiveProjectId = project.id
+        let manuscript = cues
+        let effectiveCues = reviewedCues ?? manuscript
+        let effectiveStyle = project.customStyle
+        let deliveryMedia = inspection
+        let archive = trashOriginalAfterBurn ? (confirmedArchive ?? bilineTrashRoot) : nil
+        let effectiveProtected = protectedSourceURLs
         let deliveryTag = presetLabel ?? codec.label
         let audioHint = options.normalizeAudioForNLE
             ? (codec == .prores422LT ? "48kHz 立体声 PCM · 达芬奇直进" : "48kHz 立体声 AAC · 达芬奇兼容")
@@ -5145,8 +7286,18 @@ final class AppState: ObservableObject {
             detailMessage: "\(deliveryTag) · \(audioHint)…"
         )
         let jobId = job.id
+        cancelledJobIds.remove(jobId)
         guard beginJob(project.id, jobId: jobId) else { return }
-        defer { endJob(project.id) }
+        let encoder = BurnEncodingSession()
+        burnEncoder = encoder
+        defer {
+            cancelledJobIds.remove(jobId)
+            burnEncoder = nil
+            let next = queuedBurn
+            queuedBurn = nil
+            endJob(project.id)
+            if next?.owner == jobId { next?.start() }
+        }
         upsertJob(job)
         setBusy(true, label: "Apple Silicon 硬件烧录中（\(deliveryTag)）…", progress: 0.03)
         liveTask = LiveTaskBanner(
@@ -5158,7 +7309,24 @@ final class AppState: ObservableObject {
             startedAt: Date()
         )
 
+        var publishedMovePending = false
+        let groupStageDir = outputURL.deletingLastPathComponent()
+            .appendingPathComponent(".biline-group-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            if FileManager.default.fileExists(atPath: groupStageDir.path) {
+                try? FileManager.default.trashItem(at: groupStageDir, resultingItemURL: nil)
+            }
+        }
+
         do {
+            try FileManager.default.createDirectory(at: groupStageDir, withIntermediateDirectories: true)
+            let videoDest = try confirmedDestination ?? ExportDestination(url: outputURL, protecting: effectiveProtected)
+            try videoDest.validateReadyForPublish(allowOverwrite: allowOverwrite)
+            for sub in companionSubtitles {
+                try sub.destination.validateReadyForPublish(allowOverwrite: sub.allowOverwrite)
+            }
+
+            let stagedVideoURL = groupStageDir.appendingPathComponent("video.\(codec.fileExtension)")
             final class BurnThrottleBox: @unchecked Sendable {
                 var lastUIUpdate = Date.distantPast
                 var lastJobPersist = Date.distantPast
@@ -5167,12 +7335,26 @@ final class AppState: ObservableObject {
             let res = try await SubtitleBurner.burnHardSubtitlesNative(
                 sourceVideoURL: URL(fileURLWithPath: vPath),
                 outputVideoURL: outputURL,
-                cues: reviewedCues ?? cues,
-                preset: project.customStyle,
+                cues: effectiveCues,
+                preset: effectiveStyle,
                 mode: mode,
                 codec: codec,
                 options: options,
                 sdrConsent: sdrConsent,
+                expectedSourceStamp: sourceStamp,
+                allowOverwrite: allowOverwrite,
+                preparedDestination: videoDest,
+                deferPublishToStagingURL: stagedVideoURL,
+                requireVisibleCues: true,
+                encodingSession: encoder,
+                onWaiting: { [weak self] in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeJobId == jobId, self.activeProject?.id == effectiveProjectId,
+                              !self.cancelledJobIds.contains(jobId) else { return }
+                        self.busyLabel = BurnEncodingSession.waitNotice
+                        self.liveTask?.subtitle = BurnEncodingSession.waitNotice
+                    }
+                },
                 onProgress: nil,
                 onMetrics: { [weak self] m in
                     let now = Date()
@@ -5181,7 +7363,8 @@ final class AppState: ObservableObject {
                     let shouldPersistJob = now.timeIntervalSince(throttle.lastJobPersist) >= 2.0 || m.progress >= 0.99
                     if shouldPersistJob { throttle.lastJobPersist = now }
                     Task { @MainActor [weak self] in
-                        guard let self, self.activeJobId == jobId else { return }
+                        guard let self, self.activeJobId == jobId, self.activeProject?.id == effectiveProjectId,
+                              !self.cancelledJobIds.contains(jobId) else { return }
                         let pctText = String(format: "%.0f%%", m.progress * 100)
                         let fpsText = m.fps > 1 ? String(format: "%.0f fps", m.fps) : "加速预热中"
                         let etaPart = m.formattedETA.map { " · \($0)" } ?? ""
@@ -5203,30 +7386,138 @@ final class AppState: ObservableObject {
                     }
                 }
             )
-            var finalDeliveredURL = res.outputURL
-            var replacedHint = ""
-            if trashOriginalAfterBurn {
-                let replaced = try SubtitleBurner.replaceOriginalMovingToBilineTrash(
-                    originalURL: URL(fileURLWithPath: vPath),
-                    burnedURL: res.outputURL,
-                    bilineTrashDir: bilineTrashRoot
-                )
-                finalDeliveredURL = replaced.outputURL
-                if let trashedURL = replaced.trashedOriginalURL {
-                    recordReplacedOriginalInTrash(
-                        title: project.title,
-                        originalPath: vPath,
-                        trashedPath: trashedURL.path,
-                        byteSize: replaced.originalByteSize
-                    )
-                }
-                project.videoPath = finalDeliveredURL.path
-                replacedHint = " · 原片已入回收站"
+
+            // Final cancellation & ownership gate right after returning to @MainActor from background encoder (`F20`).
+            try Task.checkCancellation()
+            guard !cancelledJobIds.contains(jobId),
+                  activeJobId == jobId,
+                  activeProject?.id == effectiveProjectId else {
+                throw CancellationError()
             }
 
-            project.plan[.exportBurn] = .completed(summary: String(format: "%.1fs · %@%@", res.elapsedSeconds, deliveryTag, replacedHint))
-            activeProject = project
-            persistActiveProject()
+            try TaskLifecycleGuards.verifyPreBurnOrPublishSnapshot(
+                projectId: effectiveProjectId, expectedRevision: revision,
+                expectedSourceURL: srcURL, expectedSourceStamp: sourceStamp, store: store
+            )
+
+            // Destinations are already confirmed. Their pre-review payloads may
+            // predate a split or a track switch, so rebuild ASS as well as text.
+            let delivery = TaskLifecycleGuards.resolveDelivery(
+                cues: effectiveCues, preset: effectiveStyle, mode: mode, includesVideo: true,
+                includeASS: companionSubtitles.contains { $0.destination.url.pathExtension.lowercased() == "ass" },
+                mediaDurationSeconds: project.durationSeconds, mediaFPS: project.fps, media: deliveryMedia
+            )
+            let effectiveCompanions: [PreparedSubtitleFile] = try companionSubtitles.map { sub in
+                let url = sub.destination.url
+                guard let format = SubtitleCodec.OutputFormat(rawValue: url.pathExtension.lowercased()) else {
+                    throw ExportDestination.ExportError.stagedArtifactChanged(url.lastPathComponent)
+                }
+                let text = SubtitleCodec.serialize(format, delivery: delivery, project: project, media: deliveryMedia)
+                return PreparedSubtitleFile(destination: sub.destination, text: text, allowOverwrite: sub.allowOverwrite)
+            }
+            try TaskLifecycleGuards.verifyStagedSubtitleDeliverables(
+                effectiveCompanions.map { ($0.destination.url.pathExtension, $0.text) }
+            )
+
+            // Capture staged video & subtitle MediaStamps, then re-verify actual on-disk staged artifacts (`F14`/`F15`/`F19`).
+            guard let stagedVideoStamp = res.stagedStamp else {
+                throw ExportDestination.ExportError.stagedArtifactChanged(outputURL.lastPathComponent)
+            }
+            var groupItems: [ExportDestination.StagedItem] = [
+                ExportDestination.StagedItem(
+                    destination: videoDest,
+                    stagedURL: stagedVideoURL,
+                    allowOverwrite: allowOverwrite,
+                    expectedStagedStamp: stagedVideoStamp
+                ),
+            ]
+            for (idx, sub) in effectiveCompanions.enumerated() {
+                let subStageURL = groupStageDir.appendingPathComponent("sub_\(idx)_\(sub.destination.url.lastPathComponent)")
+                try Data(sub.text.utf8).write(to: subStageURL, options: .atomic)
+                let subStamp = try MediaStamp(subStageURL)
+                groupItems.append(ExportDestination.StagedItem(
+                    destination: sub.destination,
+                    stagedURL: subStageURL,
+                    allowOverwrite: sub.allowOverwrite,
+                    expectedStagedStamp: subStamp, expectedSubtitleText: sub.text
+                ))
+            }
+            try await TaskLifecycleGuards.verifyStagedDeliverablesOnDisk(groupItems, encodedVideo: res)
+
+            // Re-check cancellation & ownership after async disk verification right before atomic publication (`F20`).
+            try Task.checkCancellation()
+            guard !cancelledJobIds.contains(jobId),
+                  activeJobId == jobId,
+                  activeProject?.id == effectiveProjectId else {
+                throw CancellationError()
+            }
+            guard activeProject?.videoPath == vPath, activeProject?.customStyle == effectiveStyle,
+                  cues == manuscript, cueRevision == revision else {
+                throw SQLiteStore.ProjectWriteError.conflict
+            }
+            // Record a requested move in the publication transaction. A failure
+            // after publication may resume verification, never another render.
+            let deliveryStore = store
+            let published = try TaskLifecycleGuards.publishVerifiedGroup(
+                groupItems, rollbackBackupDir: groupStageDir.appendingPathComponent("rollback", isDirectory: true),
+                projectId: effectiveProjectId, expectedRevision: revision,
+                expectedSourceURL: srcURL, expectedSourceStamp: sourceStamp, store: store
+            ) { files in
+                if trashOriginalAfterBurn {
+                    try deliveryStore.registerBatchDelivery(BatchDeliveryRecord(
+                        id: jobId, origin: .workbench, projectId: effectiveProjectId, title: project.title,
+                        expectedRevision: revision, sourceURL: srcURL, sourceStamp: sourceStamp,
+                        requestsCleanup: true, costUSD: 0, deliveries: files
+                    ))
+                }
+            }
+            let replacedHint = trashOriginalAfterBurn ? " · 原片已入回收站" : ""
+            let summary = String(format: "%.1fs · %@%@", res.elapsedSeconds, deliveryTag, replacedHint)
+            let finalDeliveredURL: URL
+            let saved: BilineProject
+            if trashOriginalAfterBurn {
+                publishedMovePending = true
+                try Task.checkCancellation()
+                guard !cancelledJobIds.contains(jobId), activeJobId == jobId else {
+                    throw CancellationError()
+                }
+                guard let archive else { throw CocoaError(.fileNoSuchFile) }
+                let moved = try store.moveBatchOriginal(id: jobId, bin: archive)
+                guard let video = moved.deliveredVideoURL, moved.movedOriginal else {
+                    throw MediaPreflightError.sourceChanged
+                }
+                finalDeliveredURL = video
+                trashItems = store.loadTrashItems()
+                broadcastSync(.bilineTrashChanged)
+                _ = try store.finishBatchDelivery(id: jobId, summary: summary)
+                publishedMovePending = false
+                saved = try store.projectSnapshot(id: effectiveProjectId).project
+            } else {
+                finalDeliveredURL = res.outputURL
+                saved = try store.commitPublishedExport(
+                    projectId: effectiveProjectId, expectedCueRevision: revision,
+                    expectedSourceURL: srcURL, expectedSourceStamp: sourceStamp,
+                    deliveries: published, summary: summary
+                )
+            }
+
+            if published.count > 1 {
+                let names = published.dropFirst().map { $0.url.lastPathComponent }.joined(separator: ", ")
+                log(.success, tag: "EXPORT", "已同步交付配套字幕：\(names)")
+            }
+            // Update only the two fields changed by a successful delivery. The
+            // reviewed projection is never assigned to the manuscript or undo history.
+            if activeProject?.id == effectiveProjectId {
+                activeProject?.plan[.exportBurn] = saved.plan[.exportBurn]
+                activeProject?.videoPath = saved.videoPath
+                if trashOriginalAfterBurn { inspectSource() }
+                if lastStoredProject?.id == saved.id {
+                    lastStoredProject?.plan[.exportBurn] = saved.plan[.exportBurn]
+                    lastStoredProject?.videoPath = saved.videoPath
+                }
+                projects = store.loadProjects()
+                broadcastSync(.bilineProjectsChanged)
+            }
 
             job.status = .completed
             job.progress = 1.0
@@ -5246,7 +7537,21 @@ final class AppState: ObservableObject {
                 NSWorkspace.shared.activateFileViewerSelecting([finalDeliveredURL])
             }
             log(.success, tag: "BURN", "硬件烧录完成：\(finalDeliveredURL.lastPathComponent)（\(deliveryTag)，\(res.frameCount) 帧，\(String(format: "%.1f", res.elapsedSeconds))s，\(res.audioStrategy)\(replacedHint)）。")
-        } catch is CancellationError {
+        } catch where publishedMovePending {
+            // Publication succeeded. Report what is on disk and leave a durable
+            // recovery entry instead of claiming that no files have changed.
+            job.status = .pausedResumable
+            job.detailMessage = "成品已交付，待核对原片和工程关联"
+            job.errorMessage = error.localizedDescription
+            upsertJob(job)
+            liveTask?.phase = .failed
+            liveTask?.title = "成品已交付，请核对工程记录"
+            liveTask?.errorReason = "\(error.localizedDescription) 请在“批量与记录”核对本次交付，无需再次烧录。"
+            liveTask?.canResume = false
+            trashItems = store.loadTrashItems()
+            broadcastSync(.bilineProjectsChanged)
+            broadcastSync(.bilineTrashChanged)
+        } catch where error is CancellationError || Task.isCancelled || cancelledJobIds.contains(jobId) {
             // The burner owns its unique staging file. The destination may predate this job.
             job.status = .cancelled
             job.detailMessage = "用户已取消烧录（保留已有文件）"
@@ -5257,12 +7562,16 @@ final class AppState: ObservableObject {
             liveTask?.canResume = false
             log(.info, tag: "BURN", "硬字幕烧录已由用户取消。")
         } catch {
+            // NEVER restore the stale pre-burn `project` snapshot onto `activeProject` or persist it to SQLite (`F22`)!
+            // Doing so would revert newer same-window inspector style edits, presets, or cue edits made during burning.
             job.status = .pausedResumable
             job.errorMessage = error.localizedDescription
             upsertJob(job)
-            project.plan[.exportBurn] = .failed(message: error.localizedDescription, resumeFromChunk: nil)
-            activeProject = project
-            persistActiveProject()
+            if !(error is SQLiteStore.ProjectWriteError),
+               activeProject?.id == effectiveProjectId,
+               cueRevision == revision {
+                activeProject?.plan[.exportBurn] = .failed(message: error.localizedDescription, resumeFromChunk: nil)
+            }
             liveTask?.phase = .failed
             liveTask?.title = "硬字幕烧录失败"
             liveTask?.errorReason = error.localizedDescription
@@ -5291,6 +7600,30 @@ final class AppState: ObservableObject {
 
     var monthSpendUSD: Double {
         (try? store.monthSpendUSD()) ?? settings.monthlyBudgetLimitUSD
+    }
+
+    var heldMonthBudgetUSD: Double {
+        (try? store.heldBudgetUSD()) ?? 0.0
+    }
+
+    var pendingBudgetReceipts: [PendingBudgetReceipt] {
+        store.loadPendingBudgetReceipts()
+    }
+
+    func reconcilePendingBudgetReceipt(_ receipt: PendingBudgetReceipt, didCharge: Bool) {
+        do {
+            try store.reconcilePendingBudgetReceipt(
+                id: receipt.id,
+                verifiedCostUSD: didCharge ? receipt.reservedUSD : 0,
+                projectTitle: projects.first(where: { $0.id == receipt.projectId })?.title ?? "待核回执核销"
+            )
+            usageRecords = store.loadUsageRecords()
+            broadcastSync(.bilineJobsChanged)
+            objectWillChange.send()
+            showToast(didCharge ? "已按预留额度转入正式账单" : "已释放未扣费预留额度")
+        } catch {
+            showToast(error.localizedDescription)
+        }
     }
 
     var totalSavedByCacheUSD: Double {

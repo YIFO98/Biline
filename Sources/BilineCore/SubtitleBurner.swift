@@ -66,17 +66,13 @@ public enum SubtitleFrameRenderer {
         fitToSafeWidth: Bool = false
     ) {
         let scale = min(canvasSize.width, canvasSize.height) / 1080.0
-        let rawTop = (mode == .bilingual && preset.swapTrackOrder) ? cue.sourceText : cue.targetText
-        let rawBot = (mode == .bilingual && preset.swapTrackOrder) ? cue.targetText : cue.sourceText
-        let formattedZh = SubtitleCodec.formatDisplayText(rawTop, punctuation: preset.punctuationStyle)
-        let formattedSrc = SubtitleCodec.formatDisplayText(rawBot, punctuation: preset.punctuationStyle)
-        let showZh = (mode == .bilingual || mode == .chineseOnly) && preset.chineseTop.enabled && !formattedZh.isEmpty
-        let showSrc = (mode == .bilingual || mode == .sourceOnly) && preset.originalBottom.enabled && !formattedSrc.isEmpty
-        guard showZh || showSrc else { return }
+        let resolved = SubtitleCodec.resolveVisibleTracks(for: cue, preset: preset, mode: mode)
+        guard resolved.isVisible else { return }
 
         let placement = SubtitlePlacement(canvas: canvasSize, preset: preset)
         let maxWidth = placement.layoutWidth(fit: fitToSafeWidth)
-        let bottomMargin = CGFloat(preset.bottomMarginAt1080p) * scale
+        let effectiveBottomAt1080p = max(12.0, min(720.0, preset.bottomMarginAt1080p + (cue.verticalOffsetAt1080p ?? 0.0)))
+        let bottomMargin = CGFloat(effectiveBottomAt1080p) * scale
         let gap = CGFloat(preset.lineSpacing) * scale
 
         func layout(_ text: String, style: TrackStyle) -> RenderedLine {
@@ -85,8 +81,8 @@ public enum SubtitleFrameRenderer {
 
         var bottomLine: RenderedLine?
         var topLine: RenderedLine?
-        if showSrc { bottomLine = layout(formattedSrc, style: preset.originalBottom) }
-        if showZh { topLine = layout(formattedZh, style: preset.chineseTop) }
+        if resolved.hasBottom { bottomLine = layout(resolved.bottomText, style: preset.originalBottom) }
+        if resolved.hasTop { topLine = layout(resolved.topText, style: preset.chineseTop) }
 
         // Optional background pill ONLY if explicitly enabled (default is false: 无黑底)
         if preset.hasBackgroundBox && preset.backgroundOpacity > 0.01 {
@@ -272,7 +268,7 @@ public struct BurnTimeEstimate: Hashable, Sendable {
     }
 }
 
-public struct BurnProgressMetrics: Sendable {
+public struct BurnProgressMetrics: Codable, Sendable {
     public var progress: Double
     public var renderedFrames: Int
     public var totalFrames: Int
@@ -295,6 +291,29 @@ public struct BurnResult: Sendable {
     public var elapsedSeconds: Double
     public var engineUsed: String
     public var audioStrategy: String
+    /// Identity and encoding parameters captured before control returns to the publisher.
+    public let stagedStamp: MediaStamp?
+    let encodedWidth: Int
+    let encodedHeight: Int
+    let encodedFPS: Double
+    let encodedCodec: BurnCodec
+    let encodedAudio: Bool
+
+    func matches(_ inspection: MediaInspection) -> Bool {
+        let expectedCodec: String
+        switch encodedCodec {
+        case .h264: expectedCodec = "H.264"
+        case .hevc: expectedCodec = "HEVC"
+        case .prores422LT: expectedCodec = "ProRes"
+        }
+        // Frame duration metadata may be quantized by the muxer. Allow one frame, never a truncated track.
+        guard let duration = inspection.videoDurationSeconds,
+              abs(duration * encodedFPS - Double(frameCount)) <= 1.01 else { return false }
+        return stagedStamp == inspection.stamp && encodedWidth == inspection.width
+            && encodedHeight == inspection.height && abs(encodedFPS - inspection.fps) < 0.1
+            && encodedCodec.fileExtension == outputURL.pathExtension.lowercased()
+            && expectedCodec == inspection.codec && (!encodedAudio || inspection.audioChannels != nil)
+    }
 }
 
 public enum SubtitleBurner {
@@ -318,7 +337,10 @@ public enum SubtitleBurner {
     public static func replaceOriginalMovingToBilineTrash(
         originalURL: URL,
         burnedURL: URL,
-        bilineTrashDir: URL?
+        bilineTrashDir: URL?,
+        expectedOriginalStamp: MediaStamp? = nil,
+        expectedBurnedStamp: MediaStamp? = nil,
+        reservedTrashURL: URL? = nil
     ) throws -> (outputURL: URL, trashedOriginalURL: URL?, originalByteSize: Int64) {
         let fm = FileManager.default
         let stdOrig = originalURL.standardizedFileURL
@@ -333,10 +355,18 @@ public enum SubtitleBurner {
                 NSLocalizedDescriptionKey: "成片校验未通过（文件缺失或过小），已取消清理并完整保留原视频。",
             ])
         }
-
-        let burnedExt = stdBurned.pathExtension.isEmpty ? stdOrig.pathExtension : stdBurned.pathExtension
-        let sameDirectory = stdOrig.deletingLastPathComponent().standardizedFileURL
-            == stdBurned.deletingLastPathComponent().standardizedFileURL
+        if let expectedBurnedStamp {
+            guard let liveBurnedStamp = try? MediaStamp(stdBurned), liveBurnedStamp == expectedBurnedStamp else {
+                throw ExportDestination.ExportError.destinationChanged
+            }
+        }
+        if let expectedOriginalStamp {
+            guard fm.fileExists(atPath: stdOrig.path),
+                  let liveOrigStamp = try? MediaStamp(stdOrig),
+                  liveOrigStamp == expectedOriginalStamp else {
+                throw MediaPreflightError.sourceChanged
+            }
+        }
 
         var movedOriginalURL: URL? = nil
         var origBytes: Int64 = 0
@@ -353,6 +383,19 @@ public enum SubtitleBurner {
                     dest = trashDir.appendingPathComponent("\(stamp)_\(baseName)_\(suffix)").appendingPathExtension(origExt)
                     suffix += 1
                 }
+                if let reservedTrashURL {
+                    guard MediaStamp.samePath(reservedTrashURL.deletingLastPathComponent(), trashDir),
+                          SQLiteStore.isVacantAfterMove(reservedTrashURL) else {
+                        throw ExportDestination.ExportError.destinationChanged
+                    }
+                    dest = reservedTrashURL
+                }
+                if let expectedOriginalStamp, (try? MediaStamp(stdOrig)) != expectedOriginalStamp {
+                    throw MediaPreflightError.sourceChanged
+                }
+                if let expectedBurnedStamp, (try? MediaStamp(stdBurned)) != expectedBurnedStamp {
+                    throw ExportDestination.ExportError.destinationChanged
+                }
                 try fm.moveItem(at: stdOrig, to: dest)
                 movedOriginalURL = dest
             } else {
@@ -360,33 +403,27 @@ public enum SubtitleBurner {
             }
         }
 
-        if sameDirectory {
-            let targetURL = stdOrig.deletingPathExtension().appendingPathExtension(burnedExt)
-            if targetURL.standardizedFileURL != stdBurned {
-                if fm.fileExists(atPath: targetURL.path) {
-                    try fm.trashItem(at: targetURL, resultingItemURL: nil)
-                }
-                try fm.moveItem(at: stdBurned, to: targetURL)
-                return (targetURL, movedOriginalURL, origBytes)
-            }
-            return (stdBurned, movedOriginalURL, origBytes)
-        } else {
-            // Output is in a separate folder (e.g. unified output directory): clean up `_硬字幕` suffix if free
-            let stem = stdBurned.deletingPathExtension().lastPathComponent
-            if stem.hasSuffix("_硬字幕") {
-                let cleanStem = String(stem.dropLast("_硬字幕".count))
-                if !cleanStem.isEmpty {
-                    let cleanURL = stdBurned.deletingLastPathComponent()
-                        .appendingPathComponent(cleanStem)
-                        .appendingPathExtension(burnedExt)
-                    if !fm.fileExists(atPath: cleanURL.path) {
-                        try fm.moveItem(at: stdBurned, to: cleanURL)
-                        return (cleanURL, movedOriginalURL, origBytes)
-                    }
-                }
-            }
-            return (stdBurned, movedOriginalURL, origBytes)
+        if let target = preferredURLAfterMove(original: stdOrig, burned: stdBurned),
+           SQLiteStore.isVacantAfterMove(target),
+           (try? fm.moveItem(at: stdBurned, to: target)) != nil {
+            return (target, movedOriginalURL, origBytes)
         }
+        // Renaming is cosmetic. If the slot was occupied, retain the actual delivered URL.
+        return (stdBurned, movedOriginalURL, origBytes)
+    }
+
+    /// The move journal and normal cleanup must agree about all possible final names.
+    static func preferredURLAfterMove(original: URL, burned: URL) -> URL? {
+        let ext = burned.pathExtension.isEmpty ? original.pathExtension : burned.pathExtension
+        let parent = burned.deletingLastPathComponent()
+        if MediaStamp.samePath(original.deletingLastPathComponent(), parent) {
+            let proposed = original.deletingPathExtension().appendingPathExtension(ext)
+            return MediaStamp.samePath(proposed, burned) ? nil : proposed
+        }
+        let suffix = "_硬字幕"
+        let stem = burned.deletingPathExtension().lastPathComponent
+        guard stem.hasSuffix(suffix), stem.count > suffix.count else { return nil }
+        return parent.appendingPathComponent(String(stem.dropLast(suffix.count))).appendingPathExtension(ext)
     }
 
     /// Checks whether a given ffmpeg binary actually includes the libass `ass` / `subtitles` filter.
@@ -515,6 +552,42 @@ public enum SubtitleBurner {
         return CMTime(value: 1, timescale: max(15, Int32(safe.rounded())))
     }
 
+    /// Use the same constant-rate clock, half-frame EOF rule and rounded millisecond
+    /// timestamps as BurnTransfer. Checking the first possible frame is enough, even
+    /// for long programmes and fractional frame rates.
+    struct FrameWindow {
+        let start: Double
+        let end: Double?
+        let step: CMTime?
+
+        init(media: MediaInspection?, duration: Double?, fps: Double?) {
+            let origin = media?.videoStartSeconds ?? 0
+            start = origin
+            let span = media?.videoDurationSeconds ?? duration
+            end = span.flatMap { $0.isFinite && $0 > 0 ? origin + $0 : nil }
+            step = (media?.fps ?? fps).flatMap {
+                $0.isFinite && $0 > 0 ? SubtitleBurner.deliveryFrameDuration($0) : nil
+            }
+        }
+
+        func hasFrame(from startMs: Int, until endMs: Int) -> Bool {
+            guard endMs > startMs, Double(endMs) > (start * 1000).rounded() else { return false }
+            guard let step else {
+                return end.map { Double(startMs) < $0 * 1000 } ?? true
+            }
+            // Start one candidate before the nominal lower bound to account for rounding.
+            let index = max(0, floor((Double(startMs) / 1000 - start) / step.seconds) - 1)
+            for delta in 0...2 {
+                let frame = index + Double(delta)
+                let time = start + frame * Double(step.value) / Double(step.timescale)
+                if let end, frame > 0 && time + step.seconds * 0.5 >= end { return false }
+                let stamp = (time * 1000).rounded()
+                if stamp >= Double(startMs) { return stamp < Double(endMs) }
+            }
+            return false
+        }
+    }
+
     /// Primary native Apple Silicon hardware burn-in pipeline:
     /// AVAssetReader (BGRA upright frames + clean 48kHz PCM/AAC audio) -> CoreText bilingual overlay ->
     /// AVAssetWriter (VideoToolbox H.264 / HEVC / ProRes 422 LT + Rec.709 tags + faststart for 100% DaVinci Resolve compatibility).
@@ -527,19 +600,110 @@ public enum SubtitleBurner {
         codec: BurnCodec = .h264,
         options: BurnCustomOptions = BurnCustomOptions(),
         sdrConsent: SDRConsent? = nil,
+        expectedSourceStamp: MediaStamp? = nil,
+        allowOverwrite: Bool = false,
+        preparedDestination: ExportDestination? = nil,
+        deferPublishToStagingURL: URL? = nil,
+        requireVisibleCues: Bool = false,
+        encodingSession: BurnEncodingSession? = nil,
+        onWaiting: (@Sendable () -> Void)? = nil,
         onProgress: (@Sendable (Double) -> Void)? = nil,
         onMetrics: (@Sendable (BurnProgressMetrics) -> Void)? = nil
     ) async throws -> BurnResult {
         try Task.checkCancellation()
-        let destination = try ExportDestination(url: outputVideoURL, protecting: [sourceVideoURL])
+        let destination = try preparedDestination ?? ExportDestination(url: outputVideoURL, protecting: [sourceVideoURL])
+        if let expectedSourceStamp {
+            guard let liveStamp = try? MediaStamp(sourceVideoURL), liveStamp == expectedSourceStamp else {
+                throw MediaPreflightError.sourceChanged
+            }
+        }
         let startWall = Date()
         let inspection = try await MediaPreflight.inspect(sourceVideoURL)
+        if let expectedSourceStamp, inspection.stamp != expectedSourceStamp {
+            throw MediaPreflightError.sourceChanged
+        }
         try inspection.validate(for:sourceVideoURL, consent:sdrConsent)
         try Task.checkCancellation()
+        let needsSubtitles = requireVisibleCues || !cues.isEmpty
+        let visibleSortedCues = TaskLifecycleGuards.resolveDelivery(
+            cues: cues, preset: preset, mode: mode, includesVideo: true, includeASS: false,
+            mediaDurationSeconds: inspection.videoDurationSeconds, media: inspection
+        ).cues
+        if needsSubtitles && visibleSortedCues.isEmpty {
+            throw burnError("没有字幕能落到视频输出帧，请检查轨道开关和字幕起止时间。")
+        }
+
+        let directory = outputVideoURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let stage = try EncodingStage(parent: directory)
+        defer { try? stage.retire() }
+        let staging = stage.file(codec)
+        let request = FrameEncodingRequest(
+            source: sourceVideoURL, inspection: inspection, cues: visibleSortedCues, style: preset,
+            mode: mode, codec: codec, options: options, needsSubtitles: needsSubtitles, stage: stage
+        )
+        let session = encodingSession ?? (BurnEncodingSession.workerURL != nil ? BurnEncodingSession() : nil)
+        let result: EncodedFrames
+        if let session {
+            result = try await session.render(request, onProgress: onProgress, onMetrics: onMetrics, onWaiting: onWaiting)
+        } else {
+            // Standalone consumers linking only BilineCore have no Biline executable.
+            // Both application entry points explicitly require a worker session.
+            result = try await encodeFrames(request) { metrics in
+                onProgress?(metrics.progress)
+                onMetrics?(metrics)
+            }
+        }
+        let sealedStamp = result.stamp
+        try Task.checkCancellation()
+        guard inspection.isCurrent(sourceVideoURL) else { throw MediaPreflightError.sourceChanged }
+        if let expectedSourceStamp {
+            guard let liveStamp = try? MediaStamp(sourceVideoURL), liveStamp == expectedSourceStamp else {
+                throw MediaPreflightError.sourceChanged
+            }
+        }
+        try stage.verify()
+        guard session?.isCancelled != true else { throw CancellationError() }
+        // A foreign file arriving in either slot must never become this encoder's output.
+        let stagedStamp: MediaStamp?
+        try Task.checkCancellation()
+        guard try MediaStamp(staging) == sealedStamp else {
+            throw ExportDestination.ExportError.stagedArtifactChanged(outputVideoURL.lastPathComponent)
+        }
+        if let deferredStaging = deferPublishToStagingURL {
+            try destination.validateReadyForPublish(allowOverwrite: allowOverwrite)
+            try FileManager.default.moveItem(at: staging, to: deferredStaging)
+            stagedStamp = try sealedStamp.verifiedAfterRename(to: deferredStaging)
+        } else {
+            try destination.publish(staging, allowOverwrite: allowOverwrite)
+            stagedStamp = nil
+        }
+        onProgress?(1.0)
+
+        return BurnResult(
+            outputURL: outputVideoURL, frameCount: result.frames,
+            elapsedSeconds: Date().timeIntervalSince(startWall),
+            engineUsed: "Native CoreText + VideoToolbox (\(codec.rawValue.uppercased()))",
+            audioStrategy: result.audioStrategy, stagedStamp: stagedStamp,
+            encodedWidth: result.width, encodedHeight: result.height, encodedFPS: result.fps,
+            encodedCodec: codec, encodedAudio: result.hasAudio
+        )
+    }
+
+    /// The isolated encoder receives no delivery URL, overwrite permission or project state.
+    static func encodeFrames(
+        _ request: FrameEncodingRequest, onMetrics: (@Sendable (BurnProgressMetrics) -> Void)?
+    ) async throws -> EncodedFrames {
+        let sourceVideoURL = request.source
+        let visibleSortedCues = request.cues
+        let needsSubtitles = request.needsSubtitles
+        let codec = request.codec, options = request.options
+        let mode = request.mode, preset = request.style
+        let staging = request.stage.file(codec)
+        let startWall = Date()
         let asset = AVURLAsset(url: sourceVideoURL)
         let duration = try await asset.load(.duration)
         let durationSec = max(0.01, CMTimeGetSeconds(duration))
-
         guard let videoTrack = try await asset.loadTracks(withMediaType: .video).first else {
             throw NSError(domain: "Biline.Burner", code: 1, userInfo: [NSLocalizedDescriptionKey: "源视频不含视频轨道"])
         }
@@ -553,16 +717,6 @@ public enum SubtitleBurner {
         let width = max(2, Int(abs(transformed.width).rounded()) & ~1)
         let height = max(2, Int(abs(transformed.height).rounded()) & ~1)
         let canvasSize = CGSize(width: width, height: height)
-
-        let directory = outputVideoURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let staging = directory.appendingPathComponent(".biline-\(UUID().uuidString).\(codec == .prores422LT ? "mov" : "mp4")")
-        defer {
-            // Never clean up the source, the requested destination, or another export's file.
-            if FileManager.default.fileExists(atPath: staging.path) {
-                try? FileManager.default.trashItem(at: staging, resultingItemURL: nil)
-            }
-        }
 
         let reader = try AVAssetReader(asset: asset)
         let videoOutputSettings: [String: Any] = [
@@ -760,7 +914,7 @@ public enum SubtitleBurner {
         }
         writer.startSession(atSourceTime: .zero)
 
-        let sortedCues = cues.sorted { $0.startMs < $1.startMs }
+        let sortedCues = visibleSortedCues
         // Match Rec.709 colorimetry so subtitle-bearing frames never shift gamma or color vs clean video frames
         let colorSpace = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
@@ -768,7 +922,7 @@ public enum SubtitleBurner {
         let transfer = BurnTransfer(
             reader: reader, writer: writer, videoOutput: readerVideoOutput, videoInput: videoInput,
             adaptor: pixelBufferAdaptor, audioOutput: readerAudioOutput, audioInput: audioInput,
-            frameDuration: frameDuration, trackRange: trackRange
+            frameDuration: frameDuration, trackRange: trackRange, needsSubtitles: needsSubtitles
         ) { sample, pts, adaptor, currentFrames, cueCursor in
             guard pts.isNumeric, let source = CMSampleBufferGetImageBuffer(sample) else {
                 throw burnError("视频帧缺少图像或时间戳")
@@ -778,7 +932,8 @@ public enum SubtitleBurner {
                 cueCursor += 1
             }
             var frame = source
-            if cueCursor < sortedCues.count, sortedCues[cueCursor].startMs <= ptsMs {
+            let active = cueCursor < sortedCues.count && sortedCues[cueCursor].startMs <= ptsMs
+            if active {
                 guard let pool = adaptor.pixelBufferPool else { throw burnError("缺少视频帧缓冲池") }
                 var buffer: CVPixelBuffer?
                 guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess,
@@ -794,7 +949,6 @@ public enum SubtitleBurner {
             }
             if currentFrames.isMultiple(of: 12) {
                 let frac = min(0.99, max(0.0, pts.seconds / durationSec))
-                onProgress?(frac)
                 let elapsed = max(0.05, Date().timeIntervalSince(startWall))
                 let curFPS = Double(currentFrames) / elapsed
                 let remaining = max(0, expectedTotalFrames - currentFrames)
@@ -803,20 +957,11 @@ public enum SubtitleBurner {
                     fps: curFPS, etaSeconds: curFPS > 1 ? Double(remaining) / curFPS : nil
                 ))
             }
+            return active
         }
-        let frameCount = try await transfer.run()
-        try Task.checkCancellation()
-        guard inspection.isCurrent(sourceVideoURL) else { throw MediaPreflightError.sourceChanged }
-        try destination.publish(staging)
-        onProgress?(1.0)
-
-        return BurnResult(
-            outputURL: outputVideoURL,
-            frameCount: frameCount,
-            elapsedSeconds: Date().timeIntervalSince(startWall),
-            engineUsed: "Native CoreText + VideoToolbox (\(codec.rawValue.uppercased()))",
-            audioStrategy: audioStrategy
-        )
+        let (frameCount, sealedStamp) = try await transfer.run()
+        return EncodedFrames(frames: frameCount, stamp: sealedStamp, width: width, height: height,
+                             fps: outputFPS, hasAudio: readerAudioOutput != nil, audioStrategy: audioStrategy)
     }
 
     private static func renderFrame(
@@ -857,7 +1002,7 @@ private func burnError(_ message: String) -> NSError {
 /// The reader, writer and their inputs/outputs are transferred to one serial queue.
 /// Only run() and cancel() enter from outside. Neither touches media objects off queue.
 private final class BurnTransfer: @unchecked Sendable {
-    typealias Render = @Sendable (CMSampleBuffer, CMTime, AVAssetWriterInputPixelBufferAdaptor, Int, inout Int) throws -> Void
+    typealias Render = @Sendable (CMSampleBuffer, CMTime, AVAssetWriterInputPixelBufferAdaptor, Int, inout Int) throws -> Bool
     private let queue = DispatchQueue(label: "com.dyifoo.biline.burn.transfer", qos: .userInitiated)
     private let reader: AVAssetReader
     private let writer: AVAssetWriter
@@ -872,18 +1017,21 @@ private final class BurnTransfer: @unchecked Sendable {
     private var held: CMSampleBuffer?
     private var upcoming: CMSampleBuffer?
     private var reachedEOF = false
-    private var continuation: CheckedContinuation<Int, Error>?
+    private var continuation: CheckedContinuation<(Int, MediaStamp), Error>?
     private var videoDone = false
     private var audioDone = false
     private var cancelled = false
     private var finishing = false
     private var frames = 0
     private var cueCursor = 0
+    private let needsSubtitles: Bool
+    private var wroteSubtitleFrame = false
 
     init(reader: AVAssetReader, writer: AVAssetWriter, videoOutput: AVAssetReaderVideoCompositionOutput,
          videoInput: AVAssetWriterInput, adaptor: AVAssetWriterInputPixelBufferAdaptor,
          audioOutput: AVAssetReaderTrackOutput?, audioInput: AVAssetWriterInput?,
-         frameDuration: CMTime, trackRange: CMTimeRange, render: @escaping Render) {
+         frameDuration: CMTime, trackRange: CMTimeRange, needsSubtitles: Bool, render: @escaping Render) {
+        self.needsSubtitles = needsSubtitles
         self.frameDuration = frameDuration
         self.trackRange = trackRange
         self.reader = reader
@@ -897,7 +1045,7 @@ private final class BurnTransfer: @unchecked Sendable {
         self.render = render
     }
 
-    func run() async throws -> Int {
+    func run() async throws -> (Int, MediaStamp) {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 queue.async { [self] in
@@ -920,14 +1068,41 @@ private final class BurnTransfer: @unchecked Sendable {
         }
     }
 
-    // A failed encoder might never signal readiness again.
+    // A failed encoder might never signal readiness again, and under rapid back-to-back
+    // hardware sessions AVAssetWriterInput can occasionally miss a readiness wake-up edge.
+    private var finalStatusPolls = 0
+
     private func watchForFailure() {
-        guard continuation != nil, !finishing else { return }
+        guard continuation != nil else { return }
+        defer {
+            if continuation != nil {
+                queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.watchForFailure() }
+            }
+        }
+        if finishing {
+            // Finalization may legitimately take minutes on a slow volume. Never stop a
+            // writing encoder on elapsed time. Recover only a missing terminal notification.
+            switch writer.status {
+            case .completed, .failed, .cancelled:
+                finalStatusPolls += 1
+                if finalStatusPolls >= 4 { completeFinishedWriter() }
+            default:
+                finalStatusPolls = 0
+            }
+            return
+        }
         if writer.status == .failed || reader.status == .failed {
             fail(writer.error ?? reader.error ?? burnError("媒体读写中断"))
             return
         }
-        queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in self?.watchForFailure() }
+        if !videoDone && videoInput.isReadyForMoreMediaData {
+            drain(video: true)
+            if continuation == nil || finishing { return }
+        }
+        if !audioDone, let audioInput, audioInput.isReadyForMoreMediaData {
+            drain(video: false)
+            if continuation == nil || finishing { return }
+        }
     }
 
     private func drain(video: Bool) {
@@ -995,7 +1170,9 @@ private final class BurnTransfer: @unchecked Sendable {
                 return false
             }
         }
-        try render(sample, time, adaptor, frames + 1, &cueCursor)
+        if try render(sample, time, adaptor, frames + 1, &cueCursor) {
+            wroteSubtitleFrame = true
+        }
         frames += 1
         return true
     }
@@ -1005,18 +1182,36 @@ private final class BurnTransfer: @unchecked Sendable {
             fail(reader.error ?? burnError("未完整读取视频轨道"))
             return
         }
+        guard !needsSubtitles || wroteSubtitleFrame else {
+            fail(burnError("实际写入的视频帧均未叠加字幕，已停止交付。请核对字幕时间。"))
+            return
+        }
         finishing = true
         writer.finishWriting { [self] in
-            queue.async { [self] in
-                if cancelled { fail(CancellationError()); return }
-                guard writer.status == .completed else {
-                    fail(writer.error ?? burnError("视频写入未完成"))
-                    return
-                }
-                let pending = continuation
+            queue.async { [self] in completeFinishedWriter() }
+        }
+    }
+
+    private func completeFinishedWriter() {
+        dispatchPrecondition(condition: .onQueue(queue))
+        guard let pending = continuation else { return }
+        switch writer.status {
+        case .completed:
+            if cancelled { fail(CancellationError()); return }
+            // Capture identity before the encoder exposes the handoff URL to its caller.
+            do {
+                let stamp = try MediaStamp(writer.outputURL)
                 continuation = nil
-                pending?.resume(returning: frames)
+                pending.resume(returning: (frames, stamp))
+            } catch {
+                fail(error)
             }
+        case .failed:
+            fail(writer.error ?? burnError("视频写入未完成"))
+        case .cancelled:
+            fail(CancellationError())
+        default:
+            break // No handoff or cleanup until the writer is terminal.
         }
     }
 

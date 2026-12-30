@@ -1,6 +1,7 @@
-import Foundation
 import AVFoundation
 import CoreVideo
+import CryptoKit
+import Foundation
 
 /// A consent is scoped to one version of one input. It is never persisted on a
 /// project or reused by a later export sheet.
@@ -15,8 +16,9 @@ public struct MediaStamp: Hashable, Sendable, Codable {
     let inode: UInt64
     let size: UInt64
     let modified: Date
+    let contentDigest: Data?
 
-    init(_ url: URL) throws {
+    public init(_ url: URL) throws {
         guard url.isFileURL else { throw CocoaError(.fileReadUnsupportedScheme) }
         let local = url.standardizedFileURL.resolvingSymlinksInPath()
         let attrs = try FileManager.default.attributesOfItem(atPath:local.path)
@@ -30,6 +32,31 @@ public struct MediaStamp: Hashable, Sendable, Codable {
         inode = item.uint64Value
         size = bytes.uint64Value
         modified = stamp
+        contentDigest = try Self.fingerprint(url: local, size: bytes.uint64Value)
+    }
+
+    private static func fingerprint(url: URL, size: UInt64) throws -> Data {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        var leSize = size.littleEndian
+        withUnsafeBytes(of: &leSize) { hasher.update(bufferPointer: $0) }
+        if size <= 2_097_152 {
+            while true {
+                let chunk = try handle.read(upToCount: 65_536) ?? Data()
+                if chunk.isEmpty { break }
+                hasher.update(data: chunk)
+            }
+        } else {
+            let window: UInt64 = 65_536
+            for offset in [UInt64(0), size / 2 - window / 2, size - window] {
+                try handle.seek(toOffset: offset)
+                if let chunk = try handle.read(upToCount: Int(window)), !chunk.isEmpty {
+                    hasher.update(data: chunk)
+                }
+            }
+        }
+        return Data(hasher.finalize())
     }
 }
 
@@ -89,6 +116,9 @@ public struct MediaInspection: Hashable, Codable, Sendable {
     public let audioIssue: String?
     public let videoCode: Int?
     public let audioCode: Int?
+    // Video can start after zero or finish before the final audio sample.
+    public internal(set) var videoStartSeconds: Double? = nil
+    public internal(set) var videoDurationSeconds: Double? = nil
     public var canBurn: Bool { videoIssue == nil && audioIssue == nil }
     public var audioSummary: String {
         if audioIssue != nil { return "音轨解码失败" }
@@ -154,8 +184,12 @@ public enum MediaPreflight {
         var audioCode: Int?
         var channels: Int?
         var sampleRate: Int?
+        var videoStart: Double?
+        var videoDuration: Double?
         do {
             let range = try await video.load(.timeRange)
+            if range.start.isNumeric { videoStart = range.start.seconds }
+            if range.duration.isNumeric, range.duration.seconds > 0 { videoDuration = range.duration.seconds }
             let output = AVAssetReaderVideoCompositionOutput(videoTracks:[video], videoSettings:[
                 kCVPixelBufferPixelFormatTypeKey as String:kCVPixelFormatType_32BGRA
             ])
@@ -197,7 +231,8 @@ public enum MediaPreflight {
                                fps:nominal.isFinite && nominal > 0 ? Double(nominal) : 24,
                                bitrate:rate.isFinite && rate > 0 ? Double(rate) : nil,signal:signal,
                                audioChannels:channels,audioRate:sampleRate,videoIssue:videoIssue,
-                               audioIssue:audioIssue,videoCode:videoCode,audioCode:audioCode)
+                               audioIssue:audioIssue,videoCode:videoCode,audioCode:audioCode,
+                               videoStartSeconds:videoStart,videoDurationSeconds:videoDuration)
     }
 
     private static func decodeFirst(asset: AVAsset, output: AVAssetReaderOutput,

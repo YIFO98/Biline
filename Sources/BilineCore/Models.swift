@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 // MARK: - Subtitle Domain Models
@@ -19,6 +20,7 @@ public struct WordTiming: Codable, Hashable, Sendable, Identifiable {
 }
 
 public enum CueFlag: String, Codable, Hashable, Sendable, CaseIterable {
+    case widthOverflow = "width_overflow"
     case zhTooLong = "zh_too_long"
     case srcTooLong = "src_too_long"
     case overlap = "overlap"
@@ -29,14 +31,61 @@ public enum CueFlag: String, Codable, Hashable, Sendable, CaseIterable {
 
     public var label: String {
         switch self {
-        case .zhTooLong: return "中文超单行"
-        case .srcTooLong: return "原文超单行"
+        case .widthOverflow: return "真实越界"
+        case .zhTooLong: return "中文字数偏长"
+        case .srcTooLong: return "原文字数偏长"
         case .overlap: return "时间重叠"
         case .tooShort: return "时长过短"
         case .highCPS: return "语速偏快"
         case .glossaryAffected: return "术语变更待重译"
-        case .needsReview: return "待校对"
+        case .needsReview: return "待复审"
         }
+    }
+}
+
+public enum CueReviewState: String, Codable, Hashable, Sendable, CaseIterable {
+    case untranslated = "untranslated"
+    case draftTranslated = "draft_translated"
+    case needsPolishReview = "needs_polish_review"
+    case aiPolished = "ai_polished"
+    case humanConfirmed = "human_confirmed"
+
+    public var label: String {
+        switch self {
+        case .untranslated: return "新增未译"
+        case .draftTranslated: return "初译待审"
+        case .needsPolishReview: return "已改待复审"
+        case .aiPolished: return "已审校"
+        case .humanConfirmed: return "人工已确认"
+        }
+    }
+}
+
+public struct CueMergeOrigin: Codable, Hashable, Sendable {
+    public var mergedCount: Int
+    public var leftStartMs: Int
+    public var rightEndMs: Int
+    public var leftOriginalTarget: String
+    public var rightOriginalTarget: String
+    public var leftWasPolished: Bool
+    public var rightWasPolished: Bool
+
+    public init(
+        mergedCount: Int = 2,
+        leftStartMs: Int,
+        rightEndMs: Int,
+        leftOriginalTarget: String,
+        rightOriginalTarget: String,
+        leftWasPolished: Bool,
+        rightWasPolished: Bool
+    ) {
+        self.mergedCount = max(2, mergedCount)
+        self.leftStartMs = leftStartMs
+        self.rightEndMs = rightEndMs
+        self.leftOriginalTarget = leftOriginalTarget
+        self.rightOriginalTarget = rightOriginalTarget
+        self.leftWasPolished = leftWasPolished
+        self.rightWasPolished = rightWasPolished
     }
 }
 
@@ -52,10 +101,21 @@ public struct SubtitleCue: Codable, Hashable, Sendable, Identifiable {
     public var flags: Set<CueFlag>
     public var lastEngineUsed: String?
     public var chunkHash: String?
+    /// Identifies a committed correction while the same batch item is awaiting resumption.
+    public var batchProofreadStamp: String?
     public var isLocked: Bool
     public var polishNote: String?
     public var prePolishTargetText: String?
     public var prePolishSourceText: String?
+    public var reviewStateOverride: CueReviewState?
+    public var mergeOrigin: CueMergeOrigin?
+    public var verticalOffsetAt1080p: Double?
+    public var originCueIds: [UUID]?
+    /// Stable source-time keys of the inputs of a split/merge. Persist them with the
+    /// cue so that importing the same SRT (new UUIDs) cannot erase receipt ancestry.
+    var originContentSpans: [String]?
+    public var splitPartIndex: Int?
+    public var splitPartOffsetsAt1080p: [Int: Double]?
 
     public init(
         id: UUID = UUID(),
@@ -72,7 +132,14 @@ public struct SubtitleCue: Codable, Hashable, Sendable, Identifiable {
         isLocked: Bool = false,
         polishNote: String? = nil,
         prePolishTargetText: String? = nil,
-        prePolishSourceText: String? = nil
+        prePolishSourceText: String? = nil,
+        reviewStateOverride: CueReviewState? = nil,
+        mergeOrigin: CueMergeOrigin? = nil,
+        verticalOffsetAt1080p: Double? = nil,
+        originCueIds: [UUID]? = nil,
+        originContentSpans: [String]? = nil,
+        splitPartIndex: Int? = nil,
+        splitPartOffsetsAt1080p: [Int: Double]? = nil
     ) {
         self.id = id
         self.index = index
@@ -89,12 +156,21 @@ public struct SubtitleCue: Codable, Hashable, Sendable, Identifiable {
         self.polishNote = polishNote
         self.prePolishTargetText = prePolishTargetText
         self.prePolishSourceText = prePolishSourceText
+        self.reviewStateOverride = reviewStateOverride
+        self.mergeOrigin = mergeOrigin
+        self.verticalOffsetAt1080p = verticalOffsetAt1080p
+        self.originCueIds = originCueIds
+        self.originContentSpans = originContentSpans
+        self.splitPartIndex = splitPartIndex
+        self.splitPartOffsetsAt1080p = splitPartOffsetsAt1080p
     }
 
     enum CodingKeys: String, CodingKey {
         case id, index, startMs, endMs, sourceText, targetText, words, altTranslations, flags
-        case lastEngineUsed, chunkHash, isLocked
+        case lastEngineUsed, chunkHash, batchProofreadStamp, isLocked
         case polishNote, prePolishTargetText, prePolishSourceText
+        case reviewStateOverride, mergeOrigin, verticalOffsetAt1080p
+        case originCueIds, originContentSpans, splitPartIndex, splitPartOffsetsAt1080p
     }
 
     public init(from decoder: Decoder) throws {
@@ -111,15 +187,104 @@ public struct SubtitleCue: Codable, Hashable, Sendable, Identifiable {
         flags = (try? c.decodeIfPresent(Set<CueFlag>.self, forKey: .flags)) ?? []
         lastEngineUsed = try? c.decodeIfPresent(String.self, forKey: .lastEngineUsed)
         chunkHash = try? c.decodeIfPresent(String.self, forKey: .chunkHash)
+        batchProofreadStamp = try? c.decodeIfPresent(String.self, forKey: .batchProofreadStamp)
         isLocked = (try? c.decodeIfPresent(Bool.self, forKey: .isLocked)) ?? false
         polishNote = try? c.decodeIfPresent(String.self, forKey: .polishNote)
         prePolishTargetText = try? c.decodeIfPresent(String.self, forKey: .prePolishTargetText)
         prePolishSourceText = try? c.decodeIfPresent(String.self, forKey: .prePolishSourceText)
+        reviewStateOverride = try? c.decodeIfPresent(CueReviewState.self, forKey: .reviewStateOverride)
+        mergeOrigin = try? c.decodeIfPresent(CueMergeOrigin.self, forKey: .mergeOrigin)
+        verticalOffsetAt1080p = try? c.decodeIfPresent(Double.self, forKey: .verticalOffsetAt1080p)
+        originCueIds = try? c.decodeIfPresent([UUID].self, forKey: .originCueIds)
+        originContentSpans = try c.decodeIfPresent([String].self, forKey: .originContentSpans)
+        splitPartIndex = try? c.decodeIfPresent(Int.self, forKey: .splitPartIndex)
+        splitPartOffsetsAt1080p = try? c.decodeIfPresent([Int: Double].self, forKey: .splitPartOffsetsAt1080p)
     }
 
+    /// All cue IDs linked to this cue (its own ID plus any pre-split/pre-merge ancestor IDs) for pending-receipt lineage protection.
+    public var lineageCueIds: [UUID] {
+        guard let originCueIds, !originCueIds.isEmpty else { return [id] }
+        var seen: Set<UUID> = [id]
+        var out: [UUID] = [id]
+        for pid in originCueIds where seen.insert(pid).inserted {
+            out.append(pid)
+        }
+        return out
+    }
+
+    /// Combines the full lineage IDs of multiple cues (deduplicated, preserving order) across merge/split/undo operations (`F27` / `F33`).
+    public static func combinedLineageIds(_ cues: [SubtitleCue]) -> [UUID] {
+        var seen: Set<UUID> = []
+        var out: [UUID] = []
+        for cue in cues {
+            for pid in cue.lineageCueIds where seen.insert(pid).inserted {
+                out.append(pid)
+            }
+        }
+        return out
+    }
+
+    /// Stable `(startMs, endMs, normalizedSourceText)` fingerprint used for same-project pending-receipt continuity
+    /// when a byte-identical SRT is re-imported with freshly generated cue UUIDs (`F28` / `F32`), while never colliding
+    /// with identical text spoken at a different timestamp.
+    public var contentSpanKey: String {
+        let normalized = sourceText
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+        let digest = SHA256.hash(data: Data(normalized.utf8))
+            .prefix(8)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "\(startMs)-\(endMs)-\(digest)"
+    }
+
+    /// Check both directions: a child must see a hold on its parent, and the
+    /// original file imported later must see holds opened on derived rows.
+    public var receiptSpanKeys: [String] {
+        let current = contentSpanKey
+        guard let originContentSpans, !originContentSpans.isEmpty else { return [current] }
+        return [current] + originContentSpans.filter { $0 != current }
+    }
+
+    /// Shared parent-edit invalidation rule (`F36`): clears per-split-child vertical offsets whenever
+    /// parent text or timing changed, so inline editor and inspector behave identically.
+    public mutating func clearSplitOffsetsIfChanged(from previous: SubtitleCue) {
+        if targetText != previous.targetText
+            || sourceText != previous.sourceText
+            || startMs != previous.startMs
+            || endMs != previous.endMs {
+            splitPartOffsetsAt1080p = nil
+        }
+    }
+
+    public var effectiveReviewState: CueReviewState {
+        if targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .untranslated
+        }
+        if let override = reviewStateOverride {
+            return override == .untranslated ? .draftTranslated : override
+        }
+        if let note = polishNote, !note.isEmpty {
+            return .aiPolished
+        }
+        return .draftTranslated
+    }
+
+    /// True ONLY when this cue currently holds a valid AI editorial polish state (never true for human-finalized, untranslated, or dirty merged cues).
     public var isPolished: Bool {
-        guard let note = polishNote else { return false }
-        return !note.isEmpty
+        effectiveReviewState == .aiPolished
+    }
+
+    /// True when this cue has been locked or finalized by human review and must never be automatically cleared, overwritten, or re-billed.
+    public var isProtectedFromAutomatedOverwrite: Bool {
+        isLocked || reviewStateOverride == .humanConfirmed || effectiveReviewState == .humanConfirmed
+    }
+
+    /// True when local delta re-polish should include this cue (newly untranslated OR merged/modified awaiting review).
+    public var needsTargetedAIReview: Bool {
+        guard !isProtectedFromAutomatedOverwrite else { return false }
+        let state = effectiveReviewState
+        return state == .untranslated || state == .needsPolishReview
     }
 
     public var durationMs: Int { max(0, endMs - startMs) }
@@ -1236,6 +1401,16 @@ public struct CostEstimate: Codable, Hashable, Sendable {
     public var estimatedOutputTokens: Int
     public var estimatedCostUSD: Double
     public var savedByCacheUSD: Double
+    public var targetCueIds: [UUID]
+    public var approvedProjectId: UUID?
+    public var approvedCueRevision: Double?
+    public var approvedSourceCueIds: [UUID]?
+    public var approvedChunkSize: Int?
+    public var quotedPaidCueIds: [UUID]
+    public var quotedCachedCueIds: [UUID]
+    /// Digest of the exact ordered request inputs, independent of ephemeral preview IDs.
+    public var requestFingerprint: String?
+    public var storedGlossaryFingerprint: String?
 
     public init(
         provider: TranslationProvider,
@@ -1248,7 +1423,15 @@ public struct CostEstimate: Codable, Hashable, Sendable {
         estimatedInputTokens: Int,
         estimatedOutputTokens: Int,
         estimatedCostUSD: Double,
-        savedByCacheUSD: Double
+        savedByCacheUSD: Double,
+        targetCueIds: [UUID] = [],
+        approvedProjectId: UUID? = nil,
+        approvedCueRevision: Double? = nil,
+        approvedSourceCueIds: [UUID]? = nil,
+        approvedChunkSize: Int? = nil,
+        quotedPaidCueIds: [UUID] = [],
+        quotedCachedCueIds: [UUID] = [],
+        requestFingerprint: String? = nil
     ) {
         self.provider = provider
         self.modelId = modelId
@@ -1261,10 +1444,459 @@ public struct CostEstimate: Codable, Hashable, Sendable {
         self.estimatedOutputTokens = estimatedOutputTokens
         self.estimatedCostUSD = estimatedCostUSD
         self.savedByCacheUSD = savedByCacheUSD
+        self.targetCueIds = targetCueIds
+        self.approvedProjectId = approvedProjectId
+        self.approvedCueRevision = approvedCueRevision
+        self.approvedSourceCueIds = approvedSourceCueIds
+        self.approvedChunkSize = approvedChunkSize
+        self.quotedPaidCueIds = quotedPaidCueIds
+        self.quotedCachedCueIds = quotedCachedCueIds
+        self.requestFingerprint = requestFingerprint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider, modelId, totalCues, cachedCues, cuesToTranslate
+        case totalChunks, cachedChunks, estimatedInputTokens, estimatedOutputTokens
+        case estimatedCostUSD, savedByCacheUSD
+        case targetCueIds, approvedProjectId, approvedCueRevision, approvedSourceCueIds
+        case approvedChunkSize, quotedPaidCueIds, quotedCachedCueIds, requestFingerprint, storedGlossaryFingerprint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(TranslationProvider.self, forKey: .provider)
+        modelId = try c.decode(String.self, forKey: .modelId)
+        totalCues = try c.decode(Int.self, forKey: .totalCues)
+        cachedCues = try c.decode(Int.self, forKey: .cachedCues)
+        cuesToTranslate = try c.decode(Int.self, forKey: .cuesToTranslate)
+        totalChunks = try c.decode(Int.self, forKey: .totalChunks)
+        cachedChunks = try c.decode(Int.self, forKey: .cachedChunks)
+        estimatedInputTokens = try c.decode(Int.self, forKey: .estimatedInputTokens)
+        estimatedOutputTokens = try c.decode(Int.self, forKey: .estimatedOutputTokens)
+        estimatedCostUSD = try c.decode(Double.self, forKey: .estimatedCostUSD)
+        savedByCacheUSD = try c.decode(Double.self, forKey: .savedByCacheUSD)
+        targetCueIds = (try? c.decodeIfPresent([UUID].self, forKey: .targetCueIds)) ?? []
+        approvedProjectId = try? c.decodeIfPresent(UUID.self, forKey: .approvedProjectId)
+        approvedCueRevision = try? c.decodeIfPresent(Double.self, forKey: .approvedCueRevision)
+        approvedSourceCueIds = try? c.decodeIfPresent([UUID].self, forKey: .approvedSourceCueIds)
+        approvedChunkSize = try? c.decodeIfPresent(Int.self, forKey: .approvedChunkSize)
+        quotedPaidCueIds = (try? c.decodeIfPresent([UUID].self, forKey: .quotedPaidCueIds)) ?? []
+        quotedCachedCueIds = (try? c.decodeIfPresent([UUID].self, forKey: .quotedCachedCueIds)) ?? []
+        requestFingerprint = try c.decodeIfPresent(String.self, forKey: .requestFingerprint)
+        storedGlossaryFingerprint = try c.decodeIfPresent(String.self, forKey: .storedGlossaryFingerprint)
+    }
+
+    public func withApprovalContext(
+        projectId: UUID,
+        cueRevision: Double?,
+        sourceCueIds: [UUID]? = nil,
+        chunkSize: Int? = nil,
+        storedGlossaryFingerprint: String? = nil
+    ) -> CostEstimate {
+        var copy = self
+        copy.approvedProjectId = projectId
+        copy.approvedCueRevision = cueRevision
+        copy.approvedSourceCueIds = sourceCueIds
+        copy.storedGlossaryFingerprint = storedGlossaryFingerprint ?? self.storedGlossaryFingerprint
+        if let chunkSize {
+            copy.approvedChunkSize = chunkSize
+        }
+        return copy
+    }
+
+    public func updatingCueRevision(_ cueRevision: Double?) -> CostEstimate {
+        var copy = self
+        copy.approvedCueRevision = cueRevision
+        return copy
     }
 }
 
 // MARK: - Project, Queue, Usage Ledger & Logs
+
+public enum GapRescueCoverageState: String, Codable, Hashable, Sendable {
+    case responseReceived = "response_received"
+    case emptyOrFiltered = "empty_or_filtered"
+    case partialUncovered = "partial_uncovered"
+    case appliedCovered = "applied_covered"
+    case contentVerified = "content_verified"
+
+    public var isAppliedWithSpeech: Bool {
+        switch self {
+        case .partialUncovered, .appliedCovered, .contentVerified:
+            return true
+        case .responseReceived, .emptyOrFiltered:
+            return false
+        }
+    }
+
+    public var isFullyCovered: Bool {
+        self == .appliedCovered || self == .contentVerified
+    }
+
+    public var badgeLabel: String {
+        switch self {
+        case .responseReceived: return "已返回待贴"
+        case .emptyOrFiltered: return "未落盘对白"
+        case .partialUncovered: return "部分覆盖·有漏段"
+        case .appliedCovered: return "已贴回待核"
+        case .contentVerified: return "内容已核"
+        }
+    }
+}
+
+public enum ResidualSubWindowKind: String, Codable, Hashable, Sendable {
+    case uncoveredVoicedIsland = "uncovered_voiced_island"
+    case crossShotRunOn = "cross_shot_run_on"
+    case singleShotSubWindow = "single_shot_sub_window"
+
+    public var label: String {
+        switch self {
+        case .uncoveredVoicedIsland: return "人声空洞待补"
+        case .crossShotRunOn: return "跨镜头串句待拆"
+        case .singleShotSubWindow: return "独立语段子窗"
+        }
+    }
+}
+
+public struct ResidualSubWindowProposal: Identifiable, Codable, Hashable, Sendable {
+    public var id: String { "\(parentStartMs)-\(parentEndMs):\(startMs)-\(endMs)" }
+    public var parentStartMs: Int
+    public var parentEndMs: Int
+    public var startMs: Int
+    public var endMs: Int
+    public var recognitionPreRollMs: Int
+    public var voicedDurationMs: Int
+    public var kind: ResidualSubWindowKind
+    public var suggestedLanguage: String
+    public var diagnosticNote: String
+
+    public var recognitionStartMs: Int { max(0, startMs - max(0, recognitionPreRollMs)) }
+
+    public init(
+        parentStartMs: Int,
+        parentEndMs: Int,
+        startMs: Int,
+        endMs: Int,
+        recognitionPreRollMs: Int = 0,
+        voicedDurationMs: Int,
+        kind: ResidualSubWindowKind,
+        suggestedLanguage: String = "auto",
+        diagnosticNote: String
+    ) {
+        self.parentStartMs = max(0, parentStartMs)
+        self.parentEndMs = max(self.parentStartMs + 200, parentEndMs)
+        self.startMs = max(0, startMs)
+        self.endMs = max(self.startMs + 200, endMs)
+        self.recognitionPreRollMs = max(0, min(self.startMs, recognitionPreRollMs))
+        self.voicedDurationMs = max(0, voicedDurationMs)
+        self.kind = kind
+        self.suggestedLanguage = suggestedLanguage
+        self.diagnosticNote = diagnosticNote
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case parentStartMs, parentEndMs, startMs, endMs, recognitionPreRollMs, voicedDurationMs, kind, suggestedLanguage, diagnosticNote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let pStart = max(0, (try? c.decode(Int.self, forKey: .parentStartMs)) ?? 0)
+        parentStartMs = pStart
+        parentEndMs = max(pStart + 200, (try? c.decode(Int.self, forKey: .parentEndMs)) ?? (pStart + 1000))
+        let s = max(0, (try? c.decode(Int.self, forKey: .startMs)) ?? pStart)
+        startMs = s
+        endMs = max(s + 200, (try? c.decode(Int.self, forKey: .endMs)) ?? (s + 1000))
+        recognitionPreRollMs = max(0, min(s, (try? c.decodeIfPresent(Int.self, forKey: .recognitionPreRollMs)) ?? 0))
+        voicedDurationMs = max(0, (try? c.decode(Int.self, forKey: .voicedDurationMs)) ?? 0)
+        kind = (try? c.decode(ResidualSubWindowKind.self, forKey: .kind)) ?? .singleShotSubWindow
+        suggestedLanguage = (try? c.decode(String.self, forKey: .suggestedLanguage)) ?? "auto"
+        diagnosticNote = (try? c.decode(String.self, forKey: .diagnosticNote)) ?? ""
+    }
+}
+
+public struct CompletedGapRescueRecord: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var engineRawValue: String
+    public var modelId: String
+    public var language: String
+    public var startMs: Int
+    public var endMs: Int
+    public var insertedCount: Int
+    public var coverageState: GapRescueCoverageState
+    public var voicedCoverageRatio: Double
+    public var residualSubWindows: [ResidualSubWindowProposal]
+    public var producedCueIds: [UUID]
+    public var completedAt: Date
+
+    public init(
+        id: UUID = UUID(),
+        engineRawValue: String,
+        modelId: String,
+        language: String,
+        startMs: Int,
+        endMs: Int,
+        insertedCount: Int,
+        coverageState: GapRescueCoverageState? = nil,
+        voicedCoverageRatio: Double = 1.0,
+        residualSubWindows: [ResidualSubWindowProposal] = [],
+        producedCueIds: [UUID] = [],
+        completedAt: Date = Date()
+    ) {
+        self.id = id
+        self.engineRawValue = engineRawValue
+        self.modelId = modelId
+        self.language = language
+        self.startMs = startMs
+        self.endMs = endMs
+        self.insertedCount = insertedCount
+        self.coverageState = coverageState ?? (insertedCount > 0 ? .appliedCovered : .emptyOrFiltered)
+        self.voicedCoverageRatio = voicedCoverageRatio
+        self.residualSubWindows = residualSubWindows
+        self.producedCueIds = producedCueIds
+        self.completedAt = completedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, engineRawValue, modelId, language, startMs, endMs, insertedCount
+        case coverageState, voicedCoverageRatio, residualSubWindows, producedCueIds, completedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        engineRawValue = (try? c.decode(String.self, forKey: .engineRawValue)) ?? ""
+        modelId = (try? c.decode(String.self, forKey: .modelId)) ?? ""
+        language = (try? c.decode(String.self, forKey: .language)) ?? "auto"
+        startMs = (try? c.decode(Int.self, forKey: .startMs)) ?? 0
+        endMs = (try? c.decode(Int.self, forKey: .endMs)) ?? 0
+        let ins = (try? c.decode(Int.self, forKey: .insertedCount)) ?? 0
+        insertedCount = ins
+        coverageState = (try? c.decodeIfPresent(GapRescueCoverageState.self, forKey: .coverageState))
+            ?? (ins > 0 ? .appliedCovered : .emptyOrFiltered)
+        voicedCoverageRatio = (try? c.decodeIfPresent(Double.self, forKey: .voicedCoverageRatio)) ?? (ins > 0 ? 1.0 : 0.0)
+        residualSubWindows = (try? c.decodeIfPresent([ResidualSubWindowProposal].self, forKey: .residualSubWindows)) ?? []
+        producedCueIds = (try? c.decodeIfPresent([UUID].self, forKey: .producedCueIds)) ?? []
+        completedAt = (try? c.decode(Date.self, forKey: .completedAt)) ?? Date()
+    }
+
+    public func matchesRequest(engineRawValue: String, modelId: String, language: String, startMs: Int, endMs: Int) -> Bool {
+        self.engineRawValue == engineRawValue
+            && self.modelId == modelId
+            && self.language.lowercased() == language.lowercased()
+            && self.startMs == startMs
+            && self.endMs == endMs
+    }
+}
+
+public struct CueUndoReplacementGroup: Codable, Hashable, Sendable {
+    public var producedCueIds: [UUID]
+    public var expectedProducedTexts: [String]
+    public var expectedProducedCues: [SubtitleCue]?
+    public var restoredCues: [SubtitleCue]
+    public var timingOnly: Bool
+
+    public init(
+        producedCueIds: [UUID],
+        expectedProducedTexts: [String],
+        expectedProducedCues: [SubtitleCue]? = nil,
+        restoredCues: [SubtitleCue],
+        timingOnly: Bool = false
+    ) {
+        self.producedCueIds = producedCueIds
+        self.expectedProducedTexts = expectedProducedTexts
+        self.expectedProducedCues = expectedProducedCues
+        self.restoredCues = restoredCues
+        self.timingOnly = timingOnly
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case producedCueIds, expectedProducedTexts, expectedProducedCues, restoredCues, timingOnly
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        producedCueIds = try c.decode([UUID].self, forKey: .producedCueIds)
+        expectedProducedTexts = try c.decode([String].self, forKey: .expectedProducedTexts)
+        expectedProducedCues = try? c.decodeIfPresent([SubtitleCue].self, forKey: .expectedProducedCues)
+        restoredCues = try c.decode([SubtitleCue].self, forKey: .restoredCues)
+        timingOnly = (try? c.decodeIfPresent(Bool.self, forKey: .timingOnly)) ?? false
+    }
+
+    public func matchesUnmodifiedProducedCue(_ current: SubtitleCue, at position: Int = 0) -> Bool {
+        if let snaps = expectedProducedCues, position < snaps.count {
+            let exp = snaps[position]
+            let placementMatches = current.verticalOffsetAt1080p == exp.verticalOffsetAt1080p
+            return current.id == exp.id
+                && current.sourceText == exp.sourceText
+                && current.targetText == exp.targetText
+                && current.startMs == exp.startMs
+                && current.endMs == exp.endMs
+                && current.effectiveReviewState == exp.effectiveReviewState
+                && current.isLocked == exp.isLocked
+                && (timingOnly || placementMatches)
+        }
+        if current.effectiveReviewState == .humanConfirmed || current.isLocked {
+            return false
+        }
+        if position < expectedProducedTexts.count {
+            return "\(current.sourceText)\n\(current.targetText)" == expectedProducedTexts[position]
+        }
+        return true
+    }
+
+    /// Applies field-scoped undo onto `current` when safe, returning restored cue(s), or `nil` if a post-op
+    /// conflicting manual edit (lock, confirmation, text/time change, or structural placement override) protects `current`.
+    public func safeRestoredCues(for current: SubtitleCue) -> [SubtitleCue]? {
+        guard matchesUnmodifiedProducedCue(current, at: 0) else { return nil }
+        if timingOnly, restoredCues.count == 1, let base = restoredCues.first, base.id == current.id {
+            // Timing-only undo (e.g. extending short cues): restore ONLY startMs/endMs while preserving
+            // orthogonal subsequent edits such as manual vertical placement (`P0-A`).
+            var merged = current
+            merged.startMs = base.startMs
+            merged.endMs = base.endMs
+            return [merged]
+        }
+        return restoredCues
+    }
+}
+
+public struct ResumableTaskCheckpoint: Codable, Hashable, Sendable {
+    public var kind: String // "translate" | "editorial"
+    public var remainingCueIds: [UUID]
+    public var provider: TranslationProvider
+    public var modelId: String
+    public var glossaryPackId: String
+    public var alternateOnly: Bool
+    public var forceBypassCache: Bool
+    public var editorialStyle: EditorialPolishStyle?
+    public var fixObviousASRTypos: Bool
+    public var onlyExisting: Bool
+    public var allowSourceResplit: Bool
+    public var isDeltaReviewScope: Bool
+    public var updatedAt: Date
+
+    public init(
+        kind: String,
+        remainingCueIds: [UUID],
+        provider: TranslationProvider,
+        modelId: String,
+        glossaryPackId: String,
+        alternateOnly: Bool = false,
+        forceBypassCache: Bool = false,
+        editorialStyle: EditorialPolishStyle? = nil,
+        fixObviousASRTypos: Bool = true,
+        onlyExisting: Bool = false,
+        allowSourceResplit: Bool = true,
+        isDeltaReviewScope: Bool = false,
+        updatedAt: Date = Date()
+    ) {
+        self.kind = kind
+        self.remainingCueIds = remainingCueIds
+        self.provider = provider
+        self.modelId = modelId
+        self.glossaryPackId = glossaryPackId
+        self.alternateOnly = alternateOnly
+        self.forceBypassCache = forceBypassCache
+        self.editorialStyle = editorialStyle
+        self.fixObviousASRTypos = fixObviousASRTypos
+        self.onlyExisting = onlyExisting
+        self.allowSourceResplit = allowSourceResplit
+        self.isDeltaReviewScope = isDeltaReviewScope
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case kind, remainingCueIds, provider, modelId, glossaryPackId
+        case alternateOnly, forceBypassCache, editorialStyle, fixObviousASRTypos
+        case onlyExisting, allowSourceResplit, isDeltaReviewScope, updatedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = (try? c.decode(String.self, forKey: .kind)) ?? "translate"
+        remainingCueIds = (try? c.decode([UUID].self, forKey: .remainingCueIds)) ?? []
+        provider = (try? c.decode(TranslationProvider.self, forKey: .provider)) ?? .openAI
+        modelId = (try? c.decode(String.self, forKey: .modelId)) ?? "gpt-5.4-mini"
+        glossaryPackId = (try? c.decode(String.self, forKey: .glossaryPackId)) ?? GlossaryPack.allPacksId
+        alternateOnly = (try? c.decodeIfPresent(Bool.self, forKey: .alternateOnly)) ?? false
+        forceBypassCache = (try? c.decodeIfPresent(Bool.self, forKey: .forceBypassCache)) ?? false
+        editorialStyle = try? c.decodeIfPresent(EditorialPolishStyle.self, forKey: .editorialStyle)
+        fixObviousASRTypos = (try? c.decodeIfPresent(Bool.self, forKey: .fixObviousASRTypos)) ?? true
+        onlyExisting = (try? c.decodeIfPresent(Bool.self, forKey: .onlyExisting)) ?? false
+        allowSourceResplit = (try? c.decodeIfPresent(Bool.self, forKey: .allowSourceResplit)) ?? true
+        isDeltaReviewScope = (try? c.decodeIfPresent(Bool.self, forKey: .isDeltaReviewScope)) ?? false
+        updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
+    }
+}
+
+public struct PendingBudgetReceipt: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var projectId: UUID?
+    public var provider: String
+    public var modelId: String
+    public var scopeKey: String
+    public var reservedUSD: Double
+    public var status: String
+    public var detail: String
+    public var createdAt: Date
+
+    public init(
+        id: UUID,
+        projectId: UUID?,
+        provider: String,
+        modelId: String,
+        scopeKey: String,
+        reservedUSD: Double,
+        status: String,
+        detail: String,
+        createdAt: Date
+    ) {
+        self.id = id
+        self.projectId = projectId
+        self.provider = provider
+        self.modelId = modelId
+        self.scopeKey = scopeKey
+        self.reservedUSD = reservedUSD
+        self.status = status
+        self.detail = detail
+        self.createdAt = createdAt
+    }
+}
+
+public struct CueBatchUndoSnapshot: Codable, Hashable, Sendable, Identifiable {
+    public var id: UUID
+    public var label: String
+    public var createdAt: Date
+    public var replacementGroups: [CueUndoReplacementGroup]
+    public var previousCues: [SubtitleCue]
+
+    public init(
+        id: UUID = UUID(),
+        label: String,
+        createdAt: Date = Date(),
+        replacementGroups: [CueUndoReplacementGroup] = [],
+        previousCues: [SubtitleCue] = []
+    ) {
+        self.id = id
+        self.label = label
+        self.createdAt = createdAt
+        self.replacementGroups = replacementGroups
+        self.previousCues = previousCues
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, createdAt, replacementGroups, previousCues
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        label = (try? c.decode(String.self, forKey: .label)) ?? "批量操作"
+        createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
+        replacementGroups = (try? c.decodeIfPresent([CueUndoReplacementGroup].self, forKey: .replacementGroups)) ?? []
+        previousCues = (try? c.decodeIfPresent([SubtitleCue].self, forKey: .previousCues)) ?? []
+    }
+}
 
 public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
     public var id: UUID
@@ -1289,6 +1921,9 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
     public var videoSummary: String
     public var batchGroupId: UUID?
     public var batchGroupName: String?
+    public var completedGapRescues: [CompletedGapRescueRecord]
+    public var batchUndoHistory: [CueBatchUndoSnapshot]
+    public var pendingResumeCheckpoint: ResumableTaskCheckpoint?
     public var createdAt: Date
     public var updatedAt: Date
 
@@ -1315,6 +1950,9 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         videoSummary: String = "",
         batchGroupId: UUID? = nil,
         batchGroupName: String? = nil,
+        completedGapRescues: [CompletedGapRescueRecord] = [],
+        batchUndoHistory: [CueBatchUndoSnapshot] = [],
+        pendingResumeCheckpoint: ResumableTaskCheckpoint? = nil,
         createdAt: Date = Date(),
         updatedAt: Date = Date()
     ) {
@@ -1340,6 +1978,9 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         self.videoSummary = videoSummary
         self.batchGroupId = batchGroupId
         self.batchGroupName = batchGroupName
+        self.completedGapRescues = completedGapRescues
+        self.batchUndoHistory = batchUndoHistory
+        self.pendingResumeCheckpoint = pendingResumeCheckpoint
         self.createdAt = createdAt
         self.updatedAt = updatedAt
     }
@@ -1348,7 +1989,9 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         case id, title, sourceKind, sourceURL, videoPath, sourceSubtitlePath
         case sourceLanguage, targetLanguage, width, height, fps, durationSeconds
         case stylePresetId, customStyle, activeProvider, activeModelId
-        case selectedGlossaryPackId, workflowMode, plan, videoSummary, batchGroupId, batchGroupName, createdAt, updatedAt
+        case selectedGlossaryPackId, workflowMode, plan, videoSummary, batchGroupId, batchGroupName
+        case completedGapRescues, batchUndoHistory, pendingResumeCheckpoint
+        case createdAt, updatedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -1375,6 +2018,9 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
         videoSummary = (try? c.decodeIfPresent(String.self, forKey: .videoSummary)) ?? ""
         batchGroupId = try? c.decodeIfPresent(UUID.self, forKey: .batchGroupId)
         batchGroupName = try? c.decodeIfPresent(String.self, forKey: .batchGroupName)
+        completedGapRescues = (try? c.decodeIfPresent([CompletedGapRescueRecord].self, forKey: .completedGapRescues)) ?? []
+        batchUndoHistory = (try? c.decodeIfPresent([CueBatchUndoSnapshot].self, forKey: .batchUndoHistory)) ?? []
+        pendingResumeCheckpoint = try? c.decodeIfPresent(ResumableTaskCheckpoint.self, forKey: .pendingResumeCheckpoint)
         createdAt = (try? c.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date()
         updatedAt = (try? c.decodeIfPresent(Date.self, forKey: .updatedAt)) ?? Date()
     }
@@ -1685,12 +2331,21 @@ public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseItera
 
 public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIterable, Identifiable {
     case translateAndPolish = "translate_and_polish"
+    case pendingDeltaReview = "pending_delta_review"
     case fastTranslate = "fast_translate"
     case polishExisting = "polish_existing"
 
     public func eligibleIndices(_ requested: [Int], in cues: [SubtitleCue]) -> [Int] {
         SubtitleBatch.checkedIndices(requested, cues: cues).filter { index in
-            self != .polishExisting || !cues[index].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            guard !cues[index].isProtectedFromAutomatedOverwrite else { return false }
+            switch self {
+            case .translateAndPolish, .fastTranslate:
+                return true
+            case .pendingDeltaReview:
+                return cues[index].needsTargetedAIReview
+            case .polishExisting:
+                return !cues[index].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
         }
     }
 
@@ -1699,6 +2354,7 @@ public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIter
     public var title: String {
         switch self {
         case .translateAndPolish: return "边译边审"
+        case .pendingDeltaReview: return "局部补译复审"
         case .fastTranslate: return "快速直译"
         case .polishExisting: return "仅审校已译"
         }
@@ -1707,6 +2363,7 @@ public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIter
     public var badge: String? {
         switch self {
         case .translateAndPolish: return "一步推荐"
+        case .pendingDeltaReview: return "仅异常项"
         case .fastTranslate: return "极速省钱"
         case .polishExisting: return "精修原译"
         }
@@ -1716,6 +2373,8 @@ public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIter
         switch self {
         case .translateAndPolish:
             return "一次请求同时翻译和顺排。修复异常回复时可能另有费用。"
+        case .pendingDeltaReview:
+            return "仅提交新增未译句与合并/修改后的待复审句，原已审与人工确认项不重复扣费。"
         case .fastTranslate:
             return "用主力快模型低成本出初稿，适合长片快速过一遍。"
         case .polishExisting:

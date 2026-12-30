@@ -62,7 +62,7 @@ public enum ForcedAligner {
             AVLinearPCMIsNonInterleaved: false,
         ]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-        output.alwaysCopiesSampleData = false
+        output.alwaysCopiesSampleData = true
         reader.add(output)
         guard reader.startReading() else { return ([], effMs) }
 
@@ -72,26 +72,32 @@ public enum ForcedAligner {
 
         var sumSq: Double = 0
         var countInBin = 0
+        var scratchInt16: [Int16] = []
 
         while let sb = output.copyNextSampleBuffer() {
             if Task.isCancelled { reader.cancelReading(); return ([], 0) }
             guard let block = CMSampleBufferGetDataBuffer(sb) else { continue }
-            var length = 0
-            var ptr: UnsafeMutablePointer<Int8>?
-            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
-                  let ptr, length >= 2 else { continue }
-            let sampleCount = length / 2
-            ptr.withMemoryRebound(to: Int16.self, capacity: sampleCount) { samples in
-                for i in 0..<sampleCount {
-                    let norm = Double(samples[i]) / 32768.0
-                    sumSq += norm * norm
-                    countInBin += 1
-                    if countInBin >= samplesPerBin {
-                        let rms = Float(sqrt(sumSq / Double(countInBin)))
-                        bins.append(rms)
-                        sumSq = 0
-                        countInBin = 0
-                    }
+            let totalBytes = CMBlockBufferGetDataLength(block)
+            let validBytes = totalBytes - (totalBytes % 2)
+            guard validBytes >= 2 else { continue }
+            let sampleCount = validBytes / 2
+            if scratchInt16.count < sampleCount {
+                scratchInt16 = [Int16](repeating: 0, count: max(sampleCount, 8_192))
+            }
+            let copyStatus = scratchInt16.withUnsafeMutableBytes { rawBuf -> OSStatus in
+                guard let dst = rawBuf.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: validBytes, destination: dst)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { continue }
+            for i in 0..<sampleCount {
+                let norm = Double(scratchInt16[i]) / 32768.0
+                sumSq += norm * norm
+                countInBin += 1
+                if countInBin >= samplesPerBin {
+                    let rms = Float(sqrt(sumSq / Double(countInBin)))
+                    bins.append(rms)
+                    sumSq = 0
+                    countInBin = 0
                 }
             }
         }

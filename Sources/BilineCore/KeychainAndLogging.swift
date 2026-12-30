@@ -74,7 +74,14 @@ public enum PacificTime {
         let hours = clamped / 3_600_000
         let mins = (clamped % 3_600_000) / 60_000
         let secs = (clamped % 60_000) / 1000
-        let centis = (clamped % 1000) / 10
+        let millis = clamped % 1000
+        if millis % 10 != 0 {
+            if hours > 0 {
+                return String(format: "%02d:%02d:%02d.%03d", hours, mins, secs, millis)
+            }
+            return String(format: "%02d:%02d.%03d", mins, secs, millis)
+        }
+        let centis = millis / 10
         if hours > 0 {
             return String(format: "%02d:%02d:%02d.%02d", hours, mins, secs, centis)
         }

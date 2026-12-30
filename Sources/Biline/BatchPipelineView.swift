@@ -11,6 +11,7 @@ struct BatchPipelineView: View {
 
     @State private var isDropTargeted = false
     @State private var showConfirmSheet = false
+    @State private var displayedApproval: BatchPipelineStore.BatchApproval?
     @State private var showCustomAspectPresets = false
     @State private var showClearQueuePopover = false
     @State private var lastAnchorItemId: UUID? = nil
@@ -44,7 +45,7 @@ struct BatchPipelineView: View {
         .background(BilineTheme.canvasBg)
         .onAppear { syncDefaultRecipeFromSettings() }
         .sheet(isPresented: $showConfirmSheet) {
-            batchConfirmSheet
+            if let displayedApproval { batchConfirmSheet(displayedApproval) }
         }
     }
 
@@ -212,6 +213,7 @@ struct BatchPipelineView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
+                    BatchDeliveryRecoveryView(batch: batch)
                     if batch.items.isEmpty {
                         emptyDropZone
                     } else {
@@ -678,15 +680,13 @@ struct BatchPipelineView: View {
                 if s.itemCount > 0 {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("合计预估")
+                            Text("按时长粗估")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(BilineTheme.textSecondary)
                             Spacer()
-                            Text(s.totalEstimatedCostUSD > 0.00001
-                                 ? String(format: "~$%.3f · %@", s.totalEstimatedCostUSD, s.formattedETA)
-                                 : "免费 $0 · \(s.formattedETA)")
+                            Text("\(BatchCostSummary.formattedEstimate(s.totalEstimatedCostUSD)) · \(s.formattedETA)")
                                 .font(.system(size: 14, weight: .bold, design: .monospaced))
-                                .foregroundColor(s.totalEstimatedCostUSD > 0.00001 ? BilineTheme.warmGold : BilineTheme.green)
+                                .foregroundColor(s.totalEstimatedCostUSD > 0 ? BilineTheme.warmGold : BilineTheme.green)
                         }
                         Text(compactMiniBreakdown(s))
                             .font(.system(size: 11.5, design: .monospaced))
@@ -753,12 +753,12 @@ struct BatchPipelineView: View {
 
     private func compactMiniBreakdown(_ s: BatchCostSummary) -> String {
         var parts: [String] = []
-        parts.append(s.estimatedASRCostUSD > 0.00001 ? String(format: "转写 ~$%.3f", s.estimatedASRCostUSD) : "转写 $0")
-        if s.estimatedTranslationCostUSD > 0.00001 {
-            parts.append(String(format: "翻译 ~$%.3f", s.estimatedTranslationCostUSD))
+        parts.append("转写 \(BatchCostSummary.formattedEstimate(s.estimatedASRCostUSD))")
+        if s.estimatedTranslationCostUSD > 0 {
+            parts.append("翻译 \(BatchCostSummary.formattedEstimate(s.estimatedTranslationCostUSD))")
         }
-        if s.estimatedProofreadCostUSD > 0.00001 {
-            parts.append(String(format: "错字 ~$%.3f", s.estimatedProofreadCostUSD))
+        if s.estimatedProofreadCostUSD > 0 {
+            parts.append("轻校 \(BatchCostSummary.formattedEstimate(s.estimatedProofreadCostUSD))")
         }
         if batch.recipe.willBurnVideo {
             parts.append("烧录 $0")
@@ -1061,16 +1061,18 @@ struct BatchPipelineView: View {
 
     // MARK: - Itemized Receipt-Style Confirmation Sheet ("商场购物小票")
 
-    private var batchConfirmSheet: some View {
-        let s = summary
-        let breakdown = orientationBreakdown
+    private func batchConfirmSheet(_ approval: BatchPipelineStore.BatchApproval) -> some View {
+        let s = approval.summary
+        let rendering = approval.selection.values.filter { $0.deliveryId == nil }
+        let portrait = rendering.filter(\.portrait).count
+        let breakdown = (portrait: portrait, landscapeOrSquare: rendering.count - portrait)
         return VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 10) {
                 Image(systemName: "doc.text.magnifyingglass")
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(BilineTheme.warmGold)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("批量启动确认 · 逐项费用结算单")
+                    Text("批量启动确认 · 费用明细")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                     Text("共 \(s.itemCount) 条视频（总时长 \(PacificTime.formatTimecode(ms: Int(s.totalDurationSeconds * 1000)))）· 预计 \(s.formattedETA)")
@@ -1117,7 +1119,7 @@ struct BatchPipelineView: View {
                         }
                         Spacer(minLength: 8)
                         Text(line.isPaid
-                             ? String(format: "~$%.4f", line.estimatedCostUSD)
+                             ? BatchCostSummary.formattedEstimate(line.estimatedCostUSD)
                              : "$0.0000")
                             .font(.system(size: 14, weight: .bold, design: .monospaced))
                             .foregroundColor(line.isPaid ? BilineTheme.warmGold : BilineTheme.green)
@@ -1134,16 +1136,16 @@ struct BatchPipelineView: View {
                         Text("合计预估 API 花费")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("已命中本地缓存的片段自动免费复用（$0.00），不重复扣费")
+                        Text("已命中缓存的字幕免费复用。若需新增付费，会暂停并请你重新确认。")
                             .font(.system(size: 12))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
                     Spacer()
-                    Text(s.totalEstimatedCostUSD > 0.00001
-                         ? String(format: "~$%.4f", s.totalEstimatedCostUSD)
+                    Text(s.totalEstimatedCostUSD > 0
+                         ? BatchCostSummary.formattedEstimate(s.totalEstimatedCostUSD)
                          : "$0.0000（免费）")
                         .font(.system(size: 16.5, weight: .bold, design: .monospaced))
-                        .foregroundColor(s.totalEstimatedCostUSD > 0.00001 ? BilineTheme.warmGold : BilineTheme.green)
+                        .foregroundColor(s.totalEstimatedCostUSD > 0 ? BilineTheme.warmGold : BilineTheme.green)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
@@ -1155,29 +1157,37 @@ struct BatchPipelineView: View {
 
             // Execution & Output Policy Summary
             VStack(alignment: .leading, spacing: 7) {
-                receiptMetaRow(
-                    "语言与字幕",
-                    value: batch.recipe.targetLanguage.isTranslationEnabled
-                        ? (batch.recipe.mergeBilingualSubtitles
-                            ? "\(batch.recipe.sourceLanguage.label) → \(batch.recipe.effectiveTargetLanguageDisplayName) · 合并双语（\(batch.recipe.swapTrackOrder ? "原文在上 · 译文在下" : "译文在上 · 原文在下")）"
-                            : "\(batch.recipe.sourceLanguage.label) → \(batch.recipe.effectiveTargetLanguageDisplayName) · 仅译文单字幕")
-                        : "\(batch.recipe.sourceLanguage.label) · 不翻译（仅原语单字幕）"
-                )
-                receiptMetaRow("画幅与样式", value: batch.recipe.styleRoutingMode == .autoByAspectRatio
-                    ? "智能分幅（\(breakdown.portrait) 条竖屏 · \(breakdown.landscapeOrSquare) 条横/方屏）"
-                    : "全部强制统一套用同一套预设")
-                receiptMetaRow("字幕标点", value: batch.recipe.punctuationStyle.label)
-                receiptMetaRow("交付方式", value: batch.recipe.willExportFiles
-                    ? "\(batch.recipe.deliveryMode.label) · \(batch.recipe.outputDestination.label)"
-                    : batch.recipe.deliveryMode.label)
-                if batch.recipe.willBurnVideo {
+                if let note = approval.recoverySummary {
                     receiptMetaRow(
-                        "原片处理",
-                        value: batch.recipe.sourceVideoAction == .trashOriginalAndKeepName
-                            ? "烧录校验完整后移原片进废纸篓（成片沿用原名）"
-                            : "保留原视频（同目录成片加 _硬字幕）",
-                        accentColor: batch.recipe.sourceVideoAction == .trashOriginalAndKeepName ? BilineTheme.red : nil
+                        "已交付核对", value: note,
+                        accentColor: approval.selection.values.contains(where: { $0.moving }) ? BilineTheme.red : nil
                     )
+                }
+                if approval.selection.values.contains(where: { $0.deliveryId == nil }) {
+                    receiptMetaRow(
+                        "语言与字幕",
+                        value: approval.recipe.targetLanguage.isTranslationEnabled
+                            ? (approval.recipe.mergeBilingualSubtitles
+                                ? "\(approval.recipe.sourceLanguage.label) → \(approval.recipe.effectiveTargetLanguageDisplayName) · 合并双语（\(approval.recipe.swapTrackOrder ? "原文在上 · 译文在下" : "译文在上 · 原文在下")）"
+                                : "\(approval.recipe.sourceLanguage.label) → \(approval.recipe.effectiveTargetLanguageDisplayName) · 仅译文单字幕")
+                            : "\(approval.recipe.sourceLanguage.label) · 不翻译（仅原语单字幕）"
+                    )
+                    receiptMetaRow("画幅与样式", value: approval.recipe.styleRoutingMode == .autoByAspectRatio
+                        ? "智能分幅（\(breakdown.portrait) 条竖屏 · \(breakdown.landscapeOrSquare) 条横/方屏）"
+                        : "全部强制统一套用同一套预设")
+                    receiptMetaRow("字幕标点", value: approval.recipe.punctuationStyle.label)
+                    receiptMetaRow("交付方式", value: approval.recipe.willExportFiles
+                        ? "\(approval.recipe.deliveryMode.label) · \(approval.recipe.outputDestination.label)"
+                        : approval.recipe.deliveryMode.label)
+                    if approval.recipe.willBurnVideo {
+                        receiptMetaRow(
+                            "原片处理",
+                            value: approval.recipe.sourceVideoAction == .trashOriginalAndKeepName
+                                ? "烧录校验完整后移原片进废纸篓（成片沿用原名）"
+                                : "保留原视频（同目录成片加 _硬字幕）",
+                            accentColor: approval.recipe.sourceVideoAction == .trashOriginalAndKeepName ? BilineTheme.red : nil
+                        )
+                    }
                 }
             }
             .padding(13)
@@ -1186,7 +1196,9 @@ struct BatchPipelineView: View {
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
             HStack {
-                Text("单条出错自动跳过不影响其余视频；跑完可随时点「进工作台」二次精修。")
+                Text(approval.recoverySummary == nil
+                    ? "单条出错不影响其余视频，完成后可进工作台精修。"
+                    : "已有成品只核对记录及本次允许的清理操作，不会重新收费或烧录。")
                     .font(.system(size: 12))
                     .foregroundColor(BilineTheme.textMuted)
                 Spacer()
@@ -1195,7 +1207,7 @@ struct BatchPipelineView: View {
                     .controlSize(.large)
                 Button("确认开跑") {
                     showConfirmSheet = false
-                    state.startBatchPipelineRun(on: batch)
+                    state.startBatchPipelineRun(on: batch, approval: approval)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(BilineTheme.warmGoldDim)
@@ -1246,8 +1258,12 @@ struct BatchPipelineView: View {
     }
 
     private func triggerBatchStart() {
-        let s = summary
-        guard s.itemCount > 0 else { return }
+        guard !batch.isRunning else { return }
+        let approval = batch.batchApproval(settings: state.settings, stylePresets: state.stylePresets,
+                                           glossary: state.glossary, store: state.store,
+                                           translator: state.translationPipeline, editorial: state.editorialPipeline)
+        guard approval.summary.itemCount > 0 else { return }
+        displayedApproval = approval
         showConfirmSheet = true
     }
 

@@ -8,33 +8,42 @@ import NaturalLanguage
 
 public struct QCSummary: Sendable {
     public var totalCues: Int
+    public var widthOverflowCount: Int
+    public var charLengthOnlyCount: Int
     public var zhTooLongCount: Int
     public var srcTooLongCount: Int
     public var overlapCount: Int
     public var tooShortCount: Int
     public var highCPSCount: Int
     public var glossaryAffectedCount: Int
+    public var needsPolishReviewCount: Int
 
     public init(
         totalCues: Int = 0,
+        widthOverflowCount: Int = 0,
+        charLengthOnlyCount: Int = 0,
         zhTooLongCount: Int = 0,
         srcTooLongCount: Int = 0,
         overlapCount: Int = 0,
         tooShortCount: Int = 0,
         highCPSCount: Int = 0,
-        glossaryAffectedCount: Int = 0
+        glossaryAffectedCount: Int = 0,
+        needsPolishReviewCount: Int = 0
     ) {
         self.totalCues = totalCues
+        self.widthOverflowCount = widthOverflowCount
+        self.charLengthOnlyCount = charLengthOnlyCount
         self.zhTooLongCount = zhTooLongCount
         self.srcTooLongCount = srcTooLongCount
         self.overlapCount = overlapCount
         self.tooShortCount = tooShortCount
         self.highCPSCount = highCPSCount
         self.glossaryAffectedCount = glossaryAffectedCount
+        self.needsPolishReviewCount = needsPolishReviewCount
     }
 
     public var totalIssueCues: Int {
-        zhTooLongCount + srcTooLongCount + overlapCount + tooShortCount + highCPSCount + glossaryAffectedCount
+        widthOverflowCount + charLengthOnlyCount + overlapCount + tooShortCount + highCPSCount + glossaryAffectedCount + needsPolishReviewCount
     }
 }
 
@@ -171,12 +180,24 @@ public enum SegmentationAndQC {
                 let isCJK = usesUnspacedScript(joined)
                 let limit = isCJK ? cjkMaxChars : maxSourceChars
                 let isShortOrphan = isCJK
-                    ? (joined.count <= 3)
+                    ? (joined.count <= 4 || (last.endMs - first.startMs) < 360)
                     : (bucket.count == 1 && joined.count <= 10)
-                // Avoid tiny orphan cues (e.g. "month." or "来的。") when they cleanly close the previous cue
+                let prevEndsHardPunct: Bool = {
+                    guard let pLast = result.last?.sourceText.trimmingCharacters(in: .whitespacesAndNewlines).last else { return false }
+                    return ".?!。？！".contains(pLast)
+                }()
+                let crossScriptFromPrev: Bool = {
+                    guard let pText = result.last?.sourceText else { return false }
+                    return isDistinctScriptBoundary(pText, joined)
+                }()
+                let maxOrphanGapMs = (isCJK && !crossScriptFromPrev && !prevEndsHardPunct && (result.last?.sourceText.count ?? 99) <= 8) ? 650 : 280
+                // Avoid tiny orphan cues (e.g. "month.", "来的。", or 0.30s Japanese question predicate "見える?") when they cleanly close the previous cue,
+                // while NEVER gluing distinct language scripts across an audible pause (e.g. English "OK" + 600ms pause + Japanese "本当").
                 if isShortOrphan,
                    let prev = result.last,
-                   (first.startMs - prev.endMs) <= 280,
+                   !(crossScriptFromPrev && (first.startMs - prev.endMs) >= 220),
+                   !prevEndsHardPunct || (first.startMs - prev.endMs) <= 180,
+                   (first.startMs - prev.endMs) <= maxOrphanGapMs,
                    (last.endMs - prev.startMs) <= maxDurationMs + 800,
                    (prev.sourceText.count + (isCJK ? 0 : 1) + joined.count) <= limit + (isCJK ? 2 : 6) {
                     var merged = prev
@@ -211,8 +232,12 @@ public enum SegmentationAndQC {
                     prev.word.hasSuffix(";") || prev.word.hasSuffix("；")
                 let prevSoftBreak = prev.word.hasSuffix(",") || prev.word.hasSuffix("，") || prev.word.hasSuffix("、") ||
                     prev.word.hasSuffix(":") || prev.word.hasSuffix("：")
+                let crossScript = isDistinctScriptBoundary(currentText, word.word)
                 let minSplitGap: Int = {
-                    if isCJKCandidate && !prevEndsSentence && !prevSoftBreak && currentText.count <= 4 {
+                    if crossScript {
+                        return min(pauseGapMs, 260)
+                    }
+                    if isCJKCandidate && !prevEndsSentence && currentText.count <= 4 && candidateText.count <= effectiveMaxChars {
                         return max(pauseGapMs, 750)
                     }
                     return pauseGapMs
@@ -308,31 +333,73 @@ public enum SegmentationAndQC {
         videoWidth: Int = 1920,
         videoHeight: Int = 1080
     ) -> (cues: [SubtitleCue], summary: QCSummary) {
-        let maxAllowedPixelWidth = CGFloat(videoWidth) * CGFloat(1.0 - preset.sideMarginRatio * 2.0)
+        let safeW = max(2, videoWidth & ~1)
+        let safeH = max(2, videoHeight & ~1)
+        let canvas = CGSize(width: safeW, height: safeH)
+        let placement = SubtitlePlacement(canvas: canvas, preset: preset)
+        let scale = CGFloat(min(safeW, safeH)) / 1080.0
+
         var out = cues
-        var zhLong = 0, srcLong = 0, overlap = 0, short = 0, highCPS = 0, gloss = 0
+        var widthOverflow = 0, charOnly = 0, zhLong = 0, srcLong = 0, overlap = 0, short = 0, highCPS = 0, gloss = 0, needsRev = 0
+
+        func trackWidths(_ raw: String, style: TrackStyle) -> (naturalOverflows: Bool, renderedOverflows: Bool) {
+            let text = SubtitleCodec.formatDisplayText(raw, punctuation: preset.punctuationStyle)
+            guard style.enabled, !text.isEmpty else { return (false, false) }
+            let layout = SubtitleFrameRenderer.lineLayout(
+                text,
+                style: style,
+                scale: scale,
+                maxWidth: placement.layoutWidth(fit: false),
+                fit: false
+            )
+            let outline = max(0, CGFloat(style.outlineWidth)) * 2.0 * scale
+            let natOv = placement.overflow(for: layout.naturalWidth + outline)
+            let renOv = placement.overflow(for: layout.width + outline)
+            return (natOv.left > 0 || natOv.right > 0, renOv.left > 0 || renOv.right > 0)
+        }
 
         for i in out.indices {
             // Preserve user/glossary flags while recalculating mechanical QC flags
-            var flags: Set<CueFlag> = out[i].flags.intersection([.glossaryAffected, .needsReview])
+            var flags: Set<CueFlag> = out[i].flags.intersection([.glossaryAffected])
+            if out[i].effectiveReviewState == .needsPolishReview {
+                flags.insert(.needsReview)
+                needsRev += 1
+            } else if out[i].flags.contains(.needsReview) && out[i].effectiveReviewState != .aiPolished && out[i].effectiveReviewState != .humanConfirmed {
+                flags.insert(.needsReview)
+                needsRev += 1
+            }
 
             let zh = out[i].targetText.trimmingCharacters(in: .whitespacesAndNewlines)
             let src = out[i].sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            if !zh.isEmpty {
-                let zhPx = measureTextWidth(zh, style: preset.chineseTop, videoWidth: videoWidth, videoHeight: videoHeight)
-                if zh.count > preset.maxChineseCharsPerLine || zhPx > maxAllowedPixelWidth {
-                    flags.insert(.zhTooLong)
-                    zhLong += 1
-                }
+            let topText = preset.swapTrackOrder ? src : zh
+            let bottomText = preset.swapTrackOrder ? zh : src
+            let topWidth = trackWidths(topText, style: preset.chineseTop)
+            let botWidth = trackWidths(bottomText, style: preset.originalBottom)
+            let anyPxOver = topWidth.renderedOverflows || botWidth.renderedOverflows
+            let zhNaturalOver = preset.swapTrackOrder ? botWidth.naturalOverflows : topWidth.naturalOverflows
+            let srcNaturalOver = preset.swapTrackOrder ? topWidth.naturalOverflows : botWidth.naturalOverflows
+
+            if anyPxOver {
+                flags.insert(.widthOverflow)
+                widthOverflow += 1
             }
-            if !src.isEmpty {
-                let srcPx = measureTextWidth(src, style: preset.originalBottom, videoWidth: videoWidth, videoHeight: videoHeight)
-                if src.count > preset.maxSourceCharsPerLine || srcPx > maxAllowedPixelWidth {
-                    flags.insert(.srcTooLong)
-                    srcLong += 1
-                }
+
+            var hasCharWarn = false
+            if !zh.isEmpty && (zh.count > preset.maxChineseCharsPerLine || zhNaturalOver) {
+                flags.insert(.zhTooLong)
+                zhLong += 1
+                hasCharWarn = true
             }
+            if !src.isEmpty && (src.count > preset.maxSourceCharsPerLine || srcNaturalOver) {
+                flags.insert(.srcTooLong)
+                srcLong += 1
+                hasCharWarn = true
+            }
+            if hasCharWarn && !anyPxOver {
+                charOnly += 1
+            }
+
             if out[i].durationMs < 750 {
                 flags.insert(.tooShort)
                 short += 1
@@ -356,12 +423,15 @@ public enum SegmentationAndQC {
 
         let summary = QCSummary(
             totalCues: out.count,
+            widthOverflowCount: widthOverflow,
+            charLengthOnlyCount: charOnly,
             zhTooLongCount: zhLong,
             srcTooLongCount: srcLong,
             overlapCount: overlap,
             tooShortCount: short,
             highCPSCount: highCPS,
-            glossaryAffectedCount: gloss
+            glossaryAffectedCount: gloss,
+            needsPolishReviewCount: needsRev
         )
         return (out, summary)
     }
@@ -446,6 +516,8 @@ public enum SegmentationAndQC {
             zhB = pair.1
         }
 
+        let lineageOrigins = cue.lineageCueIds
+        let parentSpans = cue.receiptSpanKeys
         let first = SubtitleCue(
             index: cue.index,
             startMs: cue.startMs,
@@ -453,7 +525,11 @@ public enum SegmentationAndQC {
             sourceText: srcA,
             targetText: zhA,
             words: wordsA,
-            lastEngineUsed: cue.lastEngineUsed
+            lastEngineUsed: cue.lastEngineUsed,
+            verticalOffsetAt1080p: cue.verticalOffsetAt1080p,
+            originCueIds: lineageOrigins,
+            originContentSpans: parentSpans,
+            splitPartIndex: 0
         )
         let second = SubtitleCue(
             index: cue.index + 1,
@@ -462,29 +538,51 @@ public enum SegmentationAndQC {
             sourceText: srcB,
             targetText: zhB,
             words: wordsB,
-            lastEngineUsed: cue.lastEngineUsed
+            lastEngineUsed: cue.lastEngineUsed,
+            verticalOffsetAt1080p: cue.verticalOffsetAt1080p,
+            originCueIds: lineageOrigins,
+            originContentSpans: parentSpans,
+            splitPartIndex: 1
         )
         return [first, second]
     }
 
+    private enum ScriptFamily {
+        case latin
+        case cjkOrKana
+        case hangul
+        case neutral
+    }
+
+    private static func dominantScriptFamily(of text: String) -> ScriptFamily {
+        var hasCJKOrKana = false
+        var hasHangul = false
+        var hasLatin = false
+        for s in text.unicodeScalars {
+            let v = s.value
+            if (0x3040...0x30FF).contains(v) || (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v) {
+                hasCJKOrKana = true
+            } else if (0xAC00...0xD7AF).contains(v) || (0x1100...0x11FF).contains(v) {
+                hasHangul = true
+            } else if (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v) || (0xC0...0x24F).contains(v) {
+                hasLatin = true
+            }
+        }
+        if hasCJKOrKana && !hasHangul { return .cjkOrKana }
+        if hasHangul && !hasCJKOrKana { return .hangul }
+        if hasCJKOrKana { return .cjkOrKana }
+        if hasLatin { return .latin }
+        return .neutral
+    }
+
+    private static func isDistinctScriptBoundary(_ left: String, _ right: String) -> Bool {
+        let lf = dominantScriptFamily(of: left)
+        let rf = dominantScriptFamily(of: right)
+        return lf != .neutral && rf != .neutral && lf != rf
+    }
+
     public static func mergeCues(_ a: SubtitleCue, _ b: SubtitleCue) -> SubtitleCue {
-        let src = [a.sourceText, b.sourceText]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: SubtitleCodec.containsCJK(a.sourceText) ? "，" : " ")
-        let tgt = [a.targetText, b.targetText]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: "，")
-        return SubtitleCue(
-            index: min(a.index, b.index),
-            startMs: min(a.startMs, b.startMs),
-            endMs: max(a.endMs, b.endMs),
-            sourceText: src,
-            targetText: tgt,
-            words: (a.words + b.words).sorted { $0.startMs < $1.startMs },
-            lastEngineUsed: a.lastEngineUsed ?? b.lastEngineUsed
-        )
+        SmartCueMerger.mergePair(a, b)
     }
 
     /// Collapses any stray line breaks into a clean single line (no extra spaces inserted between CJK characters).

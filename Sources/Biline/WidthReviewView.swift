@@ -9,8 +9,19 @@ final class ExportWidthReview: ObservableObject {
     @Published private(set) var failed = false
     private var generation = UUID()
 
+    private static func hasCompatibleWidthLayout(_ a: SubtitleStylePreset, _ b: SubtitleStylePreset) -> Bool {
+        a.chineseTop == b.chineseTop
+            && a.originalBottom == b.originalBottom
+            && a.sideMarginRatio == b.sideMarginRatio
+            && a.punctuationStyle == b.punctuationStyle
+            && a.swapTrackOrder == b.swapTrackOrder
+            && a.horizontalAlignment == b.horizontalAlignment
+    }
+
     func scan(_ input: WidthInputs?) async {
         if let input, input == audit?.input { return }
+        let previousInput = audit?.input
+        let previousChoices = choices
         let current = UUID()
         generation = current
         audit = nil
@@ -21,7 +32,30 @@ final class ExportWidthReview: ObservableObject {
         do {
             let result = try await input.scan()
             guard current == generation, !Task.isCancelled else { return }
-            delivery = result.delivery(choices:[:])
+            var retainedChoices: [UUID: WidthChoice] = [:]
+            if let prev = previousInput,
+               prev.projectID == input.projectID,
+               prev.canvas == input.canvas,
+               prev.mode == input.mode,
+               prev.burnsVideo == input.burnsVideo,
+               Self.hasCompatibleWidthLayout(prev.preset, input.preset),
+               !previousChoices.isEmpty {
+                let prevCuesById = Dictionary(uniqueKeysWithValues: prev.cues.map { ($0.id, $0) })
+                for entry in result.entries {
+                    if let chosen = previousChoices[entry.id],
+                       let oldCue = prevCuesById[entry.id],
+                       oldCue.sourceText == entry.cue.sourceText,
+                       oldCue.targetText == entry.cue.targetText,
+                       oldCue.startMs == entry.cue.startMs,
+                       oldCue.endMs == entry.cue.endMs,
+                       oldCue.isLocked == entry.cue.isLocked,
+                       entry.mayApply(chosen) {
+                        retainedChoices[entry.id] = chosen
+                    }
+                }
+            }
+            choices = retainedChoices
+            delivery = result.delivery(choices: retainedChoices)
             audit = result
         } catch is CancellationError {
         } catch {
@@ -42,18 +76,25 @@ final class ExportWidthReview: ObservableObject {
     }
 }
 
+extension TaskLifecycleGuards.SubtitleDelivery {
+    var widthCheckTitle: String { "整片宽度预检 · \(entryCount) 句 · \(visibleLineCount) 行" }
+    var subtitleButtonTitle: String { "立即导出字幕（\(entryCount) 句 · $0）" }
+    var savePanelSummary: String { "\(displayTrackLabel) · \(entryCount) 句" }
+}
+
 struct WidthCheckRow: View {
     @ObservedObject var review: ExportWidthReview
+    let selection: TaskLifecycleGuards.SubtitleDelivery
     @State private var showingDetails = false
 
     var body: some View {
         HStack(spacing:10) {
             if let audit = review.audit, let plan = review.delivery {
-                let over = plan.remaining
-                Image(systemName:over > 0 ? "exclamationmark.triangle" : "checkmark.circle")
-                    .foregroundStyle(over > 0 ? BilineTheme.warmGold : BilineTheme.teal)
+                let needsAttention = plan.remaining > 0 || selection.cues.isEmpty
+                Image(systemName: needsAttention ? "exclamationmark.triangle" : "checkmark.circle")
+                    .foregroundStyle(needsAttention ? BilineTheme.warmGold : BilineTheme.teal)
                 VStack(alignment:.leading,spacing:3) {
-                    Text("整片宽度预检 · \(audit.input.cues.count) 句 · \(audit.checkedTracks) 行")
+                    Text(selection.widthCheckTitle)
                         .font(.system(size:12,weight:.medium))
                     Text(detail(audit,plan))
                         .font(.system(size:11)).foregroundStyle(.secondary)
@@ -81,6 +122,7 @@ struct WidthCheckRow: View {
     }
 
     private func detail(_ audit: WidthAudit,_ plan: WidthDelivery) -> String {
+        if selection.cues.isEmpty { return "本次没有可输出的字幕" }
         if audit.entries.isEmpty { return "未发现超出安全宽度的字幕 · 按烧录排版测量" }
         let done = plan.fitIDs.count+plan.splitCount
         let reason = audit.input.placement.offset == 0 ? "原字号超宽" : "宽度或位置越界"
@@ -165,7 +207,8 @@ struct WidthReviewSheet: View {
                                         .foregroundStyle(review.choices[e.id] != nil ? BilineTheme.teal : BilineTheme.warmGold)
                                 }
                                 .font(.caption)
-                                Text(e.cue.targetText.isEmpty ? e.cue.sourceText : e.cue.targetText)
+                                let lines = audit.input.displayedLines(e.cue)
+                                Text(lines.hasTop ? lines.topText : lines.bottomText)
                                     .lineLimit(2).multilineTextAlignment(.leading)
                             }
                             .padding(9).frame(maxWidth:.infinity,alignment:.leading)
@@ -242,7 +285,7 @@ struct WidthReviewSheet: View {
                 ForEach(metrics.indices,id:\.self) { i in
                     let m = metrics[i]
                     HStack {
-                        Text(m.isChinese ? "中文" : "原文").fontWeight(.medium)
+                        Text(audit.input.projectTrackName(for: m)).fontWeight(.medium)
                         Text(String(format:"%.0f → %.0f px  ·  字号 %.0f%%",m.original,m.rendered,m.sizeRatio * 100))
                             .monospacedDigit()
                         Spacer()
@@ -251,8 +294,9 @@ struct WidthReviewSheet: View {
                     }.font(.system(size:12))
                 }
                 Divider()
-                if !displayed.targetText.isEmpty { Text(displayed.targetText).textSelection(.enabled) }
-                if !displayed.sourceText.isEmpty { Text(displayed.sourceText).textSelection(.enabled).foregroundStyle(.secondary) }
+                let lines = audit.input.displayedLines(displayed)
+                if lines.hasTop { Text(lines.topText).textSelection(.enabled) }
+                if lines.hasBottom { Text(lines.bottomText).textSelection(.enabled).foregroundStyle(.secondary) }
                 if entry.cue.isLocked {
                     Text("已锁定，仅供查看。").foregroundStyle(.secondary)
                 } else if audit.input.placement.fittingWidth == 0 {

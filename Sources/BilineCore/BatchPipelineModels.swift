@@ -537,6 +537,11 @@ public struct BatchCostSummary: Equatable, Sendable {
     public let burnConcurrency: Int
     public let lineItems: [BatchCostLineItem]
 
+    public static func formattedEstimate(_ amount: Double) -> String {
+        guard amount > 0 else { return "$0.0000" }
+        return amount < 0.0001 ? "<$0.0001" : String(format: "~$%.4f", amount)
+    }
+
     public var totalEstimatedCostUSD: Double {
         estimatedASRCostUSD + estimatedTranslationCostUSD + estimatedProofreadCostUSD
     }
@@ -548,12 +553,25 @@ public struct BatchCostSummary: Equatable, Sendable {
         return "约 \(mins) 分钟"
     }
 
+    /// Only used before ASR has produced a manuscript. The same provisional limit is
+    /// displayed on the receipt and bounds the subsequent text stage of this run.
+    public static func provisionalTextCost(duration: Double, stage: TaskLifecycleGuards.BatchTextPaidStage,
+                                           provider: TranslationProvider, model: String) -> Double {
+        guard stage != .none else { return 0 }
+        let count = max(4, Int((max(1, duration) / 3.0).rounded()))
+        let typo = stage == .chineseTypo
+        return ModelPricing.find(provider: provider, modelId: model).costUSD(
+            inputTokens: count * (typo ? 35 : 48), cachedInputTokens: 0, outputTokens: count * (typo ? 20 : 28))
+    }
+
     public static func estimate(
         items: [BatchQueueItem],
         recipe: BatchWorkflowRecipe,
         settings: AppSettings,
         cloudConcurrency: Int = 2,
-        burnConcurrency: Int = 1
+        burnConcurrency: Int = 1,
+        confirmedScopes: [UUID: TaskLifecycleGuards.BatchPaidScopeSnapshot] = [:],
+        recoveryItemIds: Set<UUID> = []
     ) -> BatchCostSummary {
         let active = items.filter { $0.isIncluded && $0.phase != .completed }
         let totalDur = active.reduce(0.0) { $0 + max(1.0, $1.durationSeconds) }
@@ -563,41 +581,53 @@ public struct BatchCostSummary: Equatable, Sendable {
         var cloudWorkSec = 0.0
         var burnWorkSec = 0.0
         var translateItemCount = 0
+        var asrItemCount = 0
         var proofreadItemCount = 0
         var burnItemCount = 0
 
         let transProvider = settings.defaultProvider
         let transModel = transProvider == .openAI ? settings.defaultOpenAIModel : settings.defaultGeminiModel
-        let transPricing = ModelPricing.find(provider: transProvider, modelId: transModel)
 
         let editProvider = settings.editorialProvider
         let editModel = editProvider == .openAI ? settings.editorialOpenAIModel : settings.editorialGeminiModel
-        let editPricing = ModelPricing.find(provider: editProvider, modelId: editModel)
 
         for item in active {
+            guard !recoveryItemIds.contains(item.id) else { continue }
             let dur = max(1.0, item.durationSeconds)
             let asrEst = TranscriptionService.estimateCost(durationSeconds: dur, engine: recipe.asrEngine, settings: settings)
-            asrCost += asrEst.estimatedCostUSD
-            cloudWorkSec += max(4.0, dur * (recipe.asrEngine.isCloudAPI ? 0.12 : 0.10))
-
-            let skipsTranslation = !recipe.targetLanguage.isTranslationEnabled
-                || (recipe.targetLanguage == .zhHans && recipe.autoSkipTranslationForChinese && item.detectedChinese)
-
-            if skipsTranslation {
-                if recipe.enableChineseTypoProofread {
+            if let scope = confirmedScopes[item.id], scope.hadInitialCues {
+                // Existing tracks have a cache-aware text quote and never need another ASR pass.
+                let paidCount = scope.confirmedPaidCueFingerprints.count
+                switch scope.stage {
+                case .direct, .editorial:
+                    translateItemCount += 1
+                    transCost += scope.confirmedCostCeilingUSD
+                case .chineseTypo:
                     proofreadItemCount += 1
-                    let estCues = max(4, Int((dur / 3.0).rounded()))
-                    proofCost += editPricing.costUSD(inputTokens: estCues * 35, cachedInputTokens: 0, outputTokens: estCues * 20)
-                    cloudWorkSec += max(2.0, Double(estCues) * 0.08)
+                    proofCost += scope.confirmedCostCeilingUSD
+                case .none: break
                 }
+                cloudWorkSec += Double(paidCount) * 0.12
             } else {
-                translateItemCount += 1
+                asrItemCount += 1
+                asrCost += asrEst.estimatedCostUSD
+                cloudWorkSec += max(4.0, dur * (recipe.asrEngine.isCloudAPI ? 0.12 : 0.10))
+                let skip = !recipe.targetLanguage.isTranslationEnabled ||
+                    (recipe.targetLanguage == .zhHans && recipe.autoSkipTranslationForChinese && item.detectedChinese)
                 let estCues = max(4, Int((dur / 3.0).rounded()))
-                let estInTok = estCues * 48
-                let estOutTok = estCues * 28
-                let activePricing = recipe.enableEditorialPolish ? editPricing : transPricing
-                transCost += activePricing.costUSD(inputTokens: estInTok, cachedInputTokens: 0, outputTokens: estOutTok)
-                cloudWorkSec += max(3.0, Double(estCues) * 0.12)
+                if skip {
+                    if recipe.enableChineseTypoProofread {
+                        proofreadItemCount += 1
+                        proofCost += provisionalTextCost(duration: dur, stage: .chineseTypo, provider: editProvider, model: editModel)
+                        cloudWorkSec += max(2.0, Double(estCues) * 0.08)
+                    }
+                } else {
+                    translateItemCount += 1
+                    let edit = recipe.enableEditorialPolish
+                    transCost += provisionalTextCost(duration: dur, stage: edit ? .editorial : .direct,
+                                                     provider: edit ? editProvider : transProvider, model: edit ? editModel : transModel)
+                    cloudWorkSec += max(3.0, Double(estCues) * 0.12)
+                }
             }
 
             if recipe.willBurnVideo && item.videoPath != nil {
@@ -614,7 +644,7 @@ public struct BatchCostSummary: Equatable, Sendable {
         }
 
         var receipt: [BatchCostLineItem] = []
-        let asrIsPaid = recipe.asrEngine.isCloudAPI
+        let asrIsPaid = asrItemCount > 0 && recipe.asrEngine.isCloudAPI
         receipt.append(BatchCostLineItem(
             id: "asr",
             stepNumber: "①",
@@ -622,8 +652,9 @@ public struct BatchCostSummary: Equatable, Sendable {
             roleDescription: "将视频口播人声转为带时间轴原文字幕",
             engineAndModel: recipe.activeASRModelLabel(settings: settings),
             isPaid: asrIsPaid,
+            isSkipped: asrItemCount == 0,
             estimatedCostUSD: asrCost,
-            detailNote: "\(active.count) 条音频"
+            detailNote: asrItemCount == 0 ? "无需重新转写" : "\(asrItemCount) 条音频"
         ))
 
         if translateItemCount > 0 {
@@ -638,7 +669,7 @@ public struct BatchCostSummary: Equatable, Sendable {
                     ? "一次 AI 调用同步修正听写错字并译成单行\(targetName)（\(modeTag)）"
                     : "对照术语词库译成自然单行\(targetName)（\(modeTag)）",
                 engineAndModel: isCombined ? recipe.activeEditorialModelLabel(settings: settings) : recipe.activeTranslationModelLabel(settings: settings),
-                isPaid: true,
+                isPaid: transCost > 0,
                 estimatedCostUSD: transCost,
                 detailNote: "\(translateItemCount) 条 · \(modeTag)"
             ))
@@ -651,7 +682,7 @@ public struct BatchCostSummary: Equatable, Sendable {
                 title: "AI 错别字轻校",
                 roleDescription: "对照标题与词库修正同音错字，不改时间轴",
                 engineAndModel: recipe.activeEditorialModelLabel(settings: settings),
-                isPaid: true,
+                isPaid: proofCost > 0,
                 estimatedCostUSD: proofCost,
                 detailNote: "\(proofreadItemCount) 条单语"
             ))

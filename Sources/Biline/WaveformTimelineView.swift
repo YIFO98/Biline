@@ -272,6 +272,52 @@ struct WaveformTimelineView: View {
                     .buttonStyle(.plain)
                     .disabled(state.cues.isEmpty || state.hasActiveRunningTask)
                     .help("一键消除全片所有重叠时间码，确保相邻字幕至少留出 40ms 安全间隙")
+
+                    if state.activeProject?.videoPath != nil && !state.cues.isEmpty {
+                        Button {
+                            state.openGapRescueSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "waveform.badge.magnifyingglass")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(BilineTheme.warmGold)
+                                Text("查漏补转")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(BilineTheme.paperWhite)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(BilineTheme.warmGold.opacity(0.12))
+                            .overlay(Capsule().stroke(BilineTheme.warmGold.opacity(0.42), lineWidth: 0.8))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(state.hasActiveRunningTask)
+                        .help("扫描全片声纹疑似漏句区间（⇧⌘G · 支持多语种混剪预听与批量局部补转）")
+                    }
+
+                    if state.cues.count >= 2 {
+                        Button {
+                            state.openSmartMergeSheet()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.triangle.merge")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(BilineTheme.warmGold)
+                                Text("碎句合并")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(BilineTheme.paperWhite)
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4.5)
+                            .background(BilineTheme.cardBg)
+                            .overlay(Capsule().stroke(BilineTheme.borderSubtle, lineWidth: 0.8))
+                            .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(state.hasActiveRunningTask)
+                        .help("智能识别超短碎句与被拆专名，预览双语和实际宽度后批量合并（⌥⌘M · 支持 ⌥⌘Z 局部撤销，最多 8 步）")
+                    }
                 }
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)

@@ -1158,9 +1158,13 @@ final class BilineCoreTests: XCTestCase {
         settings.chunkSizeCues = 6
 
         let mock = MockHTTPTransport { callIdx, _ in
-            // Attempt 1 (normal 6) & Attempt 2 (strict 6) fail with truncated JSON; bisect calls 3 & 4 (3 cues each) succeed!
+            // Attempt 1 (normal 6) & Attempt 2 (strict 6) fail with truncated JSON + explicit zero usage so recovery
+            // is authorized to proceed; bisect calls 3 & 4 (3 cues each) succeed!
             if callIdx <= 2 {
-                let bad: [String: Any] = ["choices": [["message": ["content": "{\"items\":[{\"id\":0,\"zh\":\"only one\"}]}"]]]]
+                let bad: [String: Any] = [
+                    "choices": [["message": ["content": "{\"items\":[{\"id\":0,\"zh\":\"only one\"}]}"]]],
+                    "usage": ["prompt_tokens": 0, "completion_tokens": 0]
+                ]
                 return HTTPResponseData(statusCode: 200, body: try JSONSerialization.data(withJSONObject: bad))
             }
             let content = "{\"items\":[{\"id\":0,\"zh\":\"稳健A\"},{\"id\":1,\"zh\":\"稳健B\"},{\"id\":2,\"zh\":\"稳健C\"}]}"
@@ -1190,6 +1194,33 @@ final class BilineCoreTests: XCTestCase {
         XCTAssertEqual(mock.callCount, 4, "Should do initial + strict retry + 2 bisected sub-chunks")
         XCTAssertTrue(doneCues.allSatisfy { !$0.targetText.isEmpty })
         await fulfillment(of: [receivedCues], timeout: 1)
+
+        // Negative control (A1): when an incomplete HTTP 200 reply omits `usage` completely,
+        // stop after 1 call and keep 1 pending budget receipt instead of retrying blindly.
+        let unbilledStore = try SQLiteStore(path: ":memory:")
+        let unbilledProject = BilineProject(title: "Missing Usage Control")
+        try unbilledStore.saveProjectSnapshot(unbilledProject, cues: cues, creating: true)
+        let missingUsageMock = MockHTTPTransport { _, _ in
+            let bad: [String: Any] = ["choices": [["message": ["content": "{\"items\":[{\"id\":0,\"zh\":\"only one\"}]}"]]]]
+            return HTTPResponseData(statusCode: 200, body: try JSONSerialization.data(withJSONObject: bad))
+        }
+        let unbilledPipeline = TranslationPipeline(store: unbilledStore, keyStore: keys, transport: missingUsageMock)
+        do {
+            _ = try await unbilledPipeline.translateCues(
+                project: unbilledProject,
+                cues: cues,
+                glossary: [],
+                provider: .openAI,
+                modelId: "gpt-6.1-terra",
+                settings: settings
+            )
+            XCTFail("Missing usage on malformed HTTP 200 reply must stop instead of retrying")
+        } catch TranslationError.malformedJSON {}
+        XCTAssertEqual(missingUsageMock.callCount, 1)
+        XCTAssertEqual(unbilledStore.loadPendingBudgetReceipts().count, 1)
+        XCTAssertGreaterThan(try unbilledStore.heldBudgetUSD(), 0)
+        XCTAssertEqual(try unbilledStore.monthSpendUSD(), 0, accuracy: 1e-12)
+        XCTAssertEqual(unbilledStore.loadCues(for: unbilledProject.id), cues)
     }
 
     // MARK: 15. AI Editorial Polish (Cross-Cue Natural Reflow + 100% Locked Timestamps + ASR Typo Guard + Cache)

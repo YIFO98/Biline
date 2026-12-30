@@ -7,6 +7,7 @@ import SwiftUI
 final class StudioFocus {
     enum KeyRoute: Equatable { case editor, consumed, shortcuts }
     private let regions = NSHashTable<NSView>.weakObjects()
+    var onEscapeExit: (() -> Void)?
 
     func register(_ view: NSView) { regions.add(view) }
     func unregister(_ view: NSView) { regions.remove(view) }
@@ -43,6 +44,9 @@ final class StudioFocus {
         guard [36, 76, 53].contains(key), !repeating,
               modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
               (responder as? NSTextInputClient)?.hasMarkedText() != true else { return .editor }
+        if key == 53 {
+            onEscapeExit?()
+        }
         return resign(in: window) ? .consumed : .editor
     }
 }

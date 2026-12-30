@@ -140,7 +140,7 @@ struct ProjectLibraryView: View {
     @State private var selectedEntryIds: Set<String> = []
     @State private var lastAnchorEntryId: String? = nil
     @State private var activePopoverId: String? = nil
-    @State private var pendingPermanentWipe: (title: String, projects: [BilineProject])? = nil
+    @State private var pendingPermanentWipe: (title: String, projects: [BilineProject], expectedRevisions: [UUID: Double])? = nil
 
     // Instant click + Finder-style marquee drag selection state (zero 300ms double-click delay)
     @State private var lastTapCardId: String? = nil
@@ -367,7 +367,11 @@ struct ProjectLibraryView: View {
                             let target = wipe
                             pendingPermanentWipe = nil
                             selectedEntryIds.removeAll()
-                            state.permanentlyWipeProjects(target.projects, label: target.title)
+                            state.permanentlyWipeProjects(
+                                target.projects,
+                                label: target.title,
+                                expectedRevisions: target.expectedRevisions
+                            )
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(BilineTheme.red)
@@ -866,7 +870,11 @@ struct ProjectLibraryView: View {
                         }
                         popoverActionRow("彻底删除整批记录…", icon: "trash.fill", tint: BilineTheme.red, weight: .semibold) {
                             activePopoverId = nil
-                            pendingPermanentWipe = (title: "批量组合「\(groupName)」", projects: members)
+                            var revMap: [UUID: Double] = [:]
+                            for m in members {
+                                if let r = state.store.cueRevision(for: m.id) { revMap[m.id] = r }
+                            }
+                            pendingPermanentWipe = (title: "批量组合「\(groupName)」", projects: members, expectedRevisions: revMap)
                         }
                     }
                     .padding(8)
@@ -1114,7 +1122,9 @@ struct ProjectLibraryView: View {
                         }
                         popoverActionRow("彻底删除记录…", icon: "trash.fill", tint: BilineTheme.red, weight: .semibold) {
                             activePopoverId = nil
-                            pendingPermanentWipe = (title: project.title, projects: [project])
+                            var revMap: [UUID: Double] = [:]
+                            if let r = state.store.cueRevision(for: project.id) { revMap[project.id] = r }
+                            pendingPermanentWipe = (title: project.title, projects: [project], expectedRevisions: revMap)
                         }
                     }
                     .padding(8)
@@ -1285,6 +1295,7 @@ struct TrashBinView: View {
     @EnvironmentObject var state: AppState
     @State private var itemPendingPermanentDelete: BilineTrashItem? = nil
     @State private var showEmptyConfirmSheet = false
+    @State private var confirmedEmptyTrashIds: Set<UUID> = []
 
     var body: some View {
         let totalBytes = state.trashItems.reduce(Int64(0)) { $0 + $1.totalFileBytes }
@@ -1316,6 +1327,7 @@ struct TrashBinView: View {
                         .controlSize(.regular)
 
                         Button(role: .destructive) {
+                            confirmedEmptyTrashIds = Set(state.trashItems.map(\.id))
                             showEmptyConfirmSheet = true
                         } label: {
                             Label("清空回收站…", systemImage: "trash.fill")
@@ -1465,8 +1477,10 @@ struct TrashBinView: View {
                     Button("取消") { showEmptyConfirmSheet = false }
                         .buttonStyle(.bordered)
                     Button("确认彻底清空", role: .destructive) {
+                        let expected = confirmedEmptyTrashIds
                         showEmptyConfirmSheet = false
-                        state.emptyBilineTrash()
+                        confirmedEmptyTrashIds = []
+                        state.emptyBilineTrash(expectedIds: expected.isEmpty ? nil : expected)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(BilineTheme.red)
@@ -1519,6 +1533,21 @@ struct TrashBinView: View {
                 }
             }
             Spacer()
+
+            let hasLiveIdConflict = item.projects.contains { proj in
+                state.projects.contains(where: { $0.id == proj.id })
+            }
+            if hasLiveIdConflict {
+                Button {
+                    state.restoreTrashItemAsCopy(item)
+                } label: {
+                    Label("另存副本还原", systemImage: "doc.on.doc")
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .buttonStyle(.bordered)
+                .tint(BilineTheme.warmGold)
+                .controlSize(.regular)
+            }
 
             Button {
                 state.restoreTrashItem(item)
@@ -2407,7 +2436,12 @@ struct TranslateAndPolishSheet: View {
 
         func label(for mode: StudioTranslationMode) -> String {
             switch self {
-            case .smartPrimary: return mode == .polishExisting ? "已译句" : "未译句"
+            case .smartPrimary:
+                switch mode {
+                case .polishExisting: return "已译句"
+                case .pendingDeltaReview: return "待补译/复审"
+                case .translateAndPolish, .fastTranslate: return "未译句"
+                }
             case .selectedCues: return "已多选"
             case .customRange: return "指定片段"
             case .allCues: return "全片"
@@ -2442,7 +2476,7 @@ struct TranslateAndPolishSheet: View {
     }
 
     private var usesEditorialPipeline: Bool {
-        mode == .translateAndPolish || mode == .polishExisting
+        mode == .translateAndPolish || mode == .pendingDeltaReview || mode == .polishExisting
     }
 
     private func parseTimecodeMs(_ raw: String) -> Int? {
@@ -2484,7 +2518,11 @@ struct TranslateAndPolishSheet: View {
         guard !state.cues.isEmpty else { return [] }
         switch scope {
         case .smartPrimary:
-            return mode == .polishExisting ? state.translatedCueIndices : state.untranslatedCueIndices
+            switch mode {
+            case .polishExisting: return state.translatedCueIndices
+            case .pendingDeltaReview: return state.pendingDeltaReviewIndices
+            case .translateAndPolish, .fastTranslate: return state.untranslatedCueIndices
+            }
         case .selectedCues:
             return state.selectedCueIndicesSorted
         case .customRange:
@@ -2508,6 +2546,7 @@ struct TranslateAndPolishSheet: View {
         let n = resolvedTargetIndices().count
         switch mode {
         case .translateAndPolish: return "开始边译边审（\(n) 句）"
+        case .pendingDeltaReview: return "开始局部补译复审（\(n) 句）"
         case .fastTranslate: return forceBypassCache ? "开始强制直译（\(n) 句）" : "开始快速直译（\(n) 句）"
         case .polishExisting: return "开始智能审校（\(n) 句）"
         }
@@ -2524,33 +2563,62 @@ struct TranslateAndPolishSheet: View {
         let estimate: CostEstimate? = {
             guard let project = state.activeProject, !targetIndices.isEmpty else { return nil }
             let summaryText = videoSummaryDraft
+            let persistedTerms = TaskLifecycleGuards.storedGlossarySignature(
+                store: state.store, pack: selectedGlossaryPackId, projectId: project.id)
+            let preSplitSourceIds = targetIndices.compactMap { state.cues.indices.contains($0) ? state.cues[$0].id : nil }
             if usesEditorialPipeline {
+                let language = selectedStyle == .chineseTypoFix ? "zh-Hans" : targetLanguage
+                let allowResplit = (mode != .pendingDeltaReview)
+                let preview = state.previewSingleLineSelection(
+                    indices: targetIndices,
+                    strictSingleLine: allowResplit && strictSingleLine
+                )
+                let previewIndices = preview.indices ?? targetIndices
                 return state.editorialPipeline.estimateCost(
-                    cues: state.cues,
-                    indicesToPolish: targetIndices,
+                    cues: preview.cues,
+                    indicesToPolish: previewIndices,
                     videoSummary: summaryText.isEmpty ? project.title : summaryText,
                     glossary: chosenGlossary,
                     provider: selectedProvider,
                     modelId: selectedModelId,
                     style: selectedStyle,
                     fixObviousASRTypos: fixObviousASRTypos,
-                    targetLanguage: targetLanguage,
-                    maxZhChars: TranslationPipeline.isEnglishTarget(targetLanguage) ? maxSrc : maxZh,
+                    targetLanguage: language,
+                    maxZhChars: TranslationTargetLanguage.isCJKCompact(forCode: language) ? maxZh : maxSrc,
+                    maxSourceChars: maxSrc,
                     windowSize: 32,
                     forceBypassCache: forceBypassCache
+                ).withApprovalContext(
+                    projectId: project.id,
+                    cueRevision: state.cueRevision,
+                    sourceCueIds: preSplitSourceIds,
+                    storedGlossaryFingerprint: persistedTerms
                 )
             } else {
+                let preview = state.previewSingleLineSelection(
+                    indices: targetIndices,
+                    strictSingleLine: strictSingleLine
+                )
+                let previewIndices = (preview.indices ?? targetIndices).filter {
+                    preview.cues.indices.contains($0) && !preview.cues[$0].isProtectedFromAutomatedOverwrite
+                }
                 return state.translationPipeline.estimateCost(
-                    cues: state.cues,
-                    indicesToTranslate: targetIndices,
+                    cues: preview.cues,
+                    indicesToTranslate: previewIndices,
                     videoSummary: TranslationPipeline.effectiveSummary(summaryText, title: project.title),
                     glossary: chosenGlossary,
                     provider: selectedProvider,
                     modelId: selectedModelId,
                     targetLanguage: targetLanguage,
-                    maxZhChars: TranslationPipeline.isEnglishTarget(targetLanguage) ? maxSrc : maxZh,
+                    maxZhChars: TranslationTargetLanguage.isCJKCompact(forCode: targetLanguage) ? maxZh : maxSrc,
+                    maxSourceChars: maxSrc,
                     chunkSize: state.settings.chunkSizeCues,
                     forceBypassCache: forceBypassCache
+                ).withApprovalContext(
+                    projectId: project.id,
+                    cueRevision: state.cueRevision,
+                    sourceCueIds: preSplitSourceIds,
+                    storedGlossaryFingerprint: persistedTerms
                 )
             }
         }()
@@ -2599,7 +2667,9 @@ struct TranslateAndPolishSheet: View {
                                 : state.settings.editorialProvider
                             selectedProvider = nextProv
                             syncModelSelection(for: nextProv, mode: item)
-                            if item == .polishExisting {
+                            if item == .pendingDeltaReview {
+                                scope = .smartPrimary
+                            } else if item == .polishExisting {
                                 scope = state.translatedCueCount > 0 ? .smartPrimary : .allCues
                             } else if !state.selectedCueIds.isEmpty {
                                 scope = .selectedCues
@@ -2851,7 +2921,17 @@ struct TranslateAndPolishSheet: View {
                             .fixedSize()
                     }
 
-                    if scope != .customRange && !(scope == .smartPrimary && mode == .polishExisting && state.translatedCueCount == 0) && !(scope == .selectedCues && state.selectedCueIds.isEmpty) {
+                    if mode == .pendingDeltaReview {
+                        let untransInTarget = targetIndices.filter { state.cues[$0].effectiveReviewState == .untranslated }.count
+                        let modInTarget = targetIndices.count - untransInTarget
+                        HStack(spacing: 8) {
+                            Spacer().frame(width: 58)
+                            Text("精准局部计费：新增未译 \(untransInTarget) 句 + 已改待审 \(modInTarget) 句 · 原已审 \(state.polishedCueCount) 句与人工确认 \(state.humanConfirmedCueCount) 句免审 $0（前后邻句仅只读参考）")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(BilineTheme.teal)
+                            Spacer()
+                        }
+                    } else if scope != .customRange && !(scope == .smartPrimary && mode == .polishExisting && state.translatedCueCount == 0) && !(scope == .selectedCues && state.selectedCueIds.isEmpty) {
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
                             Text("决定只翻还没译的句、左侧多选的几句、指定时间段，或整片重翻")
@@ -3149,7 +3229,26 @@ struct TranslateAndPolishSheet: View {
                     .buttonStyle(.bordered)
 
                 Button(primaryActionTitle) {
+                    let quotedEstimate = estimate
+                    let preSaveMatchesQuote: Bool = {
+                        guard let quoted = quotedEstimate else { return false }
+                        let projOk = quoted.approvedProjectId == nil || quoted.approvedProjectId == state.activeProject?.id
+                        let revOk = quoted.approvedCueRevision == nil || quoted.approvedCueRevision == state.cueRevision
+                        return projOk && revOk
+                    }()
+                    guard preSaveMatchesQuote, let original = state.activeProject, state.refreshStudioProject() else {
+                        state.showToast("工程已更新，请核对当前选区和报价。")
+                        return
+                    }
                     if var p = state.activeProject {
+                        guard TaskLifecycleGuards.sameTextProject(original, p) else {
+                            videoSummaryDraft = p.videoSummary
+                            targetLanguageChoice = TranslationTargetLanguage.from(code: p.targetLanguage)
+                            if targetLanguageChoice == .custom { customTargetLanguageDraft = p.targetLanguage }
+                            selectedGlossaryPackId = p.selectedGlossaryPackId
+                            state.showToast("工程输入已更新，请核对新报价。")
+                            return
+                        }
                         p.videoSummary = videoSummaryDraft
                         p.selectedGlossaryPackId = selectedGlossaryPackId
                         p.targetLanguage = targetLanguage
@@ -3158,7 +3257,7 @@ struct TranslateAndPolishSheet: View {
                             p.customStyle = SimplifiedChineseConverter.bilingualChineseEnglishStyle(from: p.customStyle)
                         }
                         state.activeProject = p
-                        guard state.persistActiveProject() else { return }
+                        guard state.persistActiveProject(checkingTextInputs: true) else { return }
                     }
                     var updatedSettings = state.settings
                     updatedSettings.strictSingleLineGuard = strictSingleLine
@@ -3166,6 +3265,10 @@ struct TranslateAndPolishSheet: View {
                     state.settings = updatedSettings
                     try? state.store.saveSettings(updatedSettings)
 
+                    let approvedForDispatch: CostEstimate? = preSaveMatchesQuote
+                        ? quotedEstimate?.updatingCueRevision(state.cueRevision)
+                        : nil
+                    let canSkipGate = (approvedForDispatch != nil)
                     let indices = targetIndices
                     let prov = selectedProvider
                     let model = selectedModelId
@@ -3183,8 +3286,8 @@ struct TranslateAndPolishSheet: View {
                             modelOverride: model,
                             glossaryPackIdOverride: packId,
                             forceBypassCache: bypass,
-                            skipCostGate: true,
-                            approvedEstimate: estimate,
+                            skipCostGate: canSkipGate,
+                            approvedEstimate: approvedForDispatch,
                             title: bypass ? "强制直译 \(indices.count) 句" : "快速直译 \(indices.count) 句"
                         )
                     } else {
@@ -3196,12 +3299,16 @@ struct TranslateAndPolishSheet: View {
                             fixObviousASRTypos: fixASR,
                             glossaryPackIdOverride: packId,
                             forceBypassCache: bypass,
-                            skipCostGate: true,
-                            approvedEstimate: estimate,
+                            skipCostGate: canSkipGate,
+                            approvedEstimate: approvedForDispatch,
                             onlyExisting: chosenMode == .polishExisting,
+                            allowSourceResplit: chosenMode != .pendingDeltaReview,
+                            isDeltaReviewScope: chosenMode == .pendingDeltaReview,
                             title: chosenMode == .translateAndPolish
                                 ? "边译边审 \(indices.count) 句（\(style.title)）"
-                                : "智能审校 \(indices.count) 句（\(style.title)）"
+                                : (chosenMode == .pendingDeltaReview
+                                    ? "局部补译复审 \(indices.count) 句（\(style.title)）"
+                                    : "智能审校 \(indices.count) 句（\(style.title)）")
                         )
                     }
                 }
@@ -3244,7 +3351,9 @@ struct TranslateAndPolishSheet: View {
             }
             switch state.translateSheetInitialScope {
             case .untranslatedOnly:
-                if mode != .polishExisting && state.untranslatedCueIndices.isEmpty && !state.cues.isEmpty {
+                if mode == .pendingDeltaReview {
+                    scope = .smartPrimary
+                } else if mode != .polishExisting && state.untranslatedCueIndices.isEmpty && !state.cues.isEmpty {
                     scope = .allCues
                 } else {
                     scope = .smartPrimary
@@ -3298,7 +3407,12 @@ struct ExportBurnSheet: View {
     }
 
     private var widthInputs: WidthInputs? {
-        guard let project = state.activeProject else { return nil }
+        guard var project = state.activeProject else { return nil }
+        if activeTab == .subtitlesOnly && !includeASS {
+            // Text-only backups honour the explicit language selection.
+            project.customStyle.chineseTop.enabled = true
+            project.customStyle.originalBottom.enabled = true
+        }
         return WidthInputs(project:project, cues:state.cues, mode:exportMode,
                            media:state.inspection, burnsVideo:activeTab != .subtitlesOnly)
     }
@@ -3349,6 +3463,14 @@ struct ExportBurnSheet: View {
     @State private var normalizeAudioForNLE: Bool = true
     @State private var trashOriginalAfterBurn: Bool = false
     @State private var revealInFinder: Bool = true
+    @State private var appliedHiggsfieldPreset: Bool = false
+    @State private var selectedOcclusionCueID: UUID? = nil
+    @State private var occlusionPreviewImage: CGImage? = nil
+    @State private var occlusionPreviewUsedSource: Bool = true
+    @State private var occlusionGraphicRisk: Bool = false
+    @State private var occlusionGraphicScore: Double = 0.0
+    @State private var occlusionSuggestedOffset1080: Double? = nil
+    @State private var isRenderingOcclusionPreview: Bool = false
 
     private var burnOptions: BurnCustomOptions {
         var options = BurnCustomOptions(bitrateMultiplier: qualityTier.rawValue, normalizeAudioForNLE: normalizeAudioForNLE)
@@ -3373,46 +3495,50 @@ struct ExportBurnSheet: View {
     }
 
     private var videoOutputFileName: String {
-        let ext = deliveryPreset.fileExtension
-        let core = sanitizedBase
-        let rawName: String
-        if core.lowercased().hasSuffix(".\(ext)") {
-            rawName = core
-        } else if core.lowercased().hasSuffix(".mp4") || core.lowercased().hasSuffix(".mov") {
-            rawName = String(core.dropLast(4)) + ".\(ext)"
-        } else {
-            rawName = "\(core).\(ext)"
-        }
-        // Only auto-append `_硬字幕` if the output path would collide with the original source video
-        let candidateURL = outputDir.appendingPathComponent(rawName).standardizedFileURL
-        if let srcPath = state.activeProject?.videoPath,
-           URL(fileURLWithPath: srcPath).standardizedFileURL == candidateURL {
-            let stem = (rawName as NSString).deletingPathExtension
-            return "\(stem)_硬字幕.\(ext)"
-        }
-        return rawName
+        HiggsfieldExportPreset.safeVideoFileName(
+            stem: sanitizedBase,
+            fileExtension: deliveryPreset.fileExtension,
+            outputDir: outputDir,
+            protectedSourceVideoPath: state.activeProject?.videoPath,
+            preferredCollisionSuffix: appliedHiggsfieldPreset ? "_双语成片" : "_硬字幕"
+        ).fileName
     }
 
     private var videoNameWasDisambiguated: Bool {
-        let ext = deliveryPreset.fileExtension
-        let core = sanitizedBase
-        let rawName: String
-        if core.lowercased().hasSuffix(".\(ext)") {
-            rawName = core
-        } else if core.lowercased().hasSuffix(".mp4") || core.lowercased().hasSuffix(".mov") {
-            rawName = String(core.dropLast(4)) + ".\(ext)"
-        } else {
-            rawName = "\(core).\(ext)"
-        }
-        return videoOutputFileName != rawName
+        HiggsfieldExportPreset.safeVideoFileName(
+            stem: sanitizedBase,
+            fileExtension: deliveryPreset.fileExtension,
+            outputDir: outputDir,
+            protectedSourceVideoPath: state.activeProject?.videoPath,
+            preferredCollisionSuffix: appliedHiggsfieldPreset ? "_双语成片" : "_硬字幕"
+        ).wasDisambiguated
+    }
+
+    private var selectedSubtitleExtensions: [String] {
+        [
+            includeASS ? "ass" : nil,
+            includeSRT ? "srt" : nil,
+            includeVTT ? "vtt" : nil,
+            includeTXT ? "_逐字稿.txt" : nil,
+        ].compactMap { $0 }
+    }
+
+    private var safeSubtitleBaseResult: (baseName: String, wasDisambiguated: Bool) {
+        HiggsfieldExportPreset.safeSubtitleBaseName(
+            stem: sanitizedBase,
+            subtitleExtensions: selectedSubtitleExtensions,
+            outputDir: outputDir,
+            protectedSources: state.protectedSourceURLs
+        )
     }
 
     private var subtitleFileNames: [String] {
-        [
-            includeASS ? "\(sanitizedBase).ass" : nil,
-            includeSRT ? "\(sanitizedBase).srt" : nil,
-            includeVTT ? "\(sanitizedBase).vtt" : nil,
-            includeTXT ? "\(sanitizedBase)_逐字稿.txt" : nil,
+        let base = safeSubtitleBaseResult.baseName
+        return [
+            includeASS ? "\(base).ass" : nil,
+            includeSRT ? "\(base).srt" : nil,
+            includeVTT ? "\(base).vtt" : nil,
+            includeTXT ? "\(base)_逐字稿.txt" : nil,
         ].compactMap { $0 }
     }
 
@@ -3488,17 +3614,47 @@ struct ExportBurnSheet: View {
         )
     }
 
+    private var currentExportSelection: TaskLifecycleGuards.SubtitleDelivery {
+        TaskLifecycleGuards.resolveDelivery(
+            cues: delivery?.cues ?? state.cues, preset: state.activeProject?.customStyle ?? .warmAmberDefault,
+            mode: exportMode, includesVideo: activeTab != .subtitlesOnly,
+            includeASS: activeTab != .videoBurn && includeASS,
+            mediaDurationSeconds: state.activeProject?.durationSeconds,
+            mediaFPS: state.activeProject?.fps, media: state.inspection
+        )
+    }
+
+    private var currentExportPlanValidation: TaskLifecycleGuards.ExportPlanValidation {
+        let hasVideo = state.activeProject?.videoPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
+        let style = state.activeProject?.customStyle ?? .warmAmberDefault
+        let includesVideo = (activeTab == .videoBurn || activeTab == .both)
+        let includesSubs = (activeTab == .subtitlesOnly || activeTab == .both)
+        return TaskLifecycleGuards.validateExportPlan(
+            includesVideo: includesVideo,
+            includesSubtitles: includesSubs,
+            selectedSubtitleExtensions: selectedSubtitleExtensions,
+            hasVideo: hasVideo,
+            sourceAllowsBurn: sourceAllowsBurn,
+            hasSaveProblem: state.saveProblem != nil,
+            isBusy: state.isBusy,
+            hasDelivery: delivery != nil,
+            cues: delivery?.cues ?? state.cues,
+            preset: style,
+            mode: exportMode,
+            mediaDurationSeconds: state.activeProject?.durationSeconds,
+            mediaFPS: state.activeProject?.fps,
+            media: state.inspection
+        )
+    }
+
     var body: some View {
         let hasVideo = state.activeProject?.videoPath.map { FileManager.default.fileExists(atPath: $0) } ?? false
         let style = state.activeProject?.customStyle ?? .warmAmberDefault
         let includesVideo = (activeTab == .videoBurn || activeTab == .both)
         let includesSubs = (activeTab == .subtitlesOnly || activeTab == .both)
-        let canExecute: Bool = {
-            if state.cues.isEmpty || state.isBusy || delivery == nil { return false }
-            if includesVideo && (!hasVideo || !sourceAllowsBurn || state.saveProblem != nil) { return false }
-            if includesSubs && subtitleFileNames.isEmpty { return false }
-            return true
-        }()
+        let planValidation = currentExportPlanValidation
+        let selection = currentExportSelection
+        let canExecute = planValidation.canExecute
 
         VStack(alignment: .leading, spacing: 15) {
             // 1. Clean Header + Quiet Info Tip + Frameless Close
@@ -3540,10 +3696,14 @@ struct ExportBurnSheet: View {
 
             ScrollView(.vertical) {
                 VStack(alignment:.leading, spacing:13) {
+                    // Optional P2 Higgsfield Bilingual Master Quick Preset Bar (Opt-in ONLY: never mutates global presets or other projects!)
+                    higgsfieldQuickPresetBar
+
                     if includesVideo && hasVideo {
                         ExportSourceCheck(accepted:$acceptedSDR).environmentObject(state)
                     }
-                    WidthCheckRow(review:widths)
+                    WidthCheckRow(review: widths, selection: selection)
+                    exportPreflightAndOcclusionCard(selection: selection, includesVideo: includesVideo, hasVideo: hasVideo)
                     // 3. Streamlined Output Destination & Naming Card (Remembers Default Path + Optional Save Dialog!)
                     VStack(spacing: 0) {
                         // Row A: Output Folder Destination with Remembered Default Modes
@@ -3601,7 +3761,7 @@ struct ExportBurnSheet: View {
 
                         Divider().opacity(0.5).padding(.leading, 13)
 
-                        // Row B: Clean Single-Row File Naming
+                        // Row B: Clean Single-Row File Naming + Optional HF【YYMMDD】 Stem Rule
                         HStack(spacing: 8) {
                             Text("文件命名")
                                 .font(.system(size: 12, weight: .medium))
@@ -3617,6 +3777,15 @@ struct ExportBurnSheet: View {
                                 .background(BilineTheme.canvasBg)
                                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(BilineTheme.border, lineWidth: 0.7))
                                 .clipShape(RoundedRectangle(cornerRadius: 7))
+
+                            Button("HF【\(pstDateTag())】前缀") {
+                                baseFileName = HiggsfieldExportPreset.suggestedFileStem(
+                                    projectTitle: state.activeProject?.title ?? baseFileName
+                                )
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .help("一键套用 HF【美西日期】命名主干，SRT 与 MP4 同主干并自动防覆盖原片")
                         }
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8.5)
@@ -3841,17 +4010,34 @@ struct ExportBurnSheet: View {
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(BilineTheme.red)
                         } else if includesVideo && videoNameWasDisambiguated {
-                            Text("（与原片同名，自动加 _硬字幕 防覆盖）")
+                            Text("（与原片同名，自动追加后缀保护原片不覆盖）")
                                 .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.warmGold)
                         }
                     }
-                    let outputs: [String] = (includesSubs ? subtitleFileNames : []) + (includesVideo ? [videoOutputFileName] : [])
-                    Text(outputs.isEmpty ? "请至少选择一项输出" : outputs.joined(separator: "  ·  "))
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(outputs.isEmpty ? BilineTheme.red : BilineTheme.paperWhite)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
+                    let formats = SubtitleCodec.OutputFormat.selected(
+                        ass: includesSubs && includeASS, srt: includesSubs && includeSRT,
+                        vtt: includesSubs && includeVTT, txt: includesSubs && includeTXT
+                    )
+                    let deliverableDescriptors = selection.descriptors(
+                        videoFileName: includesVideo ? videoOutputFileName : nil,
+                        formats: formats, subtitleBaseName: safeSubtitleBaseResult.baseName
+                    )
+                    if let reason = planValidation.blockingReason {
+                        Text(reason)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(BilineTheme.red)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    } else {
+                        let summaryLine = deliverableDescriptors.map(\.summaryText).joined(separator: "  ·  ")
+                        Text(deliverableDescriptors.isEmpty ? "请至少选择一项输出" : summaryLine)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(deliverableDescriptors.isEmpty ? BilineTheme.red : BilineTheme.paperWhite)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .help(summaryLine)
+                    }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -3860,7 +4046,8 @@ struct ExportBurnSheet: View {
                         tryExport(.saveAs)
                     }
                     .buttonStyle(.bordered)
-                    .disabled(!hasVideo || !sourceAllowsBurn || state.cues.isEmpty || delivery == nil || state.isBusy)
+                    .help(selection.savePanelSummary)
+                    .disabled(!canExecute)
                 }
 
                 Button("取消") { dismiss() }
@@ -3872,12 +4059,13 @@ struct ExportBurnSheet: View {
                     HStack(spacing: 5) {
                         Image(systemName: includesVideo ? "flame.fill" : "arrow.down.doc.fill")
                             .font(.system(size: 11.5, weight: .semibold))
-                        Text(primaryButtonTitle)
+                        Text(primaryButtonTitle(for: selection))
                             .font(.system(size: 12.5, weight: .semibold))
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(BilineTheme.warmGoldDim)
+                .help(selection.savePanelSummary)
                 .disabled(!canExecute)
             }
         }
@@ -3920,10 +4108,10 @@ struct ExportBurnSheet: View {
         }
     }
 
-    private var primaryButtonTitle: String {
+    private func primaryButtonTitle(for selection: TaskLifecycleGuards.SubtitleDelivery) -> String {
         switch activeTab {
         case .subtitlesOnly:
-            return "立即导出字幕（\(delivery?.cues.count ?? state.cues.count) 句 · $0）"
+            return selection.subtitleButtonTitle
         case .videoBurn:
             if let est = burnEstimate {
                 return "开始硬件烧录 · \(est.formattedDurationRange)"
@@ -4035,32 +4223,439 @@ struct ExportBurnSheet: View {
         .focusEffectDisabled()
     }
 
+    // MARK: P2 Optional Higgsfield Bilingual Master Preset & Pre-Export Occlusion / Integrity Card
+
+    private var higgsfieldQuickPresetBar: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Image(systemName: "sparkles.tv.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(BilineTheme.warmGold)
+                    Text("可选快捷交付：Higgsfield 双语成片预设")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    if appliedHiggsfieldPreset {
+                        PillBadge(text: "已启用（仅当前工程）", color: BilineTheme.green)
+                    }
+                }
+                Text("一键配齐：SRT 通用 + H.264 Rec.709 MP4（保持源片原生分辨率与帧率 · 48kHz 双声道 AAC · 暖黄简中在上 / 近白原文在下 · 保护原片不覆盖）")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(BilineTheme.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button(appliedHiggsfieldPreset ? "重新套用预设" : "一键套用") {
+                applyHiggsfieldMasterExportPreset()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(BilineTheme.warmGoldDim)
+            .controlSize(.small)
+            .disabled(state.saveProblem != nil)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(appliedHiggsfieldPreset ? BilineTheme.warmGold.opacity(0.11) : BilineTheme.panelBg)
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(appliedHiggsfieldPreset ? BilineTheme.warmGold : BilineTheme.borderSubtle, lineWidth: appliedHiggsfieldPreset ? 1.3 : 0.7)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func applyHiggsfieldMasterExportPreset() {
+        appliedHiggsfieldPreset = true
+        activeTab = state.activeProject?.videoPath == nil ? .subtitlesOnly : .both
+        includeSRT = true
+        includeASS = false
+        includeVTT = false
+        includeTXT = false
+        exportMode = .bilingual
+        deliveryPreset = .universalMP4
+        qualityTier = .transparent
+        normalizeAudioForNLE = true
+        trashOriginalAfterBurn = false
+        if let srcDir = sourceVideoFolder {
+            outputDir = srcDir
+        }
+        state.applyHiggsfieldProjectExportStyle()
+    }
+
+    @ViewBuilder
+    private func exportPreflightAndOcclusionCard(
+        selection: TaskLifecycleGuards.SubtitleDelivery, includesVideo: Bool, hasVideo: Bool
+    ) -> some View {
+        if let project = state.activeProject, !state.cues.isEmpty {
+            let effectiveCues = delivery?.cues ?? state.cues
+            let report = ExportPreflightInspector.evaluate(
+                project: project,
+                cues: effectiveCues,
+                mode: exportMode,
+                media: state.inspection,
+                widthOverflowCount: delivery?.remaining ?? state.qcSummary.widthOverflowCount,
+                trashOriginalAfterBurn: trashOriginalAfterBurn,
+                delivery: selection
+            )
+            let navigableCues = selection.cues
+            let defaultSample = report.samples.first(where: { $0.role == .tail }) ?? report.samples.last
+            let activeCue: SubtitleCue? = {
+                if let cid = selectedOcclusionCueID, let found = navigableCues.first(where: { $0.id == cid }) {
+                    return found
+                }
+                return defaultSample?.cue ?? navigableCues.last
+            }()
+            let matchedSample = activeCue.flatMap { ac in report.samples.first(where: { $0.cue.id == ac.id }) }
+            let effectiveDurMs = max(Int((project.durationSeconds * 1000.0).rounded()), navigableCues.last?.endMs ?? effectiveCues.last?.endMs ?? 0)
+            let activeSample: OcclusionCheckpointSample? = activeCue.map { ac in
+                if let matchedSample { return matchedSample }
+                let isTailWin = effectiveDurMs > 0 && ac.endMs >= max(0, effectiveDurMs - 15_000)
+                return OcclusionCheckpointSample(role: .checkpoint, cue: ac, isTailEndScreenWindow: isTailWin, customLabel: "第 #\(ac.index) 句")
+            }
+            let activeCueIndexInFilm = activeCue.flatMap { ac in navigableCues.firstIndex(where: { $0.id == ac.id }) }
+            let sampleFits = activeSample.map { delivery?.fitIDs.contains($0.cue.id) ?? false } ?? false
+            let styleDigest = String(describing: selection.renderingPreset)
+            let cueDigest: String = {
+                guard let c = activeSample?.cue else { return "none" }
+                return "\(c.id.uuidString)|\(c.startMs)|\(c.endMs)|\(c.sourceText)|\(c.targetText)|\(c.verticalOffsetAt1080p.map { String(format: "%.2f", $0) } ?? "default")"
+            }()
+            let sourceDigest = "\(widthInputs?.source?.path ?? "nosrc")|\(String(describing: widthInputs?.sourceStamp))"
+            let previewTriggerKey = "\(activeSample?.id ?? "none")|\(cueDigest)|\(sampleFits)|\(styleDigest)|\(sourceDigest)|\(exportMode.rawValue)"
+
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 8) {
+                    Image(systemName: report.hasBlockingTimelineIssue ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                        .font(.system(size: 13))
+                        .foregroundColor(report.hasBlockingTimelineIssue ? BilineTheme.warmGold : BilineTheme.green)
+                    Text("导出前自动质检与全片多点原画大字遮挡巡检（共 \(navigableCues.count) 句可逐句翻检）")
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(BilineTheme.paperWhite)
+                    Spacer()
+                    if report.overlapCount > 0 {
+                        Button("一键修重叠 (\(report.overlapCount))") {
+                            state.fixAllOverlaps()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(BilineTheme.green)
+                        .controlSize(.mini)
+                    }
+                    if report.untranslatedCount > 0 || report.pendingReviewCount > 0 {
+                        Button("去局部复审 (\(report.untranslatedCount + report.pendingReviewCount))") {
+                            dismiss()
+                            state.openPendingDeltaPolishSheet()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+
+                // Compact Automated Checklist Pills
+                HStack(spacing: 6) {
+                    PillBadge(
+                        text: "\(report.outputWidth)×\(report.outputHeight) · \(String(format: "%.0f", report.outputFPS))fps 原规格",
+                        color: BilineTheme.teal
+                    )
+                    PillBadge(
+                        text: report.isContinuousNumberingReady && report.overlapCount == 0
+                            ? "编号连续 · 0 重叠"
+                            : (report.emptyCueCount > 0
+                                ? "已略过 \(report.emptyCueCount) 条未输出字幕"
+                                : "重叠 \(report.overlapCount) 处"),
+                        color: (report.overlapCount == 0 && report.emptyCueCount == 0) ? BilineTheme.green : BilineTheme.warmGold
+                    )
+                    PillBadge(
+                        text: selection.displayTrackLabel,
+                        color: BilineTheme.warmGold
+                    )
+                    PillBadge(
+                        text: report.preservesOriginalSourceFile ? "保留原片不覆盖" : "烧完移原片入回收站",
+                        color: report.preservesOriginalSourceFile ? BilineTheme.green : BilineTheme.red
+                    )
+                    Spacer(minLength: 0)
+                }
+
+                // Head / Mid / Tail End-Screen Occlusion Visual Check
+                if !report.samples.isEmpty {
+                    Divider().opacity(0.45)
+                    HStack(alignment: .top, spacing: 11) {
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color(hex: "#141418"))
+                            if let cg = occlusionPreviewImage {
+                                Image(decorative: cg, scale: 1.0)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                                if !occlusionPreviewUsedSource {
+                                    VStack {
+                                        HStack {
+                                            Text("无源帧 · 遮挡未验")
+                                                .font(.system(size: 9.5, weight: .semibold))
+                                                .foregroundColor(BilineTheme.warmGold)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.black.opacity(0.68))
+                                                .clipShape(Capsule())
+                                            Spacer()
+                                        }
+                                        Spacer()
+                                    }
+                                    .padding(5)
+                                }
+                            } else if isRenderingOcclusionPreview {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Text("抽帧预览就绪中…")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(BilineTheme.textMuted)
+                            }
+                        }
+                        .frame(width: 214, height: 122)
+                        .overlay(RoundedRectangle(cornerRadius: 8).stroke(BilineTheme.borderSubtle, lineWidth: 0.8))
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 5) {
+                                ScrollView(.horizontal, showsIndicators: false) {
+                                    HStack(spacing: 5) {
+                                        ForEach(report.samples) { sample in
+                                            let on = activeSample?.cue.id == sample.cue.id
+                                            Button {
+                                                selectedOcclusionCueID = sample.cue.id
+                                            } label: {
+                                                Text(sample.displayTitle)
+                                                    .font(.system(size: 10.5, weight: on ? .semibold : .medium))
+                                                    .foregroundColor(on ? BilineTheme.warmGold : BilineTheme.textSecondary)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 3)
+                                                    .background(on ? BilineTheme.warmGold.opacity(0.16) : BilineTheme.cardBg)
+                                                    .clipShape(Capsule())
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                                if let pos = activeCueIndexInFilm, navigableCues.count > 1 {
+                                    Button("‹ 上一句") {
+                                        let prevPos = max(0, pos - 1)
+                                        selectedOcclusionCueID = navigableCues[prevPos].id
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(pos == 0)
+
+                                    Button("下一句 ›") {
+                                        let nextPos = min(navigableCues.count - 1, pos + 1)
+                                        selectedOcclusionCueID = navigableCues[nextPos].id
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                    .disabled(pos >= navigableCues.count - 1)
+                                }
+                            }
+
+                            if let sample = activeSample {
+                                HStack(spacing: 6) {
+                                    Text("#\(sample.cue.index)  \(PacificTime.formatTimecode(ms: sample.cue.startMs)) → \(PacificTime.formatTimecode(ms: sample.cue.endMs))\(sample.isTailEndScreenWindow ? " · 片尾画面文字核对区" : "")")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundColor(sample.isTailEndScreenWindow ? BilineTheme.warmGold : BilineTheme.paperWhite)
+                                    if occlusionGraphicRisk {
+                                        PillBadge(text: "检测到原画大字重叠风险", color: BilineTheme.red)
+                                    } else if sample.cue.verticalOffsetAt1080p != nil {
+                                        let effPx = Int((project.customStyle.bottomMarginAt1080p + (sample.cue.verticalOffsetAt1080p ?? 0)).rounded())
+                                        PillBadge(text: "本句独立底距 \(effPx)px · 已避让", color: BilineTheme.green)
+                                    }
+                                }
+                                let lines = SubtitleCodec.resolveVisibleTracks(
+                                    for: sample.cue, preset: selection.renderingPreset, mode: exportMode
+                                )
+                                Text([lines.topText, lines.bottomText].filter { !$0.isEmpty }.joined(separator: "  |  "))
+                                    .font(.system(size: 11))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                                    .lineLimit(1)
+
+                                // Per-cue targeted avoidance (moves ONLY this cue or syncs sibling end-card cues without shifting 400+ cues!)
+                                HStack(spacing: 5) {
+                                    Text("单句精准避让")
+                                        .font(.system(size: 10.5))
+                                        .foregroundColor(BilineTheme.textMuted)
+                                    if let sug = occlusionSuggestedOffset1080 {
+                                        let sugMargin = Int((project.customStyle.bottomMarginAt1080p + sug).rounded())
+                                        Button("智能净空位 (\(sugMargin)px)") {
+                                            var updated = sample.cue
+                                            updated.verticalOffsetAt1080p = sug
+                                            state.updateCue(updated)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(BilineTheme.warmGoldDim)
+                                        .controlSize(.mini)
+                                    }
+                                    ForEach([(18.0, "本句贴底 18px"), (316.0, "本句越顶 316px")], id: \.0) { targetMargin, label in
+                                        let desiredOffset = targetMargin - project.customStyle.bottomMarginAt1080p
+                                        let isCurrent = sample.cue.verticalOffsetAt1080p.map { abs($0 - desiredOffset) < 2.0 } ?? false
+                                        Button(label) {
+                                            var updated = sample.cue
+                                            updated.verticalOffsetAt1080p = desiredOffset
+                                            state.updateCue(updated)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .tint(isCurrent ? BilineTheme.warmGold : nil)
+                                        .controlSize(.mini)
+                                    }
+                                    if let curOff = sample.cue.verticalOffsetAt1080p, sample.isTailEndScreenWindow {
+                                        let unsyncedTailSiblings = ExportPreflightInspector.unsyncedTailSiblings(
+                                            for: sample.cue,
+                                            in: navigableCues,
+                                            mode: exportMode,
+                                            punctuation: project.customStyle.punctuationStyle,
+                                            targetOffset1080: curOff,
+                                            preset: selection.renderingPreset
+                                        )
+                                        if !unsyncedTailSiblings.isEmpty {
+                                            Button("同步片尾相邻 \(unsyncedTailSiblings.count) 句") {
+                                                for var sib in unsyncedTailSiblings {
+                                                    sib.verticalOffsetAt1080p = curOff
+                                                    state.updateCue(sib)
+                                                }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .tint(BilineTheme.teal)
+                                            .controlSize(.mini)
+                                        }
+                                    }
+                                    if sample.cue.verticalOffsetAt1080p != nil {
+                                        Button("复位本句") {
+                                            var updated = sample.cue
+                                            updated.verticalOffsetAt1080p = nil
+                                            state.updateCue(updated)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .font(.system(size: 10.5, weight: .medium))
+                                        .foregroundColor(BilineTheme.textSecondary)
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+                            }
+
+                            HStack(spacing: 6) {
+                                Text("全片底距（本工程）")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(BilineTheme.textMuted)
+                                ForEach([18.0, 48.0, 108.0, 316.0], id: \.self) { marginPx in
+                                    let activeMargin = abs(project.customStyle.bottomMarginAt1080p - marginPx) < 3.0
+                                    let label = marginPx < 30 ? "贴底 18px" : (marginPx < 70 ? "标准 48px" : (marginPx < 150 ? "中位 108px" : "高位 316px"))
+                                    Button(label) {
+                                        state.editStyle(for: project.id) {
+                                            $0.bottomMarginAt1080p = marginPx
+                                        }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(activeMargin ? BilineTheme.warmGold : nil)
+                                    .controlSize(.mini)
+                                }
+                                if let sample = activeSample, includesVideo && hasVideo {
+                                    Button("跳到此帧") {
+                                        let targetMs = sample.cue.startMs + sample.cue.durationMs / 2
+                                        let cid = sample.cue.id
+                                        dismiss()
+                                        state.selectedSection = .studio
+                                        state.selectedCueId = cid
+                                        state.seek(toMs: targetMs, fromCueSelection: true)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .font(.system(size: 10.5, weight: .semibold))
+                                    .foregroundColor(BilineTheme.teal)
+                                }
+                                Spacer()
+                            }
+                        }
+                    }
+                    .task(id: previewTriggerKey) {
+                        guard let sample = activeSample, let input = widthInputs else {
+                            occlusionPreviewImage = nil
+                            occlusionPreviewUsedSource = false
+                            occlusionGraphicRisk = false
+                            occlusionGraphicScore = 0
+                            occlusionSuggestedOffset1080 = nil
+                            return
+                        }
+                        isRenderingOcclusionPreview = true
+                        defer { isRenderingOcclusionPreview = false }
+                        let fitSample = delivery?.fitIDs.contains(sample.cue.id) ?? false
+                        do {
+                            let rendered = try await WidthPreview.render(cue: sample.cue, input: input, fit: fitSample)
+                            if !Task.isCancelled {
+                                occlusionPreviewImage = rendered.image
+                                occlusionPreviewUsedSource = rendered.usedSource
+                                occlusionGraphicRisk = rendered.hasSourceGraphicOcclusionRisk
+                                occlusionGraphicScore = rendered.sourceGraphicOcclusionScore
+                                occlusionSuggestedOffset1080 = rendered.suggestedSafeVerticalOffsetAt1080p
+                            }
+                        } catch {
+                            if !Task.isCancelled {
+                                occlusionPreviewImage = nil
+                                occlusionPreviewUsedSource = false
+                                occlusionGraphicRisk = false
+                                occlusionGraphicScore = 0
+                                occlusionSuggestedOffset1080 = nil
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(11)
+            .background(BilineTheme.panelBg)
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.borderSubtle, lineWidth: 0.8))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+    }
+
     private func executePrimaryExport() {
+        let validation = currentExportPlanValidation
+        guard validation.canExecute else {
+            exportError = validation.blockingReason ?? "当前导出配置无效"
+            return
+        }
         guard let delivery else { return }
         let dir = outputDir
-        let base = sanitizedBase
+        let subBase = safeSubtitleBaseResult.baseName
         let mode = exportMode
         let preset = deliveryPreset
         let opts = burnOptions
         let rev = revealInFinder
         let videoURL = dir.appendingPathComponent(videoOutputFileName)
+        var stagedCompanions: [AppState.PreparedSubtitleFile] = []
 
         do {
             if activeTab == .videoBurn || activeTab == .both {
                 try checkSource()
                 _ = try ExportDestination(url: videoURL, protecting: state.protectedSourceURLs)
             }
-            if activeTab == .subtitlesOnly || activeTab == .both {
+            if activeTab == .subtitlesOnly {
                 _ = try state.exportSubtitles(
                     to: dir,
-                    baseName: base,
+                    baseName: subBase,
                     includeASS: includeASS,
                     includeSRT: includeSRT,
                     includeVTT: includeVTT,
                     includeTXT: includeTXT,
                     mode: mode,
                     reviewedCues: delivery.cues,
-                    revealInFinder: activeTab == .subtitlesOnly ? rev : false
+                    allowOverwrite: false,
+                    revealInFinder: rev
+                )
+            } else if activeTab == .both {
+                // Stage & validate companion subtitles FIRST; publish together with burned MP4 so burn failure never leaves half-sets (`P0-06`)!
+                // Approved `#28` Option A: pass `includesVideo: true` so all companion SRT/VTT/TXT follow visible tracks.
+                stagedCompanions = try state.prepareSubtitleDeliveries(
+                    to: dir,
+                    baseName: subBase,
+                    includeASS: includeASS,
+                    includeSRT: includeSRT,
+                    includeVTT: includeVTT,
+                    includeTXT: includeTXT,
+                    includesVideo: true,
+                    mode: mode,
+                    reviewedCues: delivery.cues,
+                    allowOverwrite: false
                 )
             }
         } catch {
@@ -4069,6 +4664,7 @@ struct ExportBurnSheet: View {
         }
         if activeTab == .videoBurn || activeTab == .both {
             let trashOrig = trashOriginalAfterBurn
+            let persistGlobal = !appliedHiggsfieldPreset
             dismiss()
             state.startBurnHardSubtitles(
                 to: videoURL,
@@ -4077,6 +4673,9 @@ struct ExportBurnSheet: View {
                 options: opts,
                 sdrConsent: consent,
                 reviewedCues: delivery.cues,
+                companionSubtitles: stagedCompanions,
+                requiresCompanionSubtitles: activeTab == .both,
+                persistDefaultCodec: persistGlobal,
                 trashOriginalAfterBurn: trashOrig,
                 revealInFinder: rev
             )
@@ -4099,6 +4698,11 @@ struct ExportBurnSheet: View {
     }
 
     private func pickSavePanelAndBurn() {
+        let validation = currentExportPlanValidation
+        guard validation.canExecute else {
+            exportError = validation.blockingReason ?? "当前导出配置无效"
+            return
+        }
         guard let delivery else { return }
         if activeTab == .subtitlesOnly {
             let panel = NSOpenPanel()
@@ -4106,19 +4710,27 @@ struct ExportBurnSheet: View {
             panel.canChooseDirectories = true
             panel.canCreateDirectories = true
             panel.directoryURL = outputDir
+            panel.message = currentExportSelection.savePanelSummary
             panel.prompt = "导出字幕到此文件夹"
             if panel.runModal() == .OK, let dir = panel.url {
                 outputDir = dir
+                let safeBase = HiggsfieldExportPreset.safeSubtitleBaseName(
+                    stem: sanitizedBase,
+                    subtitleExtensions: selectedSubtitleExtensions,
+                    outputDir: dir,
+                    protectedSources: state.protectedSourceURLs
+                ).baseName
                 do {
                     _ = try state.exportSubtitles(
                         to: dir,
-                        baseName: sanitizedBase,
+                        baseName: safeBase,
                         includeASS: includeASS,
                         includeSRT: includeSRT,
                         includeVTT: includeVTT,
                         includeTXT: includeTXT,
                         mode: exportMode,
                         reviewedCues: delivery.cues,
+                        allowOverwrite: false,
                         revealInFinder: revealInFinder
                     )
                     dismiss()
@@ -4135,25 +4747,38 @@ struct ExportBurnSheet: View {
         panel.nameFieldStringValue = videoOutputFileName
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
+        panel.message = currentExportSelection.savePanelSummary
         panel.prompt = activeTab == .both ? "导出字幕并烧录" : "开始烧录保存"
         if panel.runModal() == .OK, let outURL = panel.url {
+            var stagedCompanions: [AppState.PreparedSubtitleFile] = []
+            let confirmedVideoDest: ExportDestination
             do {
+                // Capture user-confirmed target destination identity FIRST immediately after `.OK`,
+                // before any source inspection or subtitle staging (`P0-D`)!
+                confirmedVideoDest = try ExportDestination(url: outURL, protecting: state.protectedSourceURLs)
                 try checkSource()
-                _ = try ExportDestination(url: outURL, protecting: state.protectedSourceURLs)
                 if activeTab == .both {
                     let chosenDir = outURL.deletingLastPathComponent()
                     let chosenStem = outURL.deletingPathExtension().lastPathComponent
                         .replacingOccurrences(of: "_硬字幕", with: "")
-                    _ = try state.exportSubtitles(
+                        .replacingOccurrences(of: "_双语成片", with: "")
+                    let safeSubBase = HiggsfieldExportPreset.safeSubtitleBaseName(
+                        stem: chosenStem.isEmpty ? sanitizedBase : chosenStem,
+                        subtitleExtensions: selectedSubtitleExtensions,
+                        outputDir: chosenDir,
+                        protectedSources: state.protectedSourceURLs
+                    ).baseName
+                    stagedCompanions = try state.prepareSubtitleDeliveries(
                         to: chosenDir,
-                        baseName: chosenStem.isEmpty ? sanitizedBase : chosenStem,
+                        baseName: safeSubBase,
                         includeASS: includeASS,
                         includeSRT: includeSRT,
                         includeVTT: includeVTT,
                         includeTXT: includeTXT,
+                        includesVideo: true,
                         mode: exportMode,
                         reviewedCues: delivery.cues,
-                        revealInFinder: false
+                        allowOverwrite: false
                     )
                 }
             } catch {
@@ -4165,8 +4790,23 @@ struct ExportBurnSheet: View {
             let opts = burnOptions
             let rev = revealInFinder
             let trashOrig = trashOriginalAfterBurn
+            let persistGlobal = !appliedHiggsfieldPreset
             dismiss()
-            state.startBurnHardSubtitles(to: outURL, mode: m, preset: p, options: opts, sdrConsent: consent, reviewedCues: delivery.cues, trashOriginalAfterBurn: trashOrig, revealInFinder: rev)
+            state.startBurnHardSubtitles(
+                to: outURL,
+                mode: m,
+                preset: p,
+                options: opts,
+                sdrConsent: consent,
+                reviewedCues: delivery.cues,
+                companionSubtitles: stagedCompanions,
+                requiresCompanionSubtitles: activeTab == .both,
+                allowOverwrite: confirmedVideoDest.hasExistingFile,
+                confirmedDestination: confirmedVideoDest,
+                persistDefaultCodec: persistGlobal,
+                trashOriginalAfterBurn: trashOrig,
+                revealInFinder: rev
+            )
         }
     }
 }

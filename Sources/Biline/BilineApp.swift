@@ -53,6 +53,16 @@ final class BilineAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
+enum BilineEntryPoint {
+    @MainActor
+    static func main() {
+        if CommandLine.arguments.dropFirst().contains(BurnEncodingSession.workerFlag) {
+            BurnEncodingSession.runWorker()
+        }
+        BilineApp.main()
+    }
+}
+
 struct BilineApp: App {
     @NSApplicationDelegateAdaptor(BilineAppDelegate.self) var appDelegate
     @FocusedValue(\.activeAppState) private var focusedState
@@ -135,6 +145,16 @@ struct BilineMenuCommands: Commands {
             Button("切换时间轴磁吸 (N)") { focusedState?.toggleMagneticSnap() }
             Button("时间轴缩放至全片 (⇧Z)") { focusedState?.requestTimelineZoomFit() }
             Button("按人声波形吸附对齐") { focusedState?.snapAllCuesToWaveform() }
+            Divider()
+            Button("全片漏句检测与局部补转…") { focusedState?.openGapRescueSheet() }
+                .keyboardShortcut("g", modifiers: [.command, .shift])
+            Button("智能断句与碎句批量合并…") { focusedState?.openSmartMergeSheet() }
+                .keyboardShortcut("m", modifiers: [.command, .option])
+            Button("撤销上一次批量合并") { _ = focusedState?.undoLastCueBatchOperation() }
+                .keyboardShortcut("z", modifiers: [.command, .option])
+                .disabled(focusedState?.canUndoCueBatchOperation != true)
+            Button("仅局部补译与复审异常句…") { focusedState?.openPendingDeltaPolishSheet() }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
             Divider()
             Button("仅重译当前句") { focusedState?.retranslateSelectedCueOnly() }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
@@ -539,6 +559,16 @@ struct MainShellView: View {
         }
         .sheet(isPresented: $state.showTranslateSheet) {
             TranslateAndPolishSheet()
+                .environmentObject(state)
+                .preferredColorScheme(state.preferredSwiftUIScheme)
+        }
+        .sheet(isPresented: $state.showGapRescueSheet) {
+            GapRescueSheet()
+                .environmentObject(state)
+                .preferredColorScheme(state.preferredSwiftUIScheme)
+        }
+        .sheet(isPresented: $state.showSmartMergeSheet) {
+            SmartMergeReviewSheet()
                 .environmentObject(state)
                 .preferredColorScheme(state.preferredSwiftUIScheme)
         }

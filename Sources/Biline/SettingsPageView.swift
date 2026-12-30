@@ -19,6 +19,7 @@ struct SettingsPageView: View {
     @State private var showAlternateModels = false
     @State private var showCustomUpdateSource = false
     @State private var confirmClearAICache = false
+    @State private var showAllPendingReceipts = false
     @State private var managedWorkBytes: Int64 = 0
     @State private var inactiveWorkBytes: Int64 = 0
 
@@ -840,21 +841,90 @@ struct SettingsPageView: View {
                     )
                 }
 
-                // Budget utilization progress bar
+                // Budget utilization progress bar (confirmed spend + active/unresolved holds)
                 let limit = max(0.01, state.settings.monthlyBudgetLimitUSD)
-                let ratio = min(1.0, max(0.0, state.monthSpendUSD / limit))
+                let committedSpend = state.monthSpendUSD + state.heldMonthBudgetUSD
+                let ratio = min(1.0, max(0.0, committedSpend / limit))
                 VStack(alignment: .leading, spacing: 5) {
                     HStack {
                         Text("本月预算进度")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
+                        if state.heldMonthBudgetUSD > 0.000001 {
+                            PillBadge(
+                                text: String(format: "含待核/运行预留 $%.4f", state.heldMonthBudgetUSD),
+                                color: BilineTheme.warmGold
+                            )
+                        }
                         Spacer()
-                        Text(String(format: "剩余额度 $%.2f USD（已用 %.0f%%）", max(0, limit - state.monthSpendUSD), ratio * 100))
+                        Text(String(format: "剩余额度 $%.2f USD（已占 %.0f%%）", max(0, limit - committedSpend), ratio * 100))
                             .font(.system(size: 13.5, design: .monospaced))
                             .foregroundColor(ratio > 0.85 ? BilineTheme.red : BilineTheme.textSecondary)
                     }
                     ProgressView(value: ratio)
                         .tint(ratio > 0.85 ? BilineTheme.red : BilineTheme.warmGold)
+                }
+
+                let pendingReceipts = state.pendingBudgetReceipts
+                if !pendingReceipts.isEmpty {
+                    let visibleReceipts = showAllPendingReceipts
+                        ? pendingReceipts
+                        : Array(pendingReceipts.prefix(6))
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "clock.badge.exclamationmark")
+                                .font(.system(size: 12.5))
+                                .foregroundColor(BilineTheme.warmGold)
+                            Text("超时 / 中断待核回执（共 \(pendingReceipts.count) 笔 · 已暂占安全预算防重复扣费）")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(BilineTheme.paperWhite)
+                            Spacer()
+                            if pendingReceipts.count > 6 {
+                                Button(showAllPendingReceipts ? "收起至前 6 笔" : "展开全部 (\(pendingReceipts.count) 笔)") {
+                                    showAllPendingReceipts.toggle()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                        }
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 7) {
+                                ForEach(visibleReceipts) { item in
+                                    HStack(spacing: 8) {
+                                        Text("\(item.provider) · \(item.modelId)")
+                                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                            .foregroundColor(BilineTheme.paperWhite)
+                                        Text(String(format: "预留 $%.4f", item.reservedUSD))
+                                            .font(.system(size: 11.5, design: .monospaced))
+                                            .foregroundColor(BilineTheme.warmGold)
+                                        if !item.detail.isEmpty {
+                                            Text(item.detail)
+                                                .font(.system(size: 11))
+                                                .foregroundColor(BilineTheme.textMuted)
+                                                .lineLimit(1)
+                                        }
+                                        Spacer()
+                                        Button("核实未扣费 · 释放") {
+                                            state.reconcilePendingBudgetReceipt(item, didCharge: false)
+                                        }
+                                        .buttonStyle(.bordered)
+                                        .controlSize(.mini)
+                                        Button("核实已扣费 · 入账") {
+                                            state.reconcilePendingBudgetReceipt(item, didCharge: true)
+                                        }
+                                        .buttonStyle(.borderedProminent)
+                                        .tint(BilineTheme.warmGoldDim)
+                                        .controlSize(.mini)
+                                    }
+                                }
+                            }
+                        }
+                        .frame(maxHeight: showAllPendingReceipts ? 240 : 185)
+                    }
+                    .padding(10)
+                    .background(BilineTheme.cardBg)
+                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 0.8))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
 
                 Divider().opacity(0.45)

@@ -132,6 +132,14 @@ public enum SimplifiedChineseConverter {
     ) -> (cues: [SubtitleCue], convertedCount: Int) {
         var convertedCount = 0
         let updated = cues.map { cue -> SubtitleCue in
+            if cue.isProtectedFromAutomatedOverwrite {
+                var protectedCopy = cue
+                if !protectedCopy.isLocked,
+                   protectedCopy.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    protectedCopy.targetText = protectedCopy.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                return protectedCopy
+            }
             var copy = cue
             let raw = copy.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             let clean = convertTraditionalToSimplified ? toSimplified(raw) : raw
@@ -153,6 +161,7 @@ public enum SimplifiedChineseConverter {
     public static func convertASRCuesToSimplified(_ cues: [SubtitleCue]) -> (cues: [SubtitleCue], convertedCount: Int) {
         var convertedCount = 0
         let updated = cues.map { cue -> SubtitleCue in
+            guard !cue.isProtectedFromAutomatedOverwrite else { return cue }
             var copy = cue
             let converted = toSimplified(copy.sourceText)
             if converted != copy.sourceText {

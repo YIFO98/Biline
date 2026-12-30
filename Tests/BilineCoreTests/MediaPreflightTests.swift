@@ -50,8 +50,14 @@ final class MediaPreflightTests: XCTestCase {
             XCTFail("Unconfirmed export")
         } catch MediaPreflightError.needsSDRConsent {}
         XCTAssertEqual(try Data(contentsOf:target),sentinel)
+        do {
+            _ = try await SubtitleBurner.burnHardSubtitlesNative(sourceVideoURL:pq,outputVideoURL:target,
+                                                               cues:[],preset:.warmAmberDefault,sdrConsent:report.consent)
+            XCTFail("SDR consent alone must never authorize overwriting an existing file")
+        } catch ExportDestination.ExportError.existingFileCollision {}
+        XCTAssertEqual(try Data(contentsOf:target),sentinel)
         let output = try await SubtitleBurner.burnHardSubtitlesNative(sourceVideoURL:pq,outputVideoURL:target,
-                            cues:[],preset:.warmAmberDefault,sdrConsent:report.consent)
+                            cues:[],preset:.warmAmberDefault,sdrConsent:report.consent,allowOverwrite:true)
         XCTAssertGreaterThan(output.frameCount,0)
         let delivery = try await MediaPreflight.inspect(target)
         XCTAssertTrue(delivery.signal.label.contains("709"))

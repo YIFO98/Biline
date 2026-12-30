@@ -82,6 +82,8 @@ final class StyleImageCache {
         let text: String
         let source: String
         let preset: SubtitleStylePreset
+        let mode: SubtitleExportMode
+        let verticalOffsetAt1080p: Double?
     }
     private var entries: [(Key, StylePreviewImage?)] = []
 
@@ -89,8 +91,15 @@ final class StyleImageCache {
 
     func image(_ cue: SubtitleCue?, input: WidthInputs) -> StylePreviewImage? {
         guard let cue else { return nil }
-        let key = Key(project: input.projectID, canvas: input.canvas, text: cue.targetText,
-                      source: cue.sourceText, preset: input.preset)
+        let key = Key(
+            project: input.projectID,
+            canvas: input.canvas,
+            text: cue.targetText,
+            source: cue.sourceText,
+            preset: input.preset,
+            mode: input.mode,
+            verticalOffsetAt1080p: cue.verticalOffsetAt1080p
+        )
         if let hit = entries.first(where: { $0.0 == key }) { return hit.1 }
         let result = StylePreviewImage.render(cue, input: input)
         if entries.count == 2 { entries.removeFirst() }

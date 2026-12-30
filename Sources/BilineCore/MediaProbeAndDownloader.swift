@@ -343,7 +343,7 @@ public enum WaveformExtractor {
             AVLinearPCMIsNonInterleaved: false,
         ]
         let output = AVAssetReaderTrackOutput(track: track, outputSettings: outputSettings)
-        output.alwaysCopiesSampleData = false
+        output.alwaysCopiesSampleData = true
         reader.add(output)
         guard reader.startReading() else {
             throw reader.error ?? NSError(domain: "Biline.Waveform", code: 1, userInfo: [NSLocalizedDescriptionKey: "音频波形读取启动失败"])
@@ -354,19 +354,26 @@ public enum WaveformExtractor {
         peaks.reserveCapacity(Int(durationSec * bucketsPerSecond) + 16)
         var currentMax: Float = 0
         var countInBucket = 0
+        var scratchInt16: [Int16] = []
 
         while let sampleBuffer = output.copyNextSampleBuffer() {
             if Task.isCancelled { reader.cancelReading(); throw CancellationError() }
             guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-            var length = 0
-            var dataPtr: UnsafeMutablePointer<Int8>?
-            let status = CMBlockBufferGetDataPointer(blockBuffer, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &dataPtr)
-            guard status == kCMBlockBufferNoErr, let dataPtr, length > 0 else { continue }
+            let totalBytes = CMBlockBufferGetDataLength(blockBuffer)
+            let validBytes = totalBytes - (totalBytes % MemoryLayout<Int16>.size)
+            guard validBytes >= MemoryLayout<Int16>.size else { continue }
 
-            let sampleCount = length / MemoryLayout<Int16>.size
-            let int16Ptr = UnsafeRawPointer(dataPtr).bindMemory(to: Int16.self, capacity: sampleCount)
+            let sampleCount = validBytes / MemoryLayout<Int16>.size
+            if scratchInt16.count < sampleCount {
+                scratchInt16 = [Int16](repeating: 0, count: max(sampleCount, 8_192))
+            }
+            let copyStatus = scratchInt16.withUnsafeMutableBytes { rawBuf -> OSStatus in
+                guard let dst = rawBuf.baseAddress else { return -1 }
+                return CMBlockBufferCopyDataBytes(blockBuffer, atOffset: 0, dataLength: validBytes, destination: dst)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { continue }
             for i in 0..<sampleCount {
-                let amp = abs(Float(int16Ptr[i])) / 32768.0
+                let amp = abs(Float(scratchInt16[i])) / 32768.0
                 if amp > currentMax { currentMax = amp }
                 countInBucket += 1
                 if countInBucket >= samplesPerBucket {

@@ -22,7 +22,8 @@ public struct StylePreviewImage: Sendable {
         let scale = min(canvas.width, canvas.height) / 1080
         guard !tracks.isEmpty, canvas.width <= 65_536, canvas.height <= 65_536 else { return nil }
 
-        let bottom: CGFloat = CGFloat(preset.bottomMarginAt1080p) * scale
+        let effectiveBottomAt1080p = max(12.0, min(720.0, preset.bottomMarginAt1080p + (cue.verticalOffsetAt1080p ?? 0.0)))
+        let bottom: CGFloat = CGFloat(effectiveBottomAt1080p) * scale
         let lineGap: CGFloat = tracks.count > 1 ? CGFloat(preset.lineSpacing) * scale : 0
         let textHeight: CGFloat = tracks.reduce(lineGap) { $0 + $1.lineHeight }
         let topPad: CGFloat = CGFloat(2 * preset.chineseTop.outlineWidth + 5 * preset.chineseTop.shadowDepth + 12)

@@ -275,21 +275,60 @@ extension OfflineWorkflowTests {
     }
 
     func testEditorialDoesNotDoubleCountThePreviousWindow() async throws {
-        let store = try SQLiteStore(path: ":memory:")
-        let project = BilineProject(title: "budget", videoSummary: "consistent")
-        let cues = fixture(count: 24)
-        try store.saveProjectSnapshot(project, cues: cues, creating: true)
         let keys = InMemoryAPIKeyStore(initial: [.openAI: "fixture"])
-        let mock = MockHTTPTransport { _,_ in try Self.reply(12) }
-        let engine = EditorialPolishPipeline(store: store, keyStore: keys, transport: mock)
-        let cost = ModelPricing.find(provider:.openAI, modelId:"gpt-5.4-mini")
+        let cost = ModelPricing.find(provider: .openAI, modelId: "gpt-5.4-mini")
             .costUSD(inputTokens: 100, cachedInputTokens: 0, outputTokens: 100)
-        var settings = AppSettings()
-        settings.monthlyBudgetLimitUSD = cost * 2
-        let done = try await engine.polishCues(project: project, cues: cues, glossary: [], provider: .openAI,
-            modelId: "gpt-5.4-mini", style: .cinemaFlow, fixObviousASRTypos: false, settings: settings, windowSize: 12)
-        XCTAssertEqual(done.1.apiCalledChunks, 2)
-        XCTAssertEqual(try store.monthSpendUSD(), 2 * cost, accuracy: 1e-9)
+
+        func runWithLimit(_ limit: Double) async throws -> (holds: [Double], calls: Int, spend: Double, held: Double, doneCount: Int, stoppedByBudget: Bool) {
+            let store = try SQLiteStore(path: ":memory:")
+            let project = BilineProject(title: "budget", videoSummary: "consistent")
+            let cues = fixture(count: 24)
+            try store.saveProjectSnapshot(project, cues: cues, creating: true)
+            let holdLock = NSLock()
+            var observedHolds: [Double] = []
+            let mock = MockHTTPTransport { _, _ in
+                let h = try store.heldBudgetUSD()
+                holdLock.lock(); observedHolds.append(h); holdLock.unlock()
+                return try Self.reply(12)
+            }
+            let engine = EditorialPolishPipeline(store: store, keyStore: keys, transport: mock)
+            var settings = AppSettings()
+            settings.monthlyBudgetLimitUSD = limit
+            let done = try await engine.polishCues(
+                project: project, cues: cues, glossary: [], provider: .openAI,
+                modelId: "gpt-5.4-mini", style: .cinemaFlow, fixObviousASRTypos: false,
+                settings: settings, windowSize: 12
+            )
+            let doneCount = done.0.filter { !$0.targetText.isEmpty }.count
+            return (observedHolds, done.1.apiCalledChunks, try store.monthSpendUSD(), try store.heldBudgetUSD(), doneCount, done.1.stoppedByBudgetGuard)
+        }
+
+        // Control 1 (original micro-budget): must send 0 requests when budget cannot cover 1 full window hold.
+        let micro = try await runWithLimit(cost * 2)
+        XCTAssertEqual(micro.calls, 0)
+        XCTAssertEqual(micro.spend, 0, accuracy: 1e-12)
+        XCTAssertTrue(micro.stoppedByBudget)
+
+        // Derive exact threshold from 1 full pre-send hold + 1 settled chunk cost (strictly < sum of both holds!).
+        let pilot = try await runWithLimit(5.0)
+        XCTAssertEqual(pilot.holds.count, 2)
+        let threshold = max(pilot.holds[0], pilot.holds[1] + cost)
+        XCTAssertLessThan(threshold, pilot.holds.reduce(0, +))
+
+        // Main assertion (just above threshold): window 1's hold is released once settled, so both windows succeed and charge 2 * cost.
+        let exact = try await runWithLimit(threshold + 1e-8)
+        XCTAssertEqual(exact.calls, 2)
+        XCTAssertEqual(exact.doneCount, 24)
+        XCTAssertEqual(exact.spend, 2 * cost, accuracy: 1e-9)
+        XCTAssertEqual(exact.held, 0, accuracy: 1e-12)
+        XCTAssertFalse(exact.stoppedByBudget)
+
+        // Control 2 (just below threshold): window 1 succeeds and window 2 stops cleanly before sending.
+        let under = try await runWithLimit(threshold - 1e-7)
+        XCTAssertEqual(under.calls, 1)
+        XCTAssertEqual(under.doneCount, 12)
+        XCTAssertEqual(under.spend, cost, accuracy: 1e-9)
+        XCTAssertTrue(under.stoppedByBudget)
     }
 }
 
@@ -352,31 +391,72 @@ extension OfflineWorkflowTests {
 
 extension OfflineWorkflowTests {
     func testInvalidReplyWithReportedUsageIsChargedBeforeRetry() async throws {
-        for editorial in [true,false] {
+        let keys = InMemoryAPIKeyStore(initial: [.openAI: "fixture"])
+        let cost = ModelPricing.find(provider: .openAI, modelId: "gpt-5.4-mini")
+            .costUSD(inputTokens: 100, cachedInputTokens: 0, outputTokens: 100)
+
+        func runBadReply(editorial: Bool, limit: Double) async throws -> (holds: [Double], calls: Int, spend: Double, held: Double, pending: Int, cuesUnchanged: Bool, hitBudget: Bool) {
             let store = try SQLiteStore(path: ":memory:")
-            let project = BilineProject(title:"reported")
+            let project = BilineProject(title: "reported")
             let cues = fixture(count: 2)
             try store.saveProjectSnapshot(project, cues: cues, creating: true)
-            let keys = InMemoryAPIKeyStore(initial: [.openAI: "fixture"])
-            let mock = MockHTTPTransport { call,_ in try Self.reply(call == 1 ? 1 : 2, usage: 100) }
-            let cost = ModelPricing.find(provider:.openAI, modelId:"gpt-5.4-mini")
-                .costUSD(inputTokens: 100, cachedInputTokens: 0, outputTokens: 100)
+            let holdLock = NSLock()
+            var holds: [Double] = []
+            let mock = MockHTTPTransport { call, _ in
+                let h = try store.heldBudgetUSD()
+                holdLock.lock(); holds.append(h); holdLock.unlock()
+                return try Self.reply(call == 1 ? 1 : 2, usage: 100)
+            }
             var settings = AppSettings()
-            settings.monthlyBudgetLimitUSD = cost * 0.9
+            settings.monthlyBudgetLimitUSD = limit
+            var hitBudget = false
             do {
                 if editorial {
-                    _ = try await EditorialPolishPipeline(store: store, keyStore: keys, transport: mock)
+                    let res = try await EditorialPolishPipeline(store: store, keyStore: keys, transport: mock)
                         .polishCues(project: project, cues: cues, glossary: [], provider: .openAI, modelId: "gpt-5.4-mini",
                                     style: .cinemaFlow, fixObviousASRTypos: false, settings: settings)
+                    hitBudget = res.1.stoppedByBudgetGuard
                 } else {
                     _ = try await TranslationPipeline(store: store, keyStore: keys, transport: mock)
                         .translateCues(project: project, cues: cues, glossary: [], provider: .openAI, modelId: "gpt-5.4-mini", settings: settings)
                 }
-                XCTFail("A billable invalid response can exhaust the budget")
-            } catch TranslationError.budgetExceeded {}
-            XCTAssertEqual(mock.callCount, 1)
-            XCTAssertEqual(try store.monthSpendUSD(), cost, accuracy: 1e-9)
-            XCTAssertEqual(store.loadCues(for: project.id), cues)
+            } catch TranslationError.budgetExceeded {
+                hitBudget = true
+            }
+            return (
+                holds,
+                mock.callCount,
+                try store.monthSpendUSD(),
+                try store.heldBudgetUSD(),
+                store.loadPendingBudgetReceipts().count,
+                store.loadCues(for: project.id) == cues,
+                hitBudget
+            )
+        }
+
+        for editorial in [true, false] {
+            // Negative control (original micro-budget): must block before attempt 1 (0 calls, $0 spend).
+            let micro = try await runBadReply(editorial: editorial, limit: cost * 0.9)
+            XCTAssertTrue(micro.hitBudget)
+            XCTAssertEqual(micro.calls, 0)
+            XCTAssertEqual(micro.spend, 0, accuracy: 1e-12)
+            XCTAssertTrue(micro.cuesUnchanged)
+
+            // Pilot with generous limit to derive exact per-service hold threshold.
+            let pilot = try await runBadReply(editorial: editorial, limit: 5.0)
+            XCTAssertEqual(pilot.holds.count, 2, "Expected 2 attempts when budget allows strict retry")
+            let threshold = pilot.holds[0] + cost * 0.4
+            XCTAssertLessThan(threshold, pilot.holds[1] + cost)
+
+            // Main assertion (A3): attempt 1 passes hold, returns invalid reply with billable usage,
+            // settles `cost` immediately, and blocks attempt 2 with zero bad cues written.
+            let controlled = try await runBadReply(editorial: editorial, limit: threshold)
+            XCTAssertTrue(controlled.hitBudget, "A billable invalid response must exhaust the budget before retry")
+            XCTAssertEqual(controlled.calls, 1)
+            XCTAssertEqual(controlled.spend, cost, accuracy: 1e-9)
+            XCTAssertEqual(controlled.held, 0, accuracy: 1e-12)
+            XCTAssertEqual(controlled.pending, 0)
+            XCTAssertTrue(controlled.cuesUnchanged)
         }
     }
 }

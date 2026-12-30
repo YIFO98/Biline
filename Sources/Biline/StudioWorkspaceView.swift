@@ -105,7 +105,9 @@ struct StudioWorkspaceView: View {
     private var canPreviewStyle: Bool {
         state.activeProject != nil && !state.showCinemaPreview
             && !state.showExportSheet && !state.showSettingsSheet && !state.showImportSheet
-            && !state.showTranslateSheet && !state.showTranscribeSheet && state.pendingCostGate == nil
+            && !state.showTranslateSheet && !state.showTranscribeSheet
+            && !state.showGapRescueSheet && !state.showSmartMergeSheet
+            && state.pendingCostGate == nil
     }
 
     var body: some View {
@@ -687,6 +689,94 @@ struct StudioWorkspaceView: View {
                         }
                     }
                 }
+
+                // Row 3: Quick Automation & Delta Review Strip (Gap Rescue · Smart Fragment Merge · Undo · Delta Polish)
+                if !state.cues.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 5) {
+                            if state.activeProject?.videoPath != nil {
+                                Button {
+                                    state.openGapRescueSheet()
+                                } label: {
+                                    HStack(spacing: 3.5) {
+                                        Image(systemName: "waveform.badge.magnifyingglass")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text(state.suspectedDialogueGapCount > 0 ? "查漏补转 \(state.suspectedDialogueGapCount)" : "查漏补转")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                    }
+                                    .foregroundColor(state.suspectedDialogueGapCount > 0 ? BilineTheme.warmGold : BilineTheme.paperWhite)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(state.suspectedDialogueGapCount > 0 ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                                .help("扫描全片片头与片中疑似漏转对白（支持英/韩/日混剪 · ⇧⌘G），本机预听并局部补转")
+                            }
+
+                            Button {
+                                state.openSmartMergeSheet()
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: "arrow.triangle.merge")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("碎句合并")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundColor(BilineTheme.paperWhite)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(BilineTheme.cardBg)
+                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                            .help("智能识别超短孤词、被拆断专名与相邻微短句（⌥⌘M），批量预览双语与宽度后一键合并")
+
+                            if state.canUndoCueBatchOperation {
+                                Button {
+                                    _ = state.undoLastCueBatchOperation()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "arrow.uturn.backward")
+                                            .font(.system(size: 10, weight: .semibold))
+                                        Text("撤销合并")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                    }
+                                    .foregroundColor(BilineTheme.warmGold)
+                                    .padding(.horizontal, 7.5)
+                                    .padding(.vertical, 3.5)
+                                    .background(BilineTheme.warmGold.opacity(0.12))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                                .help((state.latestCueBatchUndoLabel ?? "撤销上一次批量合并") + "（⌥⌘Z · 最多保留 8 步）")
+                            }
+
+                            if state.pendingDeltaReviewCount > 0 && !state.isChineseDirectMode {
+                                Button {
+                                    state.openPendingDeltaPolishSheet()
+                                } label: {
+                                    HStack(spacing: 3.5) {
+                                        Image(systemName: "sparkles")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                        Text("局部复审 \(state.pendingDeltaReviewCount)")
+                                            .font(.system(size: 11.5, weight: .semibold))
+                                    }
+                                    .foregroundColor(BilineTheme.teal)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3.5)
+                                    .background(BilineTheme.teal.opacity(0.14))
+                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.teal.opacity(0.45), lineWidth: 0.7))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.plain)
+                                .help("仅把新增未译句与合并/已改待复审句发给 AI 局部补译顺排，原已审句免重复扣费")
+                            }
+                        }
+                    }
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
@@ -788,32 +878,39 @@ struct StudioWorkspaceView: View {
                 .background(BilineTheme.teal.opacity(0.08))
             }
 
-            // Contextual Helper Card ONLY when user clicks the "超单行" filter chip (zero permanent clutter!)
-            if state.cueFilter == .overlong && state.overlongCueCount > 0 {
+            // Contextual Helper Card ONLY when user clicks the "超单行" filter chip (Separates True Overflow vs Char-Only!)
+            if state.cueFilter == .overlong && (state.overlongCueCount > 0 || state.qcSummary.widthOverflowCount > 0) {
                 Divider().background(BilineTheme.borderSubtle)
+                let realOver = state.qcSummary.widthOverflowCount
+                let charOnly = state.qcSummary.charLengthOnlyCount
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 6) {
-                        Image(systemName: "text.alignleft")
+                        Image(systemName: realOver > 0 ? "exclamationmark.triangle.fill" : "checkmark.shield.fill")
                             .font(.system(size: 11.5))
-                            .foregroundColor(BilineTheme.warmGold)
-                        Text("什么是「超单行」？（当前 \(state.overlongCueCount) 句）")
+                            .foregroundColor(realOver > 0 ? BilineTheme.red : BilineTheme.green)
+                        Text(realOver > 0
+                             ? "真实宽度越界 \(realOver) 句 · 字数偏长（未越界）\(charOnly) 句"
+                             : "实测烧录宽度 0 越界（这 \(charOnly) 句仅超建议字数上限，无需强拆）")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                         Spacer()
                     }
-                    Text("默认单行建议中文 ≤ \(state.activeProject?.customStyle.maxChineseCharsPerLine ?? 20) 字 / 英文 ≤ 46 字符，超出后烧录进画面可能折成两行。可选以下任一方式处理：")
+                    Text(realOver > 0
+                         ? "标有「真实越界」的条目在当前画幅会超出安全边距，建议在导出面板逐句缩小/拆句，或在右侧调小字号。"
+                         : "按当前画幅与字号实测 CoreText 像素宽度全部在安全区内，不会折行或裁切；仅在想追求更短句式时才需精简。")
                         .font(.system(size: 11))
                         .foregroundColor(BilineTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
-                        Button("一键智能拆成两句") {
-                            state.splitAllOverlongCues()
+                        if realOver > 0 {
+                            Button("去导出面板逐句修复越界") {
+                                state.showExportSheet = true
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(BilineTheme.warmGoldDim)
+                            .controlSize(.mini)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .tint(BilineTheme.warmGoldDim)
-                        .controlSize(.mini)
-
-                        Button("去「排版」调小字号/放宽上限") {
+                        Button("去「排版」调字号/上限") {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 state.showStyleInspector = true
                             }
@@ -826,7 +923,13 @@ struct StudioWorkspaceView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 9)
-                .background(BilineTheme.warmGold.opacity(0.07))
+                .background((realOver > 0 ? BilineTheme.red : BilineTheme.green).opacity(0.07))
+            }
+
+            // P1-2 Separated Smart QC Categories & Targeted Batch Repair Panel when viewing "待处理"
+            if state.cueFilter == .issues {
+                Divider().background(BilineTheme.borderSubtle)
+                issuesCategorizedRepairPanel
             }
 
             Divider().background(BilineTheme.border)
@@ -1024,8 +1127,135 @@ struct StudioWorkspaceView: View {
         case .polished: return state.polishedCueCount
         case .overlong: return state.overlongCueCount
         case .glossary: return state.qcSummary.glossaryAffectedCount
-        case .issues: return state.cues.filter { !$0.flags.isEmpty }.count
+        case .issues: return state.issueCount(for: .all)
         }
+    }
+
+    private var issuesCategorizedRepairPanel: some View {
+        let qc = state.qcSummary
+        return VStack(alignment: .leading, spacing: 7) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(CueIssueCategory.allCases) { cat in
+                        let cnt = state.issueCount(for: cat)
+                        let active = state.selectedIssueCategory == cat
+                        let chipColor: Color = {
+                            if cat == .widthOverflow { return cnt > 0 ? BilineTheme.red : BilineTheme.green }
+                            if cat == .overlap && cnt > 0 { return BilineTheme.red }
+                            if cat == .needsReview && cnt > 0 { return BilineTheme.teal }
+                            return BilineTheme.warmGold
+                        }()
+                        Button {
+                            state.selectedIssueCategory = cat
+                        } label: {
+                            Text("\(cat.rawValue) \(cnt)")
+                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
+                                .foregroundColor(active ? chipColor : (cat == .widthOverflow && cnt == 0 ? BilineTheme.green : BilineTheme.textSecondary))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(active ? chipColor.opacity(0.15) : BilineTheme.cardBg)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if state.activeProject?.videoPath != nil {
+                        Button {
+                            state.openGapRescueSheet()
+                        } label: {
+                            Text("疑似漏词 \(state.suspectedDialogueGapCount)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(BilineTheme.warmGold)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3.5)
+                                .background(BilineTheme.warmGold.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            // Category-specific 1-click batch repair bar
+            HStack(spacing: 6) {
+                switch state.selectedIssueCategory {
+                case .widthOverflow:
+                    if qc.widthOverflowCount == 0 {
+                        Text("烧录安全宽度越界为 0（无需拆句）；片尾若有原画大字可在导出页抽检遮挡。")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BilineTheme.green)
+                        Spacer()
+                        Button("导出前遮挡预检") { state.showExportSheet = true }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                    } else {
+                        Text("发现 \(qc.widthOverflowCount) 句超出当前画幅安全宽度：")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(BilineTheme.red)
+                        Spacer()
+                        Button("逐句缩小 / 拆句") { state.showExportSheet = true }
+                            .buttonStyle(.borderedProminent).tint(BilineTheme.warmGoldDim).controlSize(.mini)
+                    }
+                case .needsReview:
+                    Text("新增未译 \(state.untranslatedCueIndices.count) 句 · 合并/改动待复审 \(state.pendingModifiedReviewIndices.count) 句")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    if state.pendingModifiedReviewIndices.count > 0 {
+                        Button("全标已确认 ($0)") { state.confirmAllPendingMergedCues() }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                    }
+                    if state.pendingDeltaReviewCount > 0 && !state.isChineseDirectMode {
+                        Button("局部补译复审") { state.openPendingDeltaPolishSheet() }
+                            .buttonStyle(.borderedProminent).tint(BilineTheme.teal).controlSize(.mini)
+                    }
+                case .tooShort:
+                    Text("短于 0.75s 共 \(qc.tooShortCount) 条（推荐合并相邻碎句，或向后延展静音尾停）")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    Button("延展尾停 ($0)") { _ = state.extendShortCuesIntoSafeTrailingSilence() }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                    Button("智能碎句合并") { state.openSmartMergeSheet() }
+                        .buttonStyle(.borderedProminent).tint(BilineTheme.warmGoldDim).controlSize(.mini)
+                case .overlap:
+                    Text("相邻时间重叠 \(qc.overlapCount) 处")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    Button("一键防重叠 ($0)") { state.fixAllOverlaps() }
+                        .buttonStyle(.borderedProminent).tint(BilineTheme.green).controlSize(.mini)
+                case .charLength:
+                    Text("这 \(qc.charLengthOnlyCount) 句仅超字数建议，实测画幅烧录 0 越界，不强制拆句。")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                case .highCPS:
+                    Text("阅读速度 >11.5 字/秒共 \(qc.highCPSCount) 句（紧凑教学口播常见，无越界无需强拆）")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Spacer()
+                    Button("碎句合并") { state.openSmartMergeSheet() }
+                        .buttonStyle(.bordered).controlSize(.mini)
+                case .all:
+                    Text("真越界 \(qc.widthOverflowCount) · 待审 \(state.pendingDeltaReviewCount) · 短句 \(qc.tooShortCount) · 重叠 \(qc.overlapCount) · 字数提醒 \(qc.charLengthOnlyCount)")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(BilineTheme.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    if qc.tooShortCount > 0 {
+                        Button("碎句合并") { state.openSmartMergeSheet() }
+                            .buttonStyle(.bordered).controlSize(.mini)
+                    }
+                    if state.pendingDeltaReviewCount > 0 && !state.isChineseDirectMode {
+                        Button("局部复审") { state.openPendingDeltaPolishSheet() }
+                            .buttonStyle(.borderedProminent).tint(BilineTheme.teal).controlSize(.mini)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(BilineTheme.panelBg.opacity(0.92))
     }
 
 }
@@ -1041,10 +1271,19 @@ struct CueRowCard: View {
     var isChecked: Bool = false
     var onToggleCheck: (() -> Void)? = nil
 
+    private enum EditFieldKind: Hashable {
+        case target
+        case source
+    }
+    @FocusState private var focusedField: EditFieldKind?
+
     var body: some View {
         let hasOverlap = cue.flags.contains(.overlap)
-        let isOverlong = cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)
-        let isUntranslated = cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasRealOverflow = cue.flags.contains(.widthOverflow)
+        let isCharLongOnly = (cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)) && !hasRealOverflow
+        let isOverlong = hasRealOverflow || isCharLongOnly
+        let reviewState = cue.effectiveReviewState
+        let isUntranslated = reviewState == .untranslated
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if isMultiSelectMode {
@@ -1080,24 +1319,30 @@ struct CueRowCard: View {
                         .clipShape(Capsule())
                 }
                 Spacer()
-                if isUntranslated {
-                    Text("未译")
-                        .font(.system(size: 11.5))
-                        .foregroundColor(BilineTheme.textMuted)
-                }
-                if cue.isPolished {
+                switch reviewState {
+                case .untranslated:
+                    PillBadge(text: "新增未译", color: BilineTheme.warmGold)
+                case .needsPolishReview:
+                    PillBadge(text: cue.mergeOrigin != nil ? "合并待审" : "已改待审", color: BilineTheme.warmGold)
+                case .aiPolished:
                     PillBadge(text: "已审校", color: BilineTheme.teal)
+                case .humanConfirmed:
+                    PillBadge(text: "人工确认", color: BilineTheme.green)
+                case .draftTranslated:
+                    EmptyView()
                 }
                 if cue.flags.contains(.glossaryAffected) {
                     PillBadge(text: "术语待更", color: BilineTheme.purple)
                 }
 
-                if isOverlong {
+                if hasRealOverflow {
+                    PillBadge(text: "真实越界", color: BilineTheme.red)
+                } else if isCharLongOnly {
                     HStack(spacing: 3) {
-                        PillBadge(text: cue.flags.contains(.zhTooLong) ? "\(cue.targetText.count)字 · 易折行" : "原文较长", color: BilineTheme.warmGold)
-                        BilineInfoTip(text: "字数偏长可能折成两行：可点「拆句」、精简文字，或在右侧「排版」调小字号。")
+                        PillBadge(text: cue.flags.contains(.zhTooLong) ? "\(cue.targetText.count)字·未越界" : "原文长·未越界", color: BilineTheme.warmGold)
+                        BilineInfoTip(text: "字数高于建议上限，但当前画幅烧录宽度实测未越界，无需强制拆句。")
                     }
-                } else if !cue.targetText.isEmpty {
+                } else if !isUntranslated && !cue.targetText.isEmpty {
                     Text("\(cue.targetText.count)字")
                         .font(.system(size: 11.5, design: .monospaced))
                         .foregroundColor(BilineTheme.textMuted)
@@ -1110,9 +1355,19 @@ struct CueRowCard: View {
 
             if isSelected && !isMultiSelectMode {
                 TextField("中文译文…", text: Binding(
-                    get: { cue.targetText },
-                    set: { var copy = cue; copy.targetText = $0; state.updateCue(copy) }
+                    get: { state.cues.first(where: { $0.id == cue.id })?.targetText ?? cue.targetText },
+                    set: { state.updateCueTextInline(id: cue.id, targetText: $0) }
                 ))
+                .focused($focusedField, equals: .target)
+                .onSubmit {
+                    focusedField = nil
+                    state.commitInlineCueEdit(id: cue.id, clearPins: true)
+                }
+                .onExitCommand {
+                    state.cancelInlineCueEdit(id: cue.id)
+                    focusedField = nil
+                }
+                .accessibilityLabel("中文字幕编辑框 #\(cue.index)")
                 .textFieldStyle(.plain)
                 .font(.system(size: 14.5, weight: .semibold))
                 .foregroundColor(BilineTheme.warmGold)
@@ -1122,9 +1377,19 @@ struct CueRowCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
 
                 TextField("原文…", text: Binding(
-                    get: { cue.sourceText },
-                    set: { var copy = cue; copy.sourceText = $0; state.updateCue(copy) }
+                    get: { state.cues.first(where: { $0.id == cue.id })?.sourceText ?? cue.sourceText },
+                    set: { state.updateCueTextInline(id: cue.id, sourceText: $0) }
                 ))
+                .focused($focusedField, equals: .source)
+                .onSubmit {
+                    focusedField = nil
+                    state.commitInlineCueEdit(id: cue.id, clearPins: true)
+                }
+                .onExitCommand {
+                    state.cancelInlineCueEdit(id: cue.id)
+                    focusedField = nil
+                }
+                .accessibilityLabel("原文编辑框 #\(cue.index)")
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .foregroundColor(BilineTheme.paperWhite)
@@ -1132,6 +1397,43 @@ struct CueRowCard: View {
                 .padding(.vertical, 4)
                 .background(BilineTheme.canvasBg.opacity(0.7))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
+                .onChange(of: focusedField) { oldFocus, newFocus in
+                    if newFocus != nil {
+                        state.beginInlineCueEdit(id: cue.id)
+                    } else if oldFocus != nil {
+                        state.commitInlineCueEdit(id: cue.id, clearPins: true)
+                    }
+                }
+
+                if reviewState == .needsPolishReview {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.triangle.merge")
+                            .font(.system(size: 10))
+                            .foregroundColor(BilineTheme.warmGold)
+                        Text(cue.mergeOrigin != nil ? "已由 \(cue.mergeOrigin!.mergedCount) 条碎句智能并合（待复审或直接确认）" : "原文已修改，建议核对译文或局部复审")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundColor(BilineTheme.warmGold)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("人工确认 ($0)") {
+                            state.markCueHumanConfirmed(id: cue.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        if !state.isChineseDirectMode {
+                            Button("局部复审") {
+                                state.requestPendingDeltaPolish(onlyCueIds: [cue.id])
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(BilineTheme.teal)
+                            .controlSize(.mini)
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(BilineTheme.warmGold.opacity(0.09))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
 
                 if cue.isPolished {
                     VStack(alignment: .leading, spacing: 4) {
