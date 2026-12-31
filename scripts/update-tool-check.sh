@@ -5,12 +5,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+trap '/usr/bin/trash "$TMP_DIR"' EXIT
 
-KEYS_JSON="$TMP_DIR/keys.json"
-swift "$ROOT_DIR/scripts/update-tool.swift" keygen --json > "$KEYS_JSON"
-PRIV_KEY="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["privateKey"])' "$KEYS_JSON")"
-PUB_KEY="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["publicKey"])' "$KEYS_JSON")"
+# A disposable test pair stays in memory. Never put a private key in the
+# test directory or inherit a signing identity from the release environment.
+KEYS_JSON="$(swift "$ROOT_DIR/scripts/update-tool.swift" keygen --json)"
+PRIV_KEY="$(printf '%s' "$KEYS_JSON" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["privateKey"])')"
+PUB_KEY="$(printf '%s' "$KEYS_JSON" | python3 -B -c 'import json, sys; print(json.load(sys.stdin)["publicKey"])')"
+unset KEYS_JSON
 
 SAMPLE_ZIP="$TMP_DIR/Biline-0.1.0.zip"
 printf 'biline-synthetic-release-archive-v0.1.0\n' > "$SAMPLE_ZIP"
@@ -25,6 +27,7 @@ BILINE_UPDATE_PRIVATE_KEY="$PRIV_KEY" swift "$ROOT_DIR/scripts/update-tool.swift
     --repo "YIFO98/Biline" \
     --output "$MANIFEST" \
     --require-signature
+unset PRIV_KEY
 
 swift "$ROOT_DIR/scripts/update-tool.swift" verify \
     --zip "$SAMPLE_ZIP" \

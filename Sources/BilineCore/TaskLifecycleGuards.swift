@@ -310,7 +310,7 @@ public enum TaskLifecycleGuards {
             throw NSError(
                 domain: "Biline.Batch",
                 code: 15,
-                userInfo: [NSLocalizedDescriptionKey: "排队期间计费阶段或模型已变化（原 \(oldCount) 句 → 现 \(newCount) 句），需重新确认报价后继续。"]
+                userInfo: [NSLocalizedDescriptionKey: "计费步骤或模型有变（原 \(oldCount) 句 → 现 \(newCount) 句），请重新确认报价。"]
             )
         }
 
@@ -338,21 +338,21 @@ public enum TaskLifecycleGuards {
             throw NSError(
                 domain: "Biline.Batch",
                 code: 15,
-                userInfo: [NSLocalizedDescriptionKey: "排队期间原命中的免费缓存已失效（\(newlyUncachedCount) 句转为新增付费，原 \(oldCount) 句 → 现 \(newCount) 句），已暂停发送，请重新确认报价。"]
+                userInfo: [NSLocalizedDescriptionKey: "缓存失效，新增 \(newlyUncachedCount) 句付费（原 \(oldCount) 句 → 现 \(newCount) 句），已暂停，请重新确认。"]
             )
         }
         if unauthorizedNewCueCount > 0 {
             throw NSError(
                 domain: "Biline.Batch",
                 code: 15,
-                userInfo: [NSLocalizedDescriptionKey: "排队期间字幕轨或待付费范围已变更（原 \(oldCount) 句 → 现 \(newCount) 句，含 \(unauthorizedNewCueCount) 句未获准新付费目标），已暂停发送，请重新确认。"]
+                userInfo: [NSLocalizedDescriptionKey: "新增 \(unauthorizedNewCueCount) 句未授权付费（原 \(oldCount) 句 → 现 \(newCount) 句），已暂停，请重新确认。"]
             )
         }
         if rewrittenCueCount > 0 {
             throw NSError(
                 domain: "Biline.Batch",
                 code: 15,
-                userInfo: [NSLocalizedDescriptionKey: "排队期间已有 \(rewrittenCueCount) 句正文改写形成新的付费请求（原 \(oldCount) 句 → 现 \(newCount) 句），已暂停发送，请重新确认。"]
+                userInfo: [NSLocalizedDescriptionKey: "改稿后 \(rewrittenCueCount) 句需付费（原 \(oldCount) 句 → 现 \(newCount) 句），已暂停，请重新确认。"]
             )
         }
         if liveEstimate.estimatedCostUSD > confirmed.confirmedCostCeilingUSD + 1e-9 {
@@ -360,7 +360,7 @@ public enum TaskLifecycleGuards {
                 domain: "Biline.Batch",
                 code: 15,
                 userInfo: [NSLocalizedDescriptionKey: String(
-                    format: "排队期间预计费用上界升高（原 $%.4f → 现 $%.4f，原 %d 句 → 现 %d 句），已暂停发送，请重新确认。",
+                    format: "预计上限 $%.4f → $%.4f（原 %d 句 → 现 %d 句），已暂停，请重新确认。",
                     confirmed.confirmedCostCeilingUSD,
                     liveEstimate.estimatedCostUSD,
                     oldCount,
@@ -751,7 +751,7 @@ public enum TaskLifecycleGuards {
                     throw NSError(
                         domain: "Biline.Export",
                         code: 41,
-                        userInfo: [NSLocalizedDescriptionKey: "暂存的 ASS 字幕文件不含任何可见 Dialogue 事件，已阻止交付空白字幕。"]
+                        userInfo: [NSLocalizedDescriptionKey: "ASS 中没有可见字幕，已停止导出。"]
                     )
                 }
             } else if ext == "srt" {
@@ -822,7 +822,7 @@ public enum TaskLifecycleGuards {
         }
         if includesVideo {
             if hasSaveProblem {
-                return ExportPlanValidation(canExecute: false, blockingReason: "当前工程存在未解决的版本冲突，请先另存草稿或重载后再烧录。")
+                return ExportPlanValidation(canExecute: false, blockingReason: "工程版本冲突，请先另存或重载再烧录。")
             }
             if !hasVideo {
                 return ExportPlanValidation(canExecute: false, blockingReason: "当前工程缺少本地源视频文件，无法烧录硬字幕。")
@@ -846,7 +846,7 @@ public enum TaskLifecycleGuards {
                 return ExportPlanValidation(canExecute: false, blockingReason: "没有字幕能落到视频输出帧，请检查字幕起止时间。")
             }
             return ExportPlanValidation(canExecute: false, blockingReason: delivery.followsVisibleTracks
-                ? "当前轨道和导出模式下没有可见字幕，请检查轨道开关和字幕内容。"
+                ? "没有可见字幕，请检查轨道和导出模式。"
                 : "当前语言和标点设置下没有可导出的字幕文字。")
         }
         return ExportPlanValidation(canExecute: true, blockingReason: nil)

@@ -157,7 +157,7 @@ struct StudioWorkspaceView: View {
                     Image(systemName: "square.stack.3d.up")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(BilineTheme.warmGold)
-                    Text("正在工作台精修批量视频「\(item.title)」· 可改字幕、重新对轴、重译或调样式（改动自动保存）")
+                    Text("正在编辑「\(item.title)」· 自动保存")
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
                         .lineLimit(1)
@@ -174,7 +174,7 @@ struct StudioWorkspaceView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
 
-                    Button("锁定独立样式并返回") {
+                    Button("锁定并返回") {
                         batch.setCustomStyleOverride(for: item.id, preset: proj.customStyle)
                         batch.markPolishedInStudio(id: item.id, store: state.store)
                         batch.activePolishingItemId = nil
@@ -191,6 +191,9 @@ struct StudioWorkspaceView: View {
                 .background(BilineTheme.warmGold.opacity(0.14))
                 .overlay(alignment: .bottom) { Divider().background(BilineTheme.warmGold.opacity(0.4)) }
             }
+        }
+        .task(id: state.workspaceCheckID) {
+            await state.reviewWorkspaceIfNeeded()
         }
         .overlay(alignment: .top) {
             if let task = state.liveTask {
@@ -415,7 +418,7 @@ struct StudioWorkspaceView: View {
                             .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
-                        .help("开启后，每完成一段自动把左侧列表滚动到最新位置")
+                        .help("完成一段后，列表跟随最新进度")
 
                         Button("跳到当前") {
                             state.jumpToLiveTaskCue()
@@ -432,7 +435,7 @@ struct StudioWorkspaceView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .help("暂停后可复用匹配的缓存。云端请求已发出但未收到回执时，重试可能再次计费。")
+                    .help("缓存可复用，回执待核时重试可能重复计费")
 
                     Button {
                         taskBannerCollapsed = true
@@ -496,12 +499,12 @@ struct StudioWorkspaceView: View {
                     }
 
                     // Clear Next-Step Action Button directly on Completion HUD
-                    if task.kind == .transcribe && !state.untranslatedCueIndices.isEmpty {
+                    if task.kind == .transcribe && task.latestCueId != nil && !state.untranslatedCueIndices.isEmpty {
                         Button {
                             state.dismissLiveTaskBanner()
                             state.openTranslateSheet()
                         } label: {
-                            Label("下一步：翻译审校 ⌘T", systemImage: "arrow.right.circle.fill")
+                            Label("翻译审校 ⌘T", systemImage: "arrow.right.circle.fill")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -512,7 +515,7 @@ struct StudioWorkspaceView: View {
                             state.dismissLiveTaskBanner()
                             state.showExportSheet = true
                         } label: {
-                            Label("下一步：导出 / 烧录 ⌘E", systemImage: "arrow.right.circle.fill")
+                            Label("导出 / 烧录 ⌘E", systemImage: "arrow.right.circle.fill")
                                 .font(.system(size: 11.5, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -594,250 +597,10 @@ struct StudioWorkspaceView: View {
 
     private var subtitleTablePane: some View {
         VStack(spacing: 0) {
-            VStack(spacing: 6) {
-                // Row 1: Search + Multi-select + Follow Playhead
-                HStack(spacing: 6) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11))
-                            .foregroundColor(BilineTheme.textMuted)
-                        TextField("搜索原文或中文…", text: $state.searchText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 12))
-                            .foregroundColor(BilineTheme.paperWhite)
-                        if !state.searchText.isEmpty {
-                            Button { state.searchText = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(BilineTheme.textMuted)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(BilineTheme.cardBg)
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 1))
-
-                    Button {
-                        state.isMultiSelectMode.toggle()
-                        if !state.isMultiSelectMode {
-                            state.selectedCueIds.removeAll()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: state.isMultiSelectMode ? "checklist.checked" : "checklist")
-                                .font(.system(size: 10.5))
-                            Text(state.isMultiSelectMode ? "多选开" : "多选")
-                                .font(.system(size: 11, weight: state.isMultiSelectMode ? .semibold : .regular))
-                        }
-                        .foregroundColor(state.isMultiSelectMode ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 4)
-                        .background(state.isMultiSelectMode ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(state.cues.isEmpty)
-                    .help("开启后可勾选任意片段批量翻译或强制重新翻译")
-
-                    Button {
-                        state.autoFollowPlayhead.toggle()
-                        if state.autoFollowPlayhead {
-                            state.syncSelectionToPlayheadIfNeeded()
-                        }
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: state.autoFollowPlayhead ? "location.fill" : "location")
-                                .font(.system(size: 11.5))
-                            Text("跟随")
-                                .font(.system(size: 12.5, weight: state.autoFollowPlayhead ? .semibold : .medium))
-                        }
-                        .foregroundColor(state.autoFollowPlayhead ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4.5)
-                        .background(state.autoFollowPlayhead ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                    }
-                    .buttonStyle(.plain)
-                    .help("开启后，右侧视频播到哪句，左侧自动高亮并滚动到哪句")
-                }
-
-                // Row 2: Crisp Filter Chips
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 5) {
-                        ForEach(CueFilter.allCases) { f in
-                            let count = badgeCount(for: f)
-                            if f != .polished || count > 0 || state.cueFilter == .polished {
-                                let isOn = state.cueFilter == f
-                                let highlightHint = (f == .overlong && count > 0 && !isOn)
-                                let isPolishedChip = (f == .polished)
-                                Button {
-                                    if let window = state.workspaceHost?.window { state.studioFocus.resign(in: window) }
-                                    state.cueFilter = f
-                                } label: {
-                                    Text(count > 0 ? "\(f.rawValue) \(count)" : f.rawValue)
-                                        .font(.system(size: 12.5, weight: isOn ? .semibold : .medium))
-                                        .foregroundColor(isOn ? (isPolishedChip ? BilineTheme.teal : BilineTheme.warmGold) : (isPolishedChip ? BilineTheme.teal.opacity(0.85) : (highlightHint ? BilineTheme.warmGoldDim : BilineTheme.textSecondary)))
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 4)
-                                        .background(isOn ? (isPolishedChip ? BilineTheme.teal.opacity(0.14) : BilineTheme.warmGold.opacity(0.14)) : Color.clear)
-                                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-
-                // Row 3: Quick Automation & Delta Review Strip (Gap Rescue · Smart Fragment Merge · Undo · Delta Polish)
-                if !state.cues.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 5) {
-                            if state.activeProject?.videoPath != nil {
-                                Button {
-                                    state.openGapRescueSheet()
-                                } label: {
-                                    HStack(spacing: 3.5) {
-                                        Image(systemName: "waveform.badge.magnifyingglass")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                        Text(state.suspectedDialogueGapCount > 0 ? "查漏补转 \(state.suspectedDialogueGapCount)" : "查漏补转")
-                                            .font(.system(size: 11.5, weight: .medium))
-                                    }
-                                    .foregroundColor(state.suspectedDialogueGapCount > 0 ? BilineTheme.warmGold : BilineTheme.paperWhite)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(state.suspectedDialogueGapCount > 0 ? BilineTheme.warmGold.opacity(0.14) : BilineTheme.cardBg)
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                }
-                                .buttonStyle(.plain)
-                                .help("扫描全片片头与片中疑似漏转对白（支持英/韩/日混剪 · ⇧⌘G），本机预听并局部补转")
-                            }
-
-                            Button {
-                                state.openSmartMergeSheet()
-                            } label: {
-                                HStack(spacing: 3.5) {
-                                    Image(systemName: "arrow.triangle.merge")
-                                        .font(.system(size: 10.5, weight: .semibold))
-                                    Text("碎句合并")
-                                        .font(.system(size: 11.5, weight: .medium))
-                                }
-                                .foregroundColor(BilineTheme.paperWhite)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(BilineTheme.cardBg)
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.borderSubtle, lineWidth: 0.7))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                            }
-                            .buttonStyle(.plain)
-                            .help("智能识别超短孤词、被拆断专名与相邻微短句（⌥⌘M），批量预览双语与宽度后一键合并")
-
-                            if state.canUndoCueBatchOperation {
-                                Button {
-                                    _ = state.undoLastCueBatchOperation()
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "arrow.uturn.backward")
-                                            .font(.system(size: 10, weight: .semibold))
-                                        Text("撤销合并")
-                                            .font(.system(size: 11.5, weight: .medium))
-                                    }
-                                    .foregroundColor(BilineTheme.warmGold)
-                                    .padding(.horizontal, 7.5)
-                                    .padding(.vertical, 3.5)
-                                    .background(BilineTheme.warmGold.opacity(0.12))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                }
-                                .buttonStyle(.plain)
-                                .help((state.latestCueBatchUndoLabel ?? "撤销上一次批量合并") + "（⌥⌘Z · 最多保留 8 步）")
-                            }
-
-                            if state.pendingDeltaReviewCount > 0 && !state.isChineseDirectMode {
-                                Button {
-                                    state.openPendingDeltaPolishSheet()
-                                } label: {
-                                    HStack(spacing: 3.5) {
-                                        Image(systemName: "sparkles")
-                                            .font(.system(size: 10.5, weight: .semibold))
-                                        Text("局部复审 \(state.pendingDeltaReviewCount)")
-                                            .font(.system(size: 11.5, weight: .semibold))
-                                    }
-                                    .foregroundColor(BilineTheme.teal)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 3.5)
-                                    .background(BilineTheme.teal.opacity(0.14))
-                                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(BilineTheme.teal.opacity(0.45), lineWidth: 0.7))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                }
-                                .buttonStyle(.plain)
-                                .help("仅把新增未译句与合并/已改待复审句发给 AI 局部补译顺排，原已审句免重复扣费")
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 7)
-            .background(BilineTheme.panelBg)
-
-            // Multi-Select Segment Action Strip
+            WorkspaceCueTools()
             if state.isMultiSelectMode && !state.cues.isEmpty {
                 Divider().background(BilineTheme.borderSubtle)
-                HStack(spacing: 6) {
-                    Text("已选 \(state.selectedCueIds.count) 句")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .foregroundColor(BilineTheme.warmGold)
-
-                    if !state.untranslatedCueIndices.isEmpty {
-                        Button("选全部未译(\(state.untranslatedCueIndices.count))") {
-                            state.selectAllUntranslatedCues()
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.mini)
-                    }
-
-                    Button("全选当前") {
-                        state.selectAllFilteredCues()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-
-                    Button("取消") {
-                        state.clearMultiSelection()
-                    }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 11))
-                    .foregroundColor(BilineTheme.textSecondary)
-
-                    Spacer()
-
-                    Button("边译边审已选") {
-                        state.openTranslateSheet(mode: .translateAndPolish, scope: .selectedCues, forceRetranslate: false)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(BilineTheme.warmGoldDim)
-                    .controlSize(.mini)
-                    .disabled(state.selectedCueIds.isEmpty)
-
-                    Button("快速重译") {
-                        state.openTranslateSheet(mode: .fastTranslate, scope: .selectedCues, forceRetranslate: true)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(state.selectedCueIds.isEmpty)
-
-                    Button("仅审校") {
-                        state.openEditorialSheet(scope: .selectedCues)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .disabled(state.selectedCueIds.isEmpty)
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(BilineTheme.warmGold.opacity(0.08))
+                CueMultiSelectionTools()
             }
 
             // Contextual Editorial Review Bar ONLY when viewing "已审校" filter
@@ -848,23 +611,23 @@ struct StudioWorkspaceView: View {
                         Image(systemName: "wand.and.stars")
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.teal)
-                        Text("AI 已审校优化 \(state.polishedCueCount) 句（原时间轴 100% 锁定未动）")
+                        Text("已审校 \(state.polishedCueCount) 句 · 时间轴不变")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                         Spacer()
                     }
-                    Text("点选任意字幕可对比审校前原译并单句还原；确认满意后可一键定稿，或全部撤回。")
+                    Text("点选单句可对比原译或还原。")
                         .font(.system(size: 11))
                         .foregroundColor(BilineTheme.textSecondary)
                     HStack(spacing: 6) {
-                        Button("满意，确认定稿") {
+                        Button("全部定稿") {
                             state.acceptAllPolishedCues()
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(BilineTheme.teal)
                         .controlSize(.mini)
 
-                        Button("一键撤回全部审校") {
+                        Button("全部还原") {
                             state.revertAllPolishedCues()
                         }
                         .buttonStyle(.bordered)
@@ -890,27 +653,27 @@ struct StudioWorkspaceView: View {
                             .foregroundColor(realOver > 0 ? BilineTheme.red : BilineTheme.green)
                         Text(realOver > 0
                              ? "真实宽度越界 \(realOver) 句 · 字数偏长（未越界）\(charOnly) 句"
-                             : "实测烧录宽度 0 越界（这 \(charOnly) 句仅超建议字数上限，无需强拆）")
+                             : "\(charOnly) 句偏长，未越界")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                         Spacer()
                     }
                     Text(realOver > 0
-                         ? "标有「真实越界」的条目在当前画幅会超出安全边距，建议在导出面板逐句缩小/拆句，或在右侧调小字号。"
-                         : "按当前画幅与字号实测 CoreText 像素宽度全部在安全区内，不会折行或裁切；仅在想追求更短句式时才需精简。")
+                         ? "可调整字号，或在导出时逐句缩小、拆句。"
+                         : "当前宽度合适，无需拆句。")
                         .font(.system(size: 11))
                         .foregroundColor(BilineTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 6) {
                         if realOver > 0 {
-                            Button("去导出面板逐句修复越界") {
+                            Button("逐句预检") {
                                 state.showExportSheet = true
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(BilineTheme.warmGoldDim)
                             .controlSize(.mini)
                         }
-                        Button("去「排版」调字号/上限") {
+                        Button("调整字号") {
                             withAnimation(.easeInOut(duration: 0.18)) {
                                 state.showStyleInspector = true
                             }
@@ -926,10 +689,25 @@ struct StudioWorkspaceView: View {
                 .background((realOver > 0 ? BilineTheme.red : BilineTheme.green).opacity(0.07))
             }
 
-            // P1-2 Separated Smart QC Categories & Targeted Batch Repair Panel when viewing "待处理"
             if state.cueFilter == .issues {
-                Divider().background(BilineTheme.borderSubtle)
-                issuesCategorizedRepairPanel
+                if state.selectedIssueCategory == .suspectedHallucination {
+                    if !state.isMultiSelectMode && !state.filteredCues.isEmpty {
+                        HStack {
+                            Text("循环试听，听到对白可保留。")
+                                .font(.system(size: 11))
+                                .foregroundColor(BilineTheme.textSecondary)
+                            Spacer(minLength: 0)
+                            Button("全选当前") { state.selectAllFilteredCues() }
+                                .controlSize(.small)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 6)
+                        .background(BilineTheme.panelBg)
+                    }
+                } else if state.issueCount(for: .all) > 0 {
+                    Divider().background(BilineTheme.borderSubtle)
+                    issuesCategorizedRepairPanel
+                }
             }
 
             Divider().background(BilineTheme.border)
@@ -942,7 +720,7 @@ struct StudioWorkspaceView: View {
                     Text("暂无字幕")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundColor(BilineTheme.textSecondary)
-                    Text("导入视频或字幕文件后，逐句字幕与时间轴将在此处展开。")
+                    Text("导入视频或字幕即可开始。")
                         .font(.system(size: 12))
                         .foregroundColor(BilineTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -953,7 +731,7 @@ struct StudioWorkspaceView: View {
                         Button {
                             state.openSettings(tab: .apiAndModels)
                         } label: {
-                            Label("先去「快速开始」填 API Key", systemImage: "bolt.circle")
+                            Label("设置密钥", systemImage: "bolt.circle")
                                 .font(.system(size: 12, weight: .medium))
                         }
                         .buttonStyle(.bordered)
@@ -972,7 +750,7 @@ struct StudioWorkspaceView: View {
                                 .font(.system(size: 20))
                                 .foregroundColor(BilineTheme.green)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text("视频已就绪，请选择下一步操作")
+                                Text("还没有字幕")
                                     .font(.system(size: 14.5, weight: .bold))
                                     .foregroundColor(BilineTheme.paperWhite)
                                 if let p = state.activeProject {
@@ -984,48 +762,53 @@ struct StudioWorkspaceView: View {
                             }
                         }
 
-                        // Action Card 1: Speech to Text
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Label("① 语音转文字（推荐第一步）", systemImage: "waveform.badge.mic")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(BilineTheme.warmGold)
-                                Spacer()
-                                PillBadge(text: state.settings.transcriptionEngine.shortLabel, color: BilineTheme.teal)
-                            }
-                            Text("支持 Gemini API（多语种/动漫混剪精准识词）、OpenAI Whisper API 或本机离线转写（$0），自动按当前词库注入专名。")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(BilineTheme.textSecondary)
-                            HStack {
-                                Button("开始语音转写…") {
-                                    state.openTranscribeFlow()
+                        if state.activeProject?.videoPath != nil {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Label("语音转写", systemImage: "waveform.badge.mic")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(BilineTheme.warmGold)
+                                    Spacer()
+                                    PillBadge(text: state.settings.transcriptionEngine.shortLabel, color: BilineTheme.teal)
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(BilineTheme.warmGoldDim)
-                                .controlSize(.small)
-                                .disabled(state.activeProject?.videoPath == nil)
+                                Text("本机转写免费，云端按用量计费。")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(BilineTheme.textSecondary)
+                                HStack {
+                                    Button("选择转写…") {
+                                        state.openTranscribeFlow()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(BilineTheme.warmGoldDim)
+                                    .controlSize(.small)
+                                    .disabled(state.activeProject?.videoPath == nil)
 
-                                Button("查看 / 导入词库") {
-                                    state.selectedSection = .glossary
+                                    Button("术语词库") {
+                                        state.selectedSection = .glossary
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
                             }
+                            .padding(12)
+                            .background(BilineTheme.panelBg)
+                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        } else {
+                            Text("可在播放头空隙新建字幕。")
+                                .font(.system(size: 12))
+                                .foregroundColor(BilineTheme.textSecondary)
                         }
-                        .padding(12)
-                        .background(BilineTheme.panelBg)
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.warmGold.opacity(0.45), lineWidth: 1))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
 
                         // Action Card 2: Attach existing SRT/VTT/ASS
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("已有字幕？直接导入跳过转写", systemImage: "doc.text.fill")
+                            Label("导入现有字幕", systemImage: "doc.text.fill")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            Text("支持 SRT / VTT / ASS 字幕文件；导入后可直接在本工作台进行双语翻译、实时样式调整与 MP4 硬字幕烧录。")
+                            Text("支持 SRT、VTT 和 ASS，可跳过转写。")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(BilineTheme.textSecondary)
-                            Button("选择字幕文件导入…") {
+                            Button("选择字幕…") {
                                 pickAndAttachSubtitle()
                             }
                             .buttonStyle(.bordered)
@@ -1036,19 +819,23 @@ struct StudioWorkspaceView: View {
                         .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.border, lineWidth: 1))
                         .clipShape(RoundedRectangle(cornerRadius: 10))
 
-                        // Clear 4-Step Roadmap Summary
-                        HStack(spacing: 6) {
-                            Image(systemName: "arrow.triangle.branch")
-                                .font(.system(size: 11))
-                                .foregroundColor(BilineTheme.textMuted)
-                            Text("完整流程：顶部流程条随时触发 转写 → 翻译 → 审校 → 排版 → 导出")
-                                .font(.system(size: 11))
-                                .foregroundColor(BilineTheme.textMuted)
-                        }
-                        .padding(.top, 2)
                     }
                     .padding(16)
                 }
+            } else if state.filteredCues.isEmpty {
+                VStack(spacing: 9) {
+                    Text(state.cueFilter == .issues && state.selectedIssueCategory == .suspectedHallucination
+                         ? "没有匹配的疑似幻觉" : "当前筛选没有字幕")
+                        .font(.system(size: 13))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    Button("显示全部") {
+                        state.searchText = ""
+                        state.cueFilter = .all
+                        state.selectedIssueCategory = .all
+                    }
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
@@ -1092,7 +879,7 @@ struct StudioWorkspaceView: View {
                             }
                         }
                     }
-                    .onChange(of: state.scrollRequestCueId) { _, newId in
+                    .onChange(of: state.scrollRequestCueId, initial: true) { _, newId in
                         guard let newId else { return }
                         if state.filteredCues.contains(where: { $0.id == newId }) {
                             withAnimation(.easeInOut(duration: 0.28)) {
@@ -1120,144 +907,78 @@ struct StudioWorkspaceView: View {
         }
     }
 
-    private func badgeCount(for filter: CueFilter) -> Int {
-        switch filter {
-        case .all: return state.cues.count
-        case .untranslated: return state.untranslatedCueIndices.count
-        case .polished: return state.polishedCueCount
-        case .overlong: return state.overlongCueCount
-        case .glossary: return state.qcSummary.glossaryAffectedCount
-        case .issues: return state.issueCount(for: .all)
-        }
-    }
-
     private var issuesCategorizedRepairPanel: some View {
         let qc = state.qcSummary
-        return VStack(alignment: .leading, spacing: 7) {
+        let category = state.selectedIssueCategory
+        return VStack(alignment: .leading, spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
                     ForEach(CueIssueCategory.allCases) { cat in
-                        let cnt = state.issueCount(for: cat)
-                        let active = state.selectedIssueCategory == cat
-                        let chipColor: Color = {
-                            if cat == .widthOverflow { return cnt > 0 ? BilineTheme.red : BilineTheme.green }
-                            if cat == .overlap && cnt > 0 { return BilineTheme.red }
-                            if cat == .needsReview && cnt > 0 { return BilineTheme.teal }
-                            return BilineTheme.warmGold
-                        }()
-                        Button {
-                            state.selectedIssueCategory = cat
-                        } label: {
-                            Text("\(cat.rawValue) \(cnt)")
-                                .font(.system(size: 11.5, weight: active ? .semibold : .medium))
-                                .foregroundColor(active ? chipColor : (cat == .widthOverflow && cnt == 0 ? BilineTheme.green : BilineTheme.textSecondary))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(active ? chipColor.opacity(0.15) : BilineTheme.cardBg)
-                                .clipShape(Capsule())
+                        let count = state.issueCount(for: cat)
+                        if cat != .suspectedHallucination && (count > 0 || category == cat || cat == .all) {
+                            Button {
+                                state.selectedIssueCategory = cat
+                                if let first = state.filteredCues.first {
+                                    state.selectedCueId = first.id
+                                    state.scrollRequestCueId = first.id
+                                }
+                            } label: {
+                                Text("\(cat.rawValue) \(count)")
+                                    .padding(.horizontal, 7)
+                                    .frame(height: 20)
+                                    .background(category == cat ? BilineTheme.cardSelectedBg : Color.clear, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
-                    }
-
-                    if state.activeProject?.videoPath != nil {
-                        Button {
-                            state.openGapRescueSheet()
-                        } label: {
-                            Text("疑似漏词 \(state.suspectedDialogueGapCount)")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(BilineTheme.warmGold)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3.5)
-                                .background(BilineTheme.warmGold.opacity(0.12))
-                                .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
                     }
                 }
             }
-
-            // Category-specific 1-click batch repair bar
-            HStack(spacing: 6) {
-                switch state.selectedIssueCategory {
+            HStack(spacing: 5) {
+                switch category {
+                case .suspectedHallucination:
+                    EmptyView()
                 case .widthOverflow:
-                    if qc.widthOverflowCount == 0 {
-                        Text("烧录安全宽度越界为 0（无需拆句）；片尾若有原画大字可在导出页抽检遮挡。")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(BilineTheme.green)
-                        Spacer()
-                        Button("导出前遮挡预检") { state.showExportSheet = true }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                    } else {
-                        Text("发现 \(qc.widthOverflowCount) 句超出当前画幅安全宽度：")
-                            .font(.system(size: 10.5))
-                            .foregroundColor(BilineTheme.red)
-                        Spacer()
-                        Button("逐句缩小 / 拆句") { state.showExportSheet = true }
-                            .buttonStyle(.borderedProminent).tint(BilineTheme.warmGoldDim).controlSize(.mini)
-                    }
-                case .needsReview:
-                    Text("新增未译 \(state.untranslatedCueIndices.count) 句 · 合并/改动待复审 \(state.pendingModifiedReviewIndices.count) 句")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BilineTheme.textSecondary)
+                    Text(qc.widthOverflowCount > 0 ? "超出安全宽度" : "安全宽度正常")
                     Spacer()
-                    if state.pendingModifiedReviewIndices.count > 0 {
-                        Button("全标已确认 ($0)") { state.confirmAllPendingMergedCues() }
-                            .buttonStyle(.bordered).controlSize(.mini)
-                    }
-                    if state.pendingDeltaReviewCount > 0 && !state.isChineseDirectMode {
-                        Button("局部补译复审") { state.openPendingDeltaPolishSheet() }
-                            .buttonStyle(.borderedProminent).tint(BilineTheme.teal).controlSize(.mini)
+                    Button("逐句预检") { state.showExportSheet = true }
+                case .needsReview:
+                    Text("未译 \(state.untranslatedCueIndices.count) · 改后待审 \(state.pendingModifiedReviewIndices.count)")
+                    Spacer()
+                    if !state.pendingModifiedReviewIndices.isEmpty {
+                        Button("全部确认") { state.confirmAllPendingMergedCues() }
+                            .help("确认所有改后待审句，免费")
                     }
                 case .tooShort:
-                    Text("短于 0.75s 共 \(qc.tooShortCount) 条（推荐合并相邻碎句，或向后延展静音尾停）")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BilineTheme.textSecondary)
-                    Spacer()
-                    Button("延展尾停 ($0)") { _ = state.extendShortCuesIntoSafeTrailingSilence() }
-                        .buttonStyle(.bordered).controlSize(.mini)
-                    Button("智能碎句合并") { state.openSmartMergeSheet() }
-                        .buttonStyle(.borderedProminent).tint(BilineTheme.warmGoldDim).controlSize(.mini)
-                case .overlap:
-                    Text("相邻时间重叠 \(qc.overlapCount) 处")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BilineTheme.textSecondary)
-                    Spacer()
-                    Button("一键防重叠 ($0)") { state.fixAllOverlaps() }
-                        .buttonStyle(.borderedProminent).tint(BilineTheme.green).controlSize(.mini)
-                case .charLength:
-                    Text("这 \(qc.charLengthOnlyCount) 句仅超字数建议，实测画幅烧录 0 越界，不强制拆句。")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BilineTheme.textSecondary)
-                    Spacer()
-                case .highCPS:
-                    Text("阅读速度 >11.5 字/秒共 \(qc.highCPSCount) 句（紧凑教学口播常见，无越界无需强拆）")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BilineTheme.textSecondary)
-                    Spacer()
-                    Button("碎句合并") { state.openSmartMergeSheet() }
-                        .buttonStyle(.bordered).controlSize(.mini)
-                case .all:
-                    Text("真越界 \(qc.widthOverflowCount) · 待审 \(state.pendingDeltaReviewCount) · 短句 \(qc.tooShortCount) · 重叠 \(qc.overlapCount) · 字数提醒 \(qc.charLengthOnlyCount)")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(BilineTheme.textSecondary)
-                        .lineLimit(1)
+                    Text("短于 0.75 秒")
                     Spacer()
                     if qc.tooShortCount > 0 {
-                        Button("碎句合并") { state.openSmartMergeSheet() }
-                            .buttonStyle(.bordered).controlSize(.mini)
+                        Button("延长显示") { _ = state.extendShortCuesIntoSafeTrailingSilence() }
+                            .help("利用句后空隙延长显示，免费")
                     }
-                    if state.pendingDeltaReviewCount > 0 && !state.isChineseDirectMode {
-                        Button("局部复审") { state.openPendingDeltaPolishSheet() }
-                            .buttonStyle(.borderedProminent).tint(BilineTheme.teal).controlSize(.mini)
+                case .overlap:
+                    Text("时间重叠 \(qc.overlapCount) 处")
+                    Spacer()
+                    if qc.overlapCount > 0 {
+                        Button("防重叠") { state.fixAllOverlaps() }
                     }
+                case .charLength:
+                    Text("字数偏多，画面未越界。")
+                case .highCPS:
+                    Text("每秒超过 11.5 字，可按需调整。")
+                case .all:
+                    Text(state.issueCount(for: .all) == 0 ? "未发现字幕问题" : "点选分类，逐句核对。")
                 }
             }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            .lineLimit(1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(BilineTheme.panelBg.opacity(0.92))
+        .font(.system(size: 11.5))
+        .foregroundColor(BilineTheme.textSecondary)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .background(BilineTheme.panelBg)
     }
-
 }
 
 // MARK: - Inline Bilingual Cue Card (Adaptive Light & Dark)
@@ -1283,7 +1004,6 @@ struct CueRowCard: View {
         let isCharLongOnly = (cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)) && !hasRealOverflow
         let isOverlong = hasRealOverflow || isCharLongOnly
         let reviewState = cue.effectiveReviewState
-        let isUntranslated = reviewState == .untranslated
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if isMultiSelectMode {
@@ -1318,38 +1038,9 @@ struct CueRowCard: View {
                         .background(BilineTheme.green.opacity(0.14))
                         .clipShape(Capsule())
                 }
-                Spacer()
-                switch reviewState {
-                case .untranslated:
-                    PillBadge(text: "新增未译", color: BilineTheme.warmGold)
-                case .needsPolishReview:
-                    PillBadge(text: cue.mergeOrigin != nil ? "合并待审" : "已改待审", color: BilineTheme.warmGold)
-                case .aiPolished:
-                    PillBadge(text: "已审校", color: BilineTheme.teal)
-                case .humanConfirmed:
-                    PillBadge(text: "人工确认", color: BilineTheme.green)
-                case .draftTranslated:
-                    EmptyView()
-                }
-                if cue.flags.contains(.glossaryAffected) {
-                    PillBadge(text: "术语待更", color: BilineTheme.purple)
-                }
-
-                if hasRealOverflow {
-                    PillBadge(text: "真实越界", color: BilineTheme.red)
-                } else if isCharLongOnly {
-                    HStack(spacing: 3) {
-                        PillBadge(text: cue.flags.contains(.zhTooLong) ? "\(cue.targetText.count)字·未越界" : "原文长·未越界", color: BilineTheme.warmGold)
-                        BilineInfoTip(text: "字数高于建议上限，但当前画幅烧录宽度实测未越界，无需强制拆句。")
-                    }
-                } else if !isUntranslated && !cue.targetText.isEmpty {
-                    Text("\(cue.targetText.count)字")
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundColor(BilineTheme.textMuted)
-                }
-                if hasOverlap {
-                    PillBadge(text: "时间重叠", color: BilineTheme.red)
-                }
+                Spacer(minLength: 0)
+                cueStatus
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .lineLimit(1)
 
@@ -1390,6 +1081,14 @@ struct CueRowCard: View {
                     focusedField = nil
                 }
                 .accessibilityLabel("原文编辑框 #\(cue.index)")
+                .task(id: state.newCueFocusId) {
+                    guard state.newCueFocusId == cue.id else { return }
+                    await Task.yield()
+                    guard !Task.isCancelled, state.selectedCueId == cue.id,
+                          state.newCueFocusId == cue.id else { return }
+                    focusedField = .source
+                    state.newCueFocusId = nil
+                }
                 .textFieldStyle(.plain)
                 .font(.system(size: 13))
                 .foregroundColor(BilineTheme.paperWhite)
@@ -1410,12 +1109,12 @@ struct CueRowCard: View {
                         Image(systemName: "arrow.triangle.merge")
                             .font(.system(size: 10))
                             .foregroundColor(BilineTheme.warmGold)
-                        Text(cue.mergeOrigin != nil ? "已由 \(cue.mergeOrigin!.mergedCount) 条碎句智能并合（待复审或直接确认）" : "原文已修改，建议核对译文或局部复审")
+                        Text(cue.mergeOrigin != nil ? "已合并 \(cue.mergeOrigin!.mergedCount) 句，请核对译文" : "原文有改动，请核对译文")
                             .font(.system(size: 10.5, weight: .medium))
                             .foregroundColor(BilineTheme.warmGold)
                             .lineLimit(1)
                         Spacer()
-                        Button("人工确认 ($0)") {
+                        Button("确认译文") {
                             state.markCueHumanConfirmed(id: cue.id)
                         }
                         .buttonStyle(.bordered)
@@ -1470,7 +1169,19 @@ struct CueRowCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
 
-                HStack(spacing: 5) {
+                if cue.flags.contains(.suspectedHallucination) {
+                    HStack {
+                        Text("核对原声后可移除标记")
+                            .font(.system(size: 11))
+                            .foregroundColor(BilineTheme.textMuted)
+                        Spacer()
+                        Button("保留此句") { state.clearHallucinationWarning(id: cue.id) }
+                            .help("移除疑似幻觉标记，不改原文和译文")
+                            .controlSize(.mini)
+                    }
+                }
+
+                HStack(spacing: 4) {
                     Button {
                         state.loopActiveCue = true
                         state.seek(toMs: cue.startMs)
@@ -1484,7 +1195,14 @@ struct CueRowCard: View {
                     Button { state.mergeSelectedWithNext() } label: { Label("合并", systemImage: "arrow.triangle.merge").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).controlSize(.mini)
 
-                    Spacer()
+                    deleteButton
+                        .font(.system(size: 11.5, weight: .medium))
+                        .buttonStyle(.plain)
+                        .foregroundColor(BilineTheme.red)
+                        .padding(.horizontal, 4)
+                        .help("删除此句 · ⌘⌫，可按 ⌘Z 撤销")
+
+                    Spacer(minLength: 0)
 
                     Button { state.retranslateSelectedCueOnly() } label: { Label("重译", systemImage: "arrow.clockwise").font(.system(size: 11.5)) }
                         .buttonStyle(.bordered).tint(BilineTheme.warmGold).controlSize(.mini)
@@ -1537,6 +1255,56 @@ struct CueRowCard: View {
                 .stroke((isSelected || isChecked) ? BilineTheme.warmGold.opacity(0.7) : (hasOverlap ? BilineTheme.red.opacity(0.45) : (isOverlong ? BilineTheme.warmGold.opacity(0.32) : BilineTheme.borderSubtle)), lineWidth: (isSelected || isChecked) ? 1.5 : 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 10))
+        .contextMenu {
+            deleteButton
+        }
+    }
+
+    // Reserve room for the timecode, even in the narrowest subtitle index.
+    // The issue filters still list every applicable flag.
+    @ViewBuilder private var cueStatus: some View {
+        if cue.flags.contains(.suspectedHallucination) {
+            PillBadge(text: "疑似幻觉", color: BilineTheme.purple)
+                .help("可能是误听，请核对原声")
+        } else if cue.flags.contains(.widthOverflow) {
+            PillBadge(text: "真实越界", color: BilineTheme.red)
+        } else if cue.flags.contains(.overlap) {
+            PillBadge(text: "时间重叠", color: BilineTheme.red)
+        } else if cue.isLocked {
+            PillBadge(text: "已锁定", color: BilineTheme.textMuted)
+        } else if cue.flags.contains(.glossaryAffected) {
+            PillBadge(text: "术语待更", color: BilineTheme.purple)
+        } else {
+            switch cue.effectiveReviewState {
+            case .untranslated:
+                Text(cue.hasSourceText ? "未译" : "待填写")
+                    .font(.system(size: 11)).foregroundColor(BilineTheme.textMuted)
+            case .needsPolishReview:
+                PillBadge(text: cue.mergeOrigin != nil ? "合并待审" : "已改待审", color: BilineTheme.warmGold)
+            case .aiPolished:
+                PillBadge(text: "已审校", color: BilineTheme.teal)
+            case .humanConfirmed:
+                PillBadge(text: "人工确认", color: BilineTheme.green)
+            case .draftTranslated:
+                if cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong) {
+                    Text("偏长 · 未越界")
+                        .font(.system(size: 11)).foregroundColor(BilineTheme.textMuted)
+                        .help("当前画幅未越界，无需强制拆句")
+                } else {
+                    Text("\(cue.targetText.count) 字")
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .foregroundColor(BilineTheme.textMuted)
+                }
+            }
+        }
+    }
+
+    private var deleteButton: some View {
+        Button(role: .destructive) { state.deleteCue(id: cue.id) } label: {
+            Label("删除", systemImage: "trash")
+        }
+        .accessibilityIdentifier("studio.cue.delete")
+        .disabled(cue.isLocked || state.isBusy || state.saveProblem != nil)
     }
 }
 
@@ -1629,7 +1397,7 @@ struct CinemaZoomPreviewOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .help("在影院放大画面旁实时调整字号、字体、颜色与水平偏移")
+                .help("边看画面边调字幕样式")
 
                 Button {
                     state.showSafeZone.toggle()
@@ -1647,7 +1415,7 @@ struct CinemaZoomPreviewOverlay: View {
                 }
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
-                .help("字幕安全区参考线（仅预览辅助，不会烧录进成片）：提醒字幕避开进度条、水印与竖屏底部文案遮挡")
+                .help("安全线只供预览，成片不显示")
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -1732,7 +1500,7 @@ struct CinemaZoomPreviewOverlay: View {
                         if zoomScale > 1.05 {
                             VStack {
                                 Spacer()
-                                Text("按住画面拖拽平移细节 · 双击重置为适应画幅")
+                                Text("拖动画面，双击复位")
                                     .font(.system(size: 11))
                                     .foregroundColor(.white.opacity(0.72))
                                     .padding(.horizontal, 12)
@@ -1848,7 +1616,7 @@ struct CinemaZoomPreviewOverlay: View {
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 10)
                             } else {
-                                Text("字幕空隙 · 播放到字幕区间时可直接微调译文")
+                                Text("此处没有字幕")
                                     .font(.system(size: 12, weight: .regular))
                                     .foregroundColor(.white.opacity(0.32))
                                     .lineLimit(1)
@@ -1889,7 +1657,7 @@ struct CinemaZoomPreviewOverlay: View {
                 .frame(height: 30)
 
                 HStack(spacing: 12) {
-                    Text("快捷键：空格 播放/暂停 · J/K/L 变速 · ←/→ 逐帧 · ↑/↓ 切句 · P / Esc 退出放大 · 右上「调样式」可直接改字号字体")
+                    Text("空格播放 · J/K/L 变速 · ←/→ 逐帧 · ↑/↓ 切句 · Esc 退出")
                         .font(.system(size: 10.5))
                         .foregroundColor(.white.opacity(0.48))
                         .lineLimit(1)
@@ -1925,7 +1693,7 @@ struct InlineStyleDrawer: View {
                     Text("样式检视器")
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "字号自动按短边 1080 等比换算，横竖屏视觉一致，所见即烧录效果（快捷键 ⌘Y）。")
+                    BilineInfoTip(text: "字号随画幅缩放，预览与烧录同步。")
                 }
                 Spacer()
                 Button {
@@ -2016,16 +1784,16 @@ struct InlineStyleDrawer: View {
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
                     .disabled(!state.canQuickRevertStyle)
-                    .help(state.isStyleModifiedFromBaseline ? "一键还原到进入本工程修改前的样式（可点撤回反悔）" : "一键恢复当前选中预设的默认参数")
+                    .help(state.isStyleModifiedFromBaseline ? "恢复本次打开时的样式，可撤销" : "恢复所选预设")
 
                     Menu {
-                        Button("还原到刚才修改前") {
+                        Button("还原修改") {
                             state.resetStyleToSessionBaseline()
                         }
                         .disabled(!state.isStyleModifiedFromBaseline)
 
                         if let matched = state.activeMatchedPreset {
-                            Button("恢复「\(matched.name)」当前预设参数") {
+                            Button("恢复「\(matched.name)」") {
                                 state.resetStyleToSelectedPreset()
                             }
                             .disabled(!state.isStyleModifiedFromPreset)
@@ -2038,7 +1806,7 @@ struct InlineStyleDrawer: View {
                         }
 
                         Divider()
-                        Button("切回出厂暖黄样式") {
+                        Button("恢复暖黄样式") {
                             state.applyStylePreset(.warmAmberDefault)
                         }
                     } label: {
@@ -2054,7 +1822,7 @@ struct InlineStyleDrawer: View {
                     .menuIndicator(.hidden)
                     .fixedSize()
                     .focusEffectDisabled()
-                    .help("更多还原选项：还原修改前 / 恢复所选预设 / 恢复出厂默认")
+                    .help("选择要恢复的样式")
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 6)
@@ -2090,7 +1858,7 @@ struct InlineStyleDrawer: View {
                                     }
                                     .buttonStyle(.plain)
                                     .focusEffectDisabled()
-                                    .help("直接用当前调好的字体、字号和颜色更新「\(matched.name)」（之后所有工程都会按这版生效）")
+                                    .help("更新「\(matched.name)」，所有工程共用")
                                 }
                                 Button {
                                     newPresetName = state.nextSuggestedPresetName()
@@ -2111,7 +1879,7 @@ struct InlineStyleDrawer: View {
                                 }
                                 .buttonStyle(.plain)
                                 .focusEffectDisabled()
-                                .help("将当前样式另存为一个新的自定义预设，所有工程均可复用")
+                                .help("保存为所有工程可用的新预设")
                             }
 
                             LazyVGrid(columns: [GridItem(.flexible(), spacing: 7), GridItem(.flexible(), spacing: 7)], spacing: 7) {
@@ -2215,7 +1983,7 @@ struct InlineStyleDrawer: View {
         let activePreset = state.activeMatchedPreset
         return VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("保存自定义字幕预设", systemImage: "bookmark.fill")
+                Label("保存字幕预设", systemImage: "bookmark.fill")
                     .font(.system(size: 14.5, weight: .bold))
                     .foregroundColor(BilineTheme.paperWhite)
                 Spacer()
@@ -2265,7 +2033,7 @@ struct InlineStyleDrawer: View {
                             showSavePresetSheet = false
                         }
                     }
-                Text("保存到本机预设库，后续所有工程均可直接套用；随时可在卡片上右键覆盖或删除。")
+                Text("本机工程共用，右键可更新或删除。")
                     .font(.system(size: 10.5))
                     .foregroundColor(BilineTheme.textMuted)
             }
@@ -2336,7 +2104,7 @@ struct InlineStyleDrawer: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .contextMenu {
-            Button("用当前样式更新「\(preset.name)」") {
+            Button("更新「\(preset.name)」") {
                 state.overwriteStylePreset(preset)
             }
             if preset.isBuiltIn {
@@ -2353,7 +2121,7 @@ struct InlineStyleDrawer: View {
                 }
             }
         }
-        .help("\(preset.name)（右键可用当前样式直接更新\(preset.isBuiltIn ? "或恢复出厂默认" : "或删除")）")
+        .help("\(preset.name) · 右键管理预设")
     }
 
     private func trackInspectorCard(
@@ -2410,7 +2178,7 @@ struct InlineStyleDrawer: View {
                             }
                         }
                         Divider()
-                        Menu("更多本机已安装字体（\(StyleTypeface.installedMacFamilies.count) 种）") {
+                        Menu("本机字体（\(StyleTypeface.installedMacFamilies.count) 种）") {
                             ForEach(StyleTypeface.installedMacFamilies, id: \.self) { macFamily in
                                 Button {
                                     var next = style.wrappedValue
@@ -2561,7 +2329,7 @@ struct InlineStyleDrawer: View {
                     .disabled(project.customStyle.horizontalOffsetAt1080p == 0)
                     .fixedSize()
             }
-            .help("按短边 1080 换算，负值向左、正值向右，每格 2 px。偏移不修改时间轴。")
+            .help("负值左移，正值右移，每格 2 px。")
 
             Divider().opacity(0.5)
 
@@ -2571,7 +2339,7 @@ struct InlineStyleDrawer: View {
                     Text("双语上下顺序")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(BilineTheme.textSecondary)
-                    BilineInfoTip(text: "支持点击飞滑或按住左右拖动切换「译文在上 · 原文在下」或「原文在上 · 译文在下」，主轨样式自动随上方那一行，实时同步监视器、导出与硬字幕烧录。")
+                    BilineInfoTip(text: "上下调换时，主轨样式始终用于上方字幕。")
                 }
                 BilineOpticalSegmentedControl(
                     options: BilingualTrackOrderOption.allCases,
@@ -2593,7 +2361,7 @@ struct InlineStyleDrawer: View {
                     Text("字幕标点")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(BilineTheme.textSecondary)
-                    BilineInfoTip(text: "实时作用于监视器预览、字幕导出与硬字幕烧录，不改动原稿文本。「去句逗号」会去掉句末句号与逗号、把句中逗号改空格，保留问号/感叹号和小数缩写。")
+                    BilineInfoTip(text: "只改预览和导出的标点，保留原稿。")
                 }
                 BilineOpticalSegmentedControl(
                     options: SubtitlePunctuationStyle.allCases,
@@ -2629,7 +2397,7 @@ struct InlineStyleDrawer: View {
                     Text("半透明黑底板")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "默认关闭（无黑底更干净）；画面底色杂乱时可打开增加字幕对比度。")
+                    BilineInfoTip(text: "画面复杂时，加底色能看清字幕。")
                 }
                 Spacer()
                 Toggle("", isOn: Binding(
@@ -2652,7 +2420,7 @@ struct InlineStyleDrawer: View {
                     Text("9:16 竖屏高位安全区")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "抬高字幕底部边距，避开抖音 / Shorts / 小红书底部的标题与按钮遮挡。")
+                    BilineInfoTip(text: "抬高字幕，避开底部标题和按钮。")
                 }
                 Spacer()
                 Toggle("", isOn: Binding(

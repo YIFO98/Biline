@@ -51,32 +51,32 @@ public enum TranslationError: LocalizedError, Sendable {
             || low.contains("exceeded your current quota")
             || low.contains("quota")
             || low.contains("billing") {
-            return "\(providerLabel) API 本月额度或配额已达上限（HTTP 429 Quota Exceeded），请切换另一引擎或检查官方账单额度"
+            return "\(providerLabel) 额度不足（HTTP 429），请核对账单或换引擎。"
         }
-        return "\(providerLabel) 请求触发短时并发限流（HTTP 429 Rate Limit），请稍后重试"
+        return "\(providerLabel) 请求过快（HTTP 429），请稍后重试。"
     }
 
     public var errorDescription: String? {
         switch self {
         case .missingAPIKey(let p):
-            return "未配置 \(p.displayName) API Key，请在「设置 › 翻译引擎」填入并存入 macOS 钥匙串。"
+            return "请在设置中填写 \(p.displayName) 密钥，存入系统钥匙串。"
         case .budgetExceeded(let cur, let limit):
-            return String(format: "本月累计费用 $%.3f 已达到预算熔断上限 $%.2f，已自动暂停防超支。", cur, limit)
+            return String(format: "本月已用和预留 $%.3f，上限 $%.2f，已暂停。", cur, limit)
         case .cacheInvalidatedRequiresApproval(let idx):
-            return "第 \(idx + 1) 块的稿件、缓存或费用上界已变化，请重新确认报价。"
+            return "第 \(idx + 1) 段内容或费用有变，请重新确认报价。"
         case .pendingReceiptRequiresReconciliation:
-            return "存在未收到明确回执的超时或中断请求，已冻结预留额度并阻止无提示重复请求；请先在「设置 › 预算与账单」核对回执后再继续。"
+            return "已暂停重发并保留额度，请先在「费用与日志」核对回执。"
         case .duplicateRequestInFlight:
-            return "相同分段请求正在发送中，已阻止跨窗口重复发送与双重计费。"
+            return "同一段正在处理，已阻止重复计费。"
         case .rateLimited(let idx, let total, let detail):
             if total <= 1 {
-                return "\(detail)（已完成进度已安全保留，可切换另一引擎后重试）。"
+                return "\(detail) 已保存进度。"
             }
-            return "第 \(idx + 1)/\(total) 块中止：\(detail)（已完成块可复用，未完成请求可切换引擎或稍后重试）。"
+            return "第 \(idx + 1)/\(total) 段暂停，已完成段可复用。\(detail)"
         case .httpFailure(let code, let idx, let detail):
-            return "第 \(idx + 1) 块请求失败（HTTP \(code)），已完成块已安全落盘：\(detail)"
+            return "第 \(idx + 1) 段失败（HTTP \(code)），已保存进度。\(detail)"
         case .malformedJSON(let idx, let detail):
-            return "第 \(idx + 1) 块译文结构解析失败：\(detail)"
+            return "第 \(idx + 1) 段回复格式不符。\(detail)"
         }
     }
 }
@@ -180,9 +180,11 @@ enum SubtitleBatch {
     }
 
     static func checkedIndices(_ indices: [Int]?, cues: [SubtitleCue]) -> [Int] {
-        guard let indices else { return Array(cues.indices) }
+        // A manually inserted row can be saved while still empty. Quotes, cache
+        // probes and execution all exclude it until there is text to send.
+        guard let indices else { return cues.indices.filter { cues[$0].hasSourceText } }
         var seen: Set<Int> = []
-        return indices.filter { cues.indices.contains($0) && seen.insert($0).inserted }.sorted()
+        return indices.filter { cues.indices.contains($0) && cues[$0].hasSourceText && seen.insert($0).inserted }.sorted()
     }
 }
 
@@ -614,7 +616,7 @@ public final class TranslationPipeline: @unchecked Sendable {
                 savedUSD: 0
             )
             let unknownDetail: String? = (!callResult.recorded && !callResult.usageSettleable)
-                ? "HTTP 200 有效译文缺少完整可核算的 token 用量回执，已保留费用占用待人工核销"
+                ? "译文已收到，用量回执不全，费用已预留待核。"
                 : nil
             do {
                 revision = try store.saveTranslationCheckpoint(
@@ -1407,9 +1409,9 @@ public enum ModelDiscoveryService {
     private static func openAITierNote(for id: String, isAudioASR: Bool) -> String {
         let low = id.lowercased()
         if isAudioASR {
-            if low == "whisper-1" { return "支持原生词级时间戳。发现片头缺口时，先试听再决定是否补听。" }
-            if low == "gpt-transcribe" { return "OpenAI 最新一代转写；自动协商时间戳并用本机 Metal / 声纹强制对轴（$0 补轴）" }
-            return "OpenAI 音频转写模型（按停顿短块切分并自动强制对轴）"
+            if low == "whisper-1" { return "逐词对轴，片头补转先试听。" }
+            if low == "gpt-transcribe" { return "无时间戳时，本机免费对轴。" }
+            return "按停顿分段，本机对轴。"
         }
         if low.contains("terra") { return "均衡主力：速度与口语自然度最佳，日常首选" }
         if low.contains("sol") { return "旗舰精译：复杂对白、文学与访谈表现更强" }

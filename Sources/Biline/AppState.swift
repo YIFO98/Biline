@@ -96,6 +96,7 @@ enum CueIssueCategory: String, CaseIterable, Identifiable {
     case overlap = "时间重叠"
     case charLength = "字数提醒"
     case highCPS = "阅读过快"
+    case suspectedHallucination = "疑似幻觉"
 
     var id: String { rawValue }
 }
@@ -411,6 +412,7 @@ final class AppState: ObservableObject {
 
     // P0-3 Stable-ID Inline Editing Pin & Snapshot State
     @Published var activeEditingCueId: UUID? = nil
+    @Published var newCueFocusId: UUID?
     @Published var pinnedFilterCueIds: Set<UUID> = []
     private var inlineEditSnapshots: [UUID: SubtitleCue] = [:]
     private var cancellingInlineCueIds: Set<UUID> = []
@@ -419,10 +421,12 @@ final class AppState: ObservableObject {
     @Published var showGapRescueSheet: Bool = false
     @Published var suspectedGaps: [SuspectedSpeechGap] = []
     @Published var isScanningGaps: Bool = false
+    @Published var completedWorkspaceCheck: WorkspaceCheckID?
     @Published var gapAuditionEndMs: Int? = nil
     private var cancelledJobIds: Set<UUID> = []
     private var pendingProjectSwitchFence: UUID? = nil
-    private var cachedAcousticProfile: (videoPath: String, bins: [AcousticGapBin], durationMs: Int)? = nil
+    let audioProfile = WorkspaceAudioProfile()
+    var gapScanID = UUID()
 
     // P0-2 Smart Fragment Merge State
     @Published var showSmartMergeSheet: Bool = false
@@ -581,7 +585,7 @@ final class AppState: ObservableObject {
         activeProject = project
         styleImages.reset()
         _ = persistActiveProject()
-        showToast(mode == .monolingualDirect ? "已切为「中文原语直出」：跳过翻译、单轨中文样式" : "已切回「双语出片」模式")
+        showToast(mode == .monolingualDirect ? "已切至中文直出，跳过翻译" : "已切回双语模式")
     }
 
     func downloadWhisperModel(_ option: WhisperModelOption) {
@@ -734,6 +738,9 @@ final class AppState: ObservableObject {
     }
 
     private func markStored() {
+        completedWorkspaceCheck = nil
+        if !showSmartMergeSheet { smartMergeProposals = [] }
+        if !showGapRescueSheet { suspectedGaps = [] }
         lastStoredProject = activeProject
         lastStoredCues = cues
         saveProblem = nil
@@ -823,9 +830,11 @@ final class AppState: ObservableObject {
         activeEditingCueId = nil
         pinnedFilterCueIds.removeAll()
         inlineEditSnapshots.removeAll()
+        newCueFocusId = nil
+        loopActiveCue = false
         suspectedGaps = []
         smartMergeProposals = []
-        cachedAcousticProfile = nil
+        stopWorkspaceChecks()
         gapAuditionEndMs = nil
         showGapRescueSheet = false
         showSmartMergeSheet = false
@@ -1409,9 +1418,11 @@ final class AppState: ObservableObject {
         activeEditingCueId = nil
         pinnedFilterCueIds.removeAll()
         inlineEditSnapshots.removeAll()
+        newCueFocusId = nil
+        loopActiveCue = false
         suspectedGaps = []
         smartMergeProposals = []
-        cachedAcousticProfile = nil
+        stopWorkspaceChecks()
         player.pause()
         isPlaying = false
         activeProject = project
@@ -1439,7 +1450,7 @@ final class AppState: ObservableObject {
             let scopedRemainingIndices: [Int] = {
                 if let approved = approvedIdSet {
                     return cues.indices.filter { idx in
-                        guard approved.contains(cues[idx].id) else { return false }
+                        guard approved.contains(cues[idx].id), cues[idx].hasSourceText else { return false }
                         if checkpoint?.kind == "editorial" {
                             return checkpoint?.isDeltaReviewScope == true
                                 ? cues[idx].needsTargetedAIReview
@@ -1474,7 +1485,7 @@ final class AppState: ObservableObject {
                 }()
                 let friendlyErr: String? = rawErr.map { err in
                     if err.contains("期望") && err.contains("实际收到") {
-                        return "上次因模型把上下文参考句一并输出导致解析中断（新版已内置自动过滤与拆块自愈，直接继续即可）。"
+                        return "上次返回的句数不符，请核对进度后继续。"
                     }
                     return err
                 }
@@ -1483,7 +1494,7 @@ final class AppState: ObservableObject {
                     kind: isEditorialCheckpoint ? .editorial : .translate,
                     phase: .paused,
                     title: "上次\(isEditorialCheckpoint ? "智能审校" : "双语翻译")在 \(nextLabel.isEmpty ? "中途" : nextLabel) 暂停 · 待续 \(scopedRemainingIndices.count) 句",
-                    subtitle: "仅对原批准范围内尚未完成的 \(scopedRemainingIndices.count) 句继续请求，人工已确认条目不会覆盖。",
+                    subtitle: "仅续做原范围内 \(scopedRemainingIndices.count) 句，保留人工定稿。",
                     errorReason: friendlyErr,
                     progress: max(0.02, frac),
                     completedCount: doneCount,
@@ -1659,9 +1670,7 @@ final class AppState: ObservableObject {
             selectedCueId = cues.first?.id
             project.sourceSubtitlePath = url.path
             // Clear stale undo snapshots, rescue completion locks, and resume checkpoints from the replaced track
-            project.batchUndoHistory.removeAll()
-            project.completedGapRescues.removeAll()
-            project.pendingResumeCheckpoint = nil
+            project.resetTrackHistory()
             project.plan[.transcribe] = .skipped(reason: "已导入外挂字幕（\(parsed.cues.count) 句）")
             project.plan[.translate] = parsed.isFullyBilingual ? .skipped(reason: "检测到已是双语字幕") : .pending
             activeProject = project
@@ -1719,7 +1728,7 @@ final class AppState: ObservableObject {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.prompt = "设为 Biline 回收站"
-        panel.message = "删除的历史工程缓存或替换后的原视频会先安全暂存到此目录，在回收站二次确认后才彻底清理。"
+        panel.message = "暂存工程缓存和原片，彻底清理需再次确认。"
         if FileManager.default.fileExists(atPath: bilineTrashRoot.path) {
             panel.directoryURL = bilineTrashRoot
         }
@@ -1799,7 +1808,7 @@ final class AppState: ObservableObject {
             if activeProject?.id == project.id && !hasUnsavedDraft {
                 _ = reloadAfterConflict(discardLocalEdits: true)
             }
-            showToast("此工程在其他窗口已有更新内容，未移入回收站。已刷新最新手稿。")
+            showToast("另一窗口已更新，已刷新且未移入回收站。")
             return
         } catch {
             showToast(error.localizedDescription)
@@ -2033,7 +2042,7 @@ final class AppState: ObservableObject {
             }
         } else if outcome.skippedExistingCount > 0 {
             if trashItems.contains(where: { $0.id == item.id }) {
-                showToast("工作区已有同 ID 不同手稿，已保留回收站备份（可点「另存副本还原」）")
+                showToast("已有不同新稿，旧稿可另存副本还原。")
             } else {
                 showToast("工程已在工作区存在最新手稿，已跳过旧备份覆盖")
             }
@@ -2108,7 +2117,7 @@ final class AppState: ObservableObject {
     func permanentlyWipeProjects(_ targets: [BilineProject], label: String, expectedRevisions: [UUID: Double] = [:]) {
         guard !targets.isEmpty else { return }
         if targets.contains(where: { $0.id == activeProject?.id }) && (hasUnsavedDraft || saveProblem != nil) {
-            showToast("该工程存在未保存或外部更新冲突，已取消彻底删除以防误删新稿。")
+            showToast("工程有未保存修改或冲突，已取消彻底删除。")
             return
         }
         if targets.contains(where: { Self.runningProjects.contains($0.id) }) {
@@ -2133,7 +2142,7 @@ final class AppState: ObservableObject {
                 saveProblem = .newer
             }
             projects = store.loadProjects()
-            showToast("目标工程在确认期间已被其他窗口更新，已中止彻底删除以保护新稿。")
+            showToast("其他窗口刚更新了工程，已取消彻底删除。")
             return
         } catch {
             showToast("彻底删除失败：\(error.localizedDescription)")
@@ -2165,7 +2174,7 @@ final class AppState: ObservableObject {
         } catch SQLiteStore.ProjectWriteError.conflict {
             trashItems = store.loadTrashItems()
             broadcastSync(.bilineTrashChanged)
-            showToast("回收站已有其他窗口新增的备份项，已中止清空以防误删，请核对最新列表后再确认。")
+            showToast("回收站有新增备份，请核对后再清空。")
             log(.warning, tag: "CLEAN", "清空回收站中止：检测到未在确认清单内的新增回收备份。")
             return
         } catch {
@@ -2312,7 +2321,7 @@ final class AppState: ObservableObject {
     func chooseCustomWorkspaceRoot() {
         let panel = NSOpenPanel()
         panel.title = "选择 Biline 工作区文件夹"
-        panel.message = "新建或运行工程产生的分块音频、对轴锚点与下载素材将统一存放在此文件夹内的 Biline_Work 目录。"
+        panel.message = "音频、对轴数据和下载素材将存入 Biline_Work。"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
@@ -2588,7 +2597,7 @@ final class AppState: ObservableObject {
         usageRecords = []
         broadcastSync(.bilineJobsChanged)
         let pendingCount = store.loadPendingBudgetReceipts().count
-        showToast(pendingCount > 0 ? "已清空历史账单记录（\(pendingCount) 条待核预留已安全保留）" : "已清空费用账单记录")
+        showToast(pendingCount > 0 ? "已清空账单，保留 \(pendingCount) 条待核预留" : "已清空费用账单记录")
     }
 
     func clearLogs() {
@@ -2666,7 +2675,7 @@ final class AppState: ObservableObject {
 
     func togglePlayPause() {
         guard player.currentItem != nil else {
-            showToast("示例工程未关联视频文件，请点右上「导入」加载视频")
+            showToast("此工程未关联视频，请先导入。")
             return
         }
         if isPlaying {
@@ -2810,7 +2819,7 @@ final class AppState: ObservableObject {
     }
 
     var selectedCue: SubtitleCue? {
-        guard let id = selectedCueId else { return cues.first }
+        guard let id = selectedCueId else { return nil }
         return cues.first(where: { $0.id == id })
     }
 
@@ -2819,7 +2828,7 @@ final class AppState: ObservableObject {
     }
 
     var untranslatedCueIndices: [Int] {
-        cues.indices.filter { cues[$0].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        cues.indices.filter { cues[$0].hasSourceText && cues[$0].targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     var translatedCueIndices: [Int] {
@@ -2827,7 +2836,7 @@ final class AppState: ObservableObject {
     }
 
     var translatedCueCount: Int {
-        cues.count - untranslatedCueIndices.count
+        translatedCueIndices.count
     }
 
     var polishedCueCount: Int {
@@ -2858,6 +2867,48 @@ final class AppState: ObservableObject {
         !(activeProject?.batchUndoHistory.isEmpty ?? true)
     }
 
+    /// True only while the workspace is actively editing in Studio with no modal sheet or cinema overlay.
+    var isStudioInteractionActive: Bool {
+        guard selectedSection == .studio, !showCinemaPreview,
+              !showImportSheet, !showTranscribeSheet, !showTranslateSheet,
+              !showGapRescueSheet, !showSmartMergeSheet, !showExportSheet,
+              pendingCostGate == nil else {
+            return false
+        }
+        if let window = workspaceHost?.window, window.attachedSheet != nil {
+            return false
+        }
+        if NSApp?.modalWindow != nil {
+            return false
+        }
+        return true
+    }
+
+    /// Strict guard for menu-bar shortcut actions so they never mutate cues from another tab,
+    /// underneath a modal sheet, or while a text field holds first-responder focus.
+    var canTriggerStudioMenuEdit: Bool {
+        guard isStudioInteractionActive else { return false }
+        if let window = workspaceHost?.window, StudioFocus.editing(window.firstResponder) {
+            return false
+        }
+        return true
+    }
+
+    @discardableResult
+    func undoSubtitleFromMenu() -> Bool {
+        if let window = workspaceHost?.window, let responder = window.firstResponder, StudioFocus.editing(responder) {
+            if let undoManager = (responder as? NSTextView)?.undoManager ?? responder.undoManager ?? window.undoManager,
+               undoManager.canUndo {
+                undoManager.undo()
+            } else {
+                NSApp?.sendAction(Selector(("undo:")), to: nil, from: nil)
+            }
+            return false
+        }
+        guard canTriggerStudioMenuEdit else { return false }
+        return undoLastCueBatchOperation()
+    }
+
     var latestCueBatchUndoLabel: String? {
         activeProject?.batchUndoHistory.last?.label
     }
@@ -2878,6 +2929,8 @@ final class AppState: ObservableObject {
             return (cue.flags.contains(.zhTooLong) || cue.flags.contains(.srcTooLong)) && !cue.flags.contains(.widthOverflow)
         case .highCPS:
             return cue.flags.contains(.highCPS)
+        case .suspectedHallucination:
+            return cue.flags.contains(.suspectedHallucination)
         }
     }
 
@@ -2903,6 +2956,8 @@ final class AppState: ObservableObject {
     }
 
     func selectAllFilteredCues() {
+        commitInlineCueEdit(clearPins: true)
+        pinnedFilterCueIds.removeAll()
         selectedCueIds = Set(filteredCues.map(\.id))
         isMultiSelectMode = true
     }
@@ -3116,8 +3171,13 @@ final class AppState: ObservableObject {
         var updated = cues[idx]
         var changed = false
         if let newSrc = sourceText, newSrc != updated.sourceText {
+            let mirrorSource = isChineseDirectMode && (updated.targetText.isEmpty || updated.targetText == updated.sourceText)
             updated.sourceText = newSrc
-            if !updated.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            updated.flags.remove(.suspectedHallucination)
+            if mirrorSource {
+                updated.targetText = newSrc
+                updated.flags.remove(.needsReview)
+            } else if !updated.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 updated.reviewStateOverride = .needsPolishReview
                 updated.flags.insert(.needsReview)
             }
@@ -3154,8 +3214,8 @@ final class AppState: ObservableObject {
         if clearPins {
             pinnedFilterCueIds.remove(targetId)
         }
-        if hadSnapshot {
-            _ = persistActiveProject()
+        if hadSnapshot, hasUnsavedDraft {
+            _ = persistActiveProject(checkingTextInputs: true)
         }
     }
 
@@ -3185,7 +3245,7 @@ final class AppState: ObservableObject {
         cues[idx].reviewStateOverride = .humanConfirmed
         cues[idx].flags.remove(.needsReview)
         _ = persistActiveProject()
-        showToast("已将第 #\(cues[idx].index) 句标为人工已确认（不再纳入自动复审）")
+        showToast("已确认第 \(cues[idx].index) 句，自动复审将跳过。")
     }
 
     func confirmAllPendingMergedCues() {
@@ -3199,7 +3259,7 @@ final class AppState: ObservableObject {
         }
         guard count > 0 else { return }
         _ = persistActiveProject()
-        showToast("已将 \(count) 句合并/已改字幕标为人工已确认（$0）")
+        showToast("已确认 \(count) 句，免费。")
     }
 
     // MARK: P0-1 Full-Timeline Suspected Speech Gap Scan & Batch API Rescue
@@ -3211,37 +3271,6 @@ final class AppState: ObservableObject {
         }
         showGapRescueSheet = true
         Task { await scanTimelineSpeechGaps() }
-    }
-
-    func scanTimelineSpeechGaps(forceRescanAudio: Bool = false) async {
-        guard let project = activeProject else {
-            suspectedGaps = []
-            return
-        }
-        guard let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
-            suspectedGaps = []
-            return
-        }
-        isScanningGaps = true
-        defer { isScanningGaps = false }
-
-        let profile: (bins: [AcousticGapBin], durationMs: Int)
-        if !forceRescanAudio, let cached = cachedAcousticProfile, cached.videoPath == vPath, !cached.bins.isEmpty {
-            profile = (cached.bins, cached.durationMs)
-        } else {
-            let extracted = await TimelineGapDetector.extractAcousticProfile(from: URL(fileURLWithPath: vPath), binMs: 50)
-            guard activeProject?.id == project.id else { return }
-            cachedAcousticProfile = (vPath, extracted.bins, extracted.durationMs)
-            profile = extracted
-        }
-
-        let effectiveTotalMs = max(profile.durationMs, mediaDurationMs, Int((project.durationSeconds * 1000.0).rounded()))
-        suspectedGaps = TimelineGapDetector.detectGaps(
-            cues: cues,
-            profileBins: profile.bins,
-            binMs: 50,
-            totalDurationMs: effectiveTotalMs
-        )
     }
 
     func activeASRModelId(for engine: TranscriptionEngine, modelOverride: String? = nil) -> String {
@@ -3265,6 +3294,7 @@ final class AppState: ObservableObject {
         var out: [ResidualSubWindowProposal] = []
         var seen = Set<String>()
         for (recIdx, rec) in records.enumerated() where rec.coverageState == .partialUncovered {
+            guard rec.producedCueIds.isEmpty || !liveCueIds.isDisjoint(with: rec.producedCueIds) else { continue }
             for sub in rec.residualSubWindows {
                 let subLen = max(1, sub.endMs - sub.startMs)
                 // Only a LATER rescue (`otherIdx > recIdx`) whose produced cues still exist on the timeline
@@ -3295,7 +3325,7 @@ final class AppState: ObservableObject {
     func splitIntervalIntoVoiceIslands(startMs: Int, endMs: Int, visualTransitionMs: [Int] = []) -> [(startMs: Int, endMs: Int)] {
         TimelineGapDetector.proposeVoiceIslandSubWindows(
             in: (startMs, endMs),
-            profileBins: cachedAcousticProfile?.bins ?? [],
+            profileBins: audioProfile.samples?.bins ?? [],
             binMs: 50,
             referenceCues: cues,
             visualTransitionMs: visualTransitionMs
@@ -3319,7 +3349,7 @@ final class AppState: ObservableObject {
         }
         return TimelineGapDetector.proposeVoiceIslandSubWindows(
             in: (startMs, endMs),
-            profileBins: cachedAcousticProfile?.bins ?? [],
+            profileBins: audioProfile.samples?.bins ?? [],
             binMs: 50,
             referenceCues: cues,
             visualTransitionMs: cuts
@@ -3406,6 +3436,12 @@ final class AppState: ObservableObject {
               cueRevision == approvedRevision else { return }
         guard let stamp = try? MediaStamp(URL(fileURLWithPath: approvedMediaPath)) else {
             showToast("无法核实原片，请检查视频关联后再补转。")
+            return
+        }
+        guard audioProfile.stamp == nil || audioProfile.stamp == stamp else {
+            stopWorkspaceChecks()
+            suspectedGaps = []
+            showToast("原片已变化，请重新试听后再补转。")
             return
         }
         runningTaskHandle?.cancel()
@@ -3591,9 +3627,9 @@ final class AppState: ObservableObject {
         }
         guard !pendingRequests.isEmpty else {
             if rejectedInvalidCount > 0 && skippedDuplicates == 0 {
-                showToast("所选补转区间无效、过短（需 ≥200ms）或超出媒体时长，未发送请求（$0.00）")
+                showToast("区间无效或不足 0.2 秒，未发送请求。")
             } else {
-                showToast("所选区间均已完成过相同参数的补转，未重复发送请求（$0.00）")
+                showToast("所选区间已完成，未重复发送。")
             }
             return ([], skippedDuplicates, 0)
         }
@@ -3610,7 +3646,7 @@ final class AppState: ObservableObject {
             let firstEst = TranscriptionService.estimateCost(durationSeconds: firstDurSec, engine: engine, settings: effectiveSettings).estimatedCostUSD
             let currentSpend = ((try? store.monthSpendUSD()) ?? monthSpendUSD) + ((try? store.heldBudgetUSD()) ?? 0)
             if settings.monthlyBudgetLimitUSD > 0 && (currentSpend >= settings.monthlyBudgetLimitUSD || currentSpend + firstEst > settings.monthlyBudgetLimitUSD + 1e-9) {
-                showToast(String(format: "本月累计费用 $%.4f 加上本次预估将超出预算上限 $%.2f，已拦截发送。", currentSpend, settings.monthlyBudgetLimitUSD))
+                showToast(String(format: "本月已用及预留 $%.4f，预计超出 $%.2f 上限，未发送。", currentSpend, settings.monthlyBudgetLimitUSD))
                 return ([], skippedDuplicates, 0)
             }
         }
@@ -3649,21 +3685,14 @@ final class AppState: ObservableObject {
         )
 
         // Ensure acoustic profile is available for post-rescue coverage diagnosis (`P1-01`)
-        let profileBins: [AcousticGapBin]
-        if let cached = cachedAcousticProfile, cached.videoPath == vPath, !cached.bins.isEmpty {
-            profileBins = cached.bins
-        } else {
-            let extracted = await TimelineGapDetector.extractAcousticProfile(from: mediaURL, binMs: 50)
-            if activeProject?.id == boundProjectId {
-                cachedAcousticProfile = (vPath, extracted.bins, extracted.durationMs)
-            }
-            profileBins = extracted.bins
-        }
+        let profileBins = await audioProfile.load(mediaURL)?.bins ?? []
 
         var allInserted: [SubtitleCue] = []
         var totalCost = 0.0
         var totalSaved = 0.0
         var partialWarningCount = 0
+        var rejectedCount = 0
+        var hasPendingReceipt = false
         var expectedRevision = boundRevisionAfterCommit
         let applicableGlossary = glossaryEntries(forPackId: project.selectedGlossaryPackId, projectId: project.id)
         let baseWorkDir = projectWorkDir(for: project.id).appendingPathComponent("gap_rescues", isDirectory: true)
@@ -3733,7 +3762,12 @@ final class AppState: ObservableObject {
 
                 try input.verify()
                 let beforeSplice = cues
-                var incoming = TimelineGapDetector.filterNonSpeechHallucinations(res.cues).map { raw -> SubtitleCue in
+                rejectedCount += res.rejectedNonSpeechCount
+                hasPendingReceipt = hasPendingReceipt || res.hasPendingReceipt
+                if rejectedCount > 0 {
+                    liveTask?.subtitle = "已自动拦截 \(rejectedCount) 条无人声幻觉"
+                }
+                var incoming = res.cues.map { raw -> SubtitleCue in
                     var copy = raw
                     copy.reviewStateOverride = .untranslated
                     return copy
@@ -3775,7 +3809,7 @@ final class AppState: ObservableObject {
                         insertedThisRange = spliced.inserted
                     } catch {
                         // Splice rejected -> do NOT lock interval as completed (`P1-02`)!
-                        log(.warning, tag: "ASR", "区间 \(rl) 贴回未生效（\(error.localizedDescription)），保留原字幕并允许后续重试。")
+                        log(.warning, tag: "ASR", "区间 \(rl) 未合并（\(error.localizedDescription)），保留原字幕并允许后续重试。")
                     }
                 }
 
@@ -3826,7 +3860,7 @@ final class AppState: ObservableObject {
                 job.completedChunks = idx + 1
                 job.progress = doneFrac
                 job.actualCostUSD = totalCost
-                job.detailMessage = "已补转 \(idx + 1)/\(pendingRequests.count) 段 · 累计新增 \(allInserted.count) 句"
+                job.detailMessage = "补转 \(idx + 1)/\(pendingRequests.count) 段 · 新增 \(allInserted.count) 句 · 拦截 \(rejectedCount) 条"
                 upsertJob(job)
             }
 
@@ -3837,32 +3871,34 @@ final class AppState: ObservableObject {
                 scrollRequestCueId = firstNew.id
             }
 
+            let billing = Self.transcriptionCharge(totalCost, pending: hasPendingReceipt)
             let residualTotal = pendingResidualSubWindows.count
+            let rejectedNote = rejectedCount > 0 ? " · 已自动拦截 \(rejectedCount) 条无人声幻觉" : ""
             job.status = .completed
             job.progress = 1.0
             job.detailMessage = String(
-                format: "补转 %d 段%@ · 新增 %d 句（$%.4f）",
+                format: "补转 %d 段%@ · 新增 %d 句 · %@",
                 pendingRequests.count,
-                residualTotal > 0 ? "（另有 \(residualTotal) 处漏听子窗待核）" : "完成",
+                residualTotal > 0 ? "（待试听 \(residualTotal) 处）" : "完成",
                 allInserted.count,
-                totalCost
-            )
+                billing
+            ) + rejectedNote
             upsertJob(job)
 
             liveTask = LiveTaskBanner(
                 kind: .transcribe,
                 phase: .completed,
                 title: allInserted.isEmpty
-                    ? "区间补转未产出可贴回对白（未锁定完成，可调子窗或语种重试）"
+                    ? "未识别到可用对白，原稿已保留"
                     : (partialWarningCount > 0
-                        ? "局部补转部分贴回 · 新增 \(allInserted.count) 句（检出 \(residualTotal) 处未覆盖子窗待补）"
-                        : "局部补转已贴回 · 新增 \(allInserted.count) 句对白"),
+                        ? "新增 \(allInserted.count) 句 · 另有 \(residualTotal) 处可试听"
+                        : "补转完成 · 新增 \(allInserted.count) 句"),
                 subtitle: String(
-                    format: "已处理 %d 段%@ · 实花 $%.4f",
+                    format: "已处理 %d 段%@ · %@",
                     pendingRequests.count,
-                    skippedDuplicates > 0 ? "（跳过已完成重复区间 \(skippedDuplicates) 段）" : "",
-                    totalCost
-                ),
+                    skippedDuplicates > 0 ? "（跳过 \(skippedDuplicates) 段）" : "",
+                    billing
+                ) + rejectedNote,
                 progress: 1.0,
                 completedCount: pendingRequests.count,
                 totalCount: pendingRequests.count,
@@ -3870,7 +3906,7 @@ final class AppState: ObservableObject {
                 savedByCacheUSD: totalSaved,
                 latestCueId: allInserted.first?.id
             )
-            log(.success, tag: "ASR", "批量局部补转：\(pendingRequests.count) 段，新增 \(allInserted.count) 句，待补子窗 \(residualTotal) 处，跳过重复 \(skippedDuplicates) 段，实花 \(String(format: "$%.4f", totalCost))。")
+            log(.success, tag: "ASR", job.detailMessage)
 
             endJob(project.id)
             finishedNormally = true
@@ -3889,11 +3925,11 @@ final class AppState: ObservableObject {
         } catch is CancellationError {
             usageRecords = store.loadUsageRecords()
             job.status = .pausedResumable
-            job.detailMessage = "已暂停局部补转（已完成区间已落盘，在途请求若已发出请核对账单）"
+            job.detailMessage = "已保存补转进度，请核对在途费用。"
             upsertJob(job)
             liveTask?.phase = .paused
             liveTask?.title = "局部补转已暂停 · 已新增 \(allInserted.count) 句"
-            liveTask?.subtitle = "后续未发区间已停止发送；在途请求是否计费以服务端账单为准。"
+            liveTask?.subtitle = "已停止发送，已发请求请查服务商账单。"
             liveTask?.canResume = false
             return (allInserted, skippedDuplicates, totalCost)
         } catch {
@@ -3980,20 +4016,27 @@ final class AppState: ObservableObject {
 
     @discardableResult
     func undoLastCueBatchOperation() -> Bool {
-        guard var project = activeProject, !isBusy, saveProblem == nil else {
+        guard !isBusy, saveProblem == nil else {
             showToast("当前有任务运行中或草稿冲突，暂不能撤销")
             return false
         }
+        guard refreshStudioProject() else { return false }
         commitInlineCueEdit(clearPins: true)
+        guard saveProblem == nil, var project = activeProject else { return false }
         guard let snapshot = project.batchUndoHistory.last else {
             showToast("当前没有可撤销的批量操作记录")
             return false
         }
-        let previousCurrent = cues
         let beforeUndoCount = cues.count
 
         let nextCues: [SubtitleCue]
-        if !snapshot.replacementGroups.isEmpty {
+        if let deletion = snapshot.deletion {
+            guard let restored = deletion.restored(into: cues) else {
+                showToast("原位置已有新字幕，未覆盖。请先移开再撤销。")
+                return false
+            }
+            nextCues = restored
+        } else if !snapshot.replacementGroups.isEmpty {
             // Targeted UUID-scoped undo (`P0-03`): ONLY revert the exact UUIDs produced by that batch op,
             // leaving any subsequent edits to other cues OR newly rescued gap cues 100% untouched!
             var groupByFirstId: [UUID: CueUndoReplacementGroup] = [:]
@@ -4007,7 +4050,7 @@ final class AppState: ObservableObject {
             }
             let currentIdSet = Set(cues.map(\.id))
             guard groupByFirstId.keys.contains(where: { currentIdSet.contains($0) }) else {
-                showToast("该批量操作对应的字幕已被替换或删除，已安全跳过过期撤销")
+                showToast("相关字幕已替换或删除，已跳过旧记录。")
                 project.batchUndoHistory.removeLast()
                 activeProject = project
                 _ = persistActiveProject()
@@ -4042,22 +4085,24 @@ final class AppState: ObservableObject {
             for i in rebuilt.indices { rebuilt[i].index = i + 1 }
             nextCues = rebuilt
         } else if !snapshot.previousCues.isEmpty {
-            nextCues = snapshot.previousCues
+            // Legacy whole-track snapshots have no expected post-edit rows. They cannot
+            // safely replace a newer draft, even if all surviving UUIDs still match.
+            showToast("旧记录无法核实改动，已保留当前稿。")
+            return false
         } else {
             return false
         }
 
         project.batchUndoHistory.removeLast()
-        cues = nextCues
-        activeProject = project
-        guard persistActiveProject() else {
-            cues = previousCurrent
-            recomputeQC()
-            return false
-        }
-        if let sid = selectedCueId, !cues.contains(where: { $0.id == sid }) {
+        guard saveCueStructure(nextCues, project: project) else { return false }
+        if let restored = snapshot.deletion?.rows.first {
+            let focus = activeCueAtPlayhead ?? restored
+            selectedCueId = focus.id
+            scrollRequestCueId = focus.id
+        } else if selectedCueId == nil || !cues.contains(where: { $0.id == selectedCueId }) {
             selectedCueId = cues.first?.id
         }
+        selectedCueIds.formIntersection(cues.map(\.id))
         refreshSmartMergeProposals()
         log(.info, tag: "MERGE", "已撤销批量操作「\(snapshot.label)」，字幕恢复为 \(cues.count) 句（原 \(beforeUndoCount) 句）。")
         showToast("已撤销「\(snapshot.label)」，恢复至 \(cues.count) 句")
@@ -4093,7 +4138,7 @@ final class AppState: ObservableObject {
             }
         }
         guard fixedCount > 0 else {
-            showToast("当前短时长句紧贴下一句，推荐使用「智能碎句合并」处理")
+            showToast("句后没有可用空隙，未延长。")
             return 0
         }
 
@@ -4109,7 +4154,7 @@ final class AppState: ObservableObject {
             recomputeQC()
             return 0
         }
-        showToast("已向后安全延展 \(fixedCount) 条短字幕时长（未越过下一句，可一键撤销）")
+        showToast("已延长 \(fixedCount) 句，可撤销。")
         return fixedCount
     }
 
@@ -4121,7 +4166,7 @@ final class AppState: ObservableObject {
             return
         }
         guard !pendingDeltaReviewIndices.isEmpty else {
-            showToast("当前没有新增未译或合并待复审条目，无需重复扣费审校")
+            showToast("暂无待复审字幕。")
             return
         }
         openTranslateSheet(mode: .pendingDeltaReview, scope: .untranslatedOnly, forceRetranslate: false)
@@ -4142,7 +4187,7 @@ final class AppState: ObservableObject {
             return true
         }
         guard !targetIndices.isEmpty else {
-            showToast("当前没有需要局部补译或复审的异常句（原已审句免重复扣费）")
+            showToast("没有待复审字幕，未发请求。")
             return
         }
         let untransCount = targetIndices.filter { cues[$0].effectiveReviewState == .untranslated }.count
@@ -4188,7 +4233,7 @@ final class AppState: ObservableObject {
         }
         activeProject = project
         _ = persistActiveProject()
-        showToast("已为当前工程应用 Higgsfield 双语成片样式（暖黄简中在上 · 近白原文在下，不影响全局预设与其他项目）")
+        showToast("已为当前工程套用双语样式。")
     }
 
     func updateCue(_ updated: SubtitleCue, persist: Bool = true) {
@@ -4214,6 +4259,7 @@ final class AppState: ObservableObject {
         let existing = cues[idx]
         var normalized = updated
         normalized.clearSplitOffsetsIfChanged(from: existing)
+        if normalized.sourceText != existing.sourceText { normalized.flags.remove(.suspectedHallucination) }
         if normalized.targetText != existing.targetText {
             let trimmed = normalized.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
             if normalized.reviewStateOverride == existing.reviewStateOverride {
@@ -4328,7 +4374,7 @@ final class AppState: ObservableObject {
             return
         }
         guard let project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
-            showToast("当前工程没有可用的本地视频文件，无法执行声纹对轴校准。")
+            showToast("请先关联本地视频再对轴。")
             return
         }
         guard !cues.isEmpty else {
@@ -4354,18 +4400,18 @@ final class AppState: ObservableObject {
             status: .running,
             progress: 0.05,
             currentStage: .alignSegment,
-            detailMessage: "正在使用本机 Metal 重新校准时间轴（$0.00）…"
+            detailMessage: "正在本机重新对轴（免费）…"
         )
         guard beginJob(project.id, jobId: job.id) else { return }
         let recalibRevision = cueRevision
         defer { endJob(project.id) }
         upsertJob(job)
-        setBusy(true, label: "本机 Metal 离线重新对轴中（$0.00）…", progress: 0.05)
+        setBusy(true, label: "本机对轴中（免费）…", progress: 0.05)
         liveTask = LiveTaskBanner(
             kind: .transcribe,
             phase: .running,
             title: "正在本机重新校准时间轴 · $0.00 离线",
-            subtitle: "正在扫描跨语种嵌入片段与词级锚点，不消耗任何云端 API 额度…",
+            subtitle: "正在本机检查字幕时间，免费。",
             progress: 0.05,
             startedAt: Date()
         )
@@ -4421,7 +4467,7 @@ final class AppState: ObservableObject {
                 kind: .transcribe,
                 phase: .completed,
                 title: "时间轴重新校准完成 · 共 \(cues.count) 句（$0.00）",
-                subtitle: "已用本机 Metal 词锚与多语种片段恢复修复错轴挤句，未消耗云端 API",
+                subtitle: "已在本机完成对轴，未产生云端费用。",
                 progress: 1.0,
                 completedCount: cues.count,
                 totalCount: cues.count,
@@ -4723,7 +4769,7 @@ final class AppState: ObservableObject {
                 let added = targetBatch.enqueue(projects: created, store: store)
                 selectedRecordsTab = .batch
                 selectedSection = .records
-                showToast("已将 \(added) 条视频加入批量组合「\(groupName)」，统一选好预设即可一条龙跑完")
+                showToast("已将 \(added) 条视频加入「\(groupName)」。")
             }
             return
         }
@@ -4857,6 +4903,13 @@ final class AppState: ObservableObject {
         }
     }
 
+    static func transcriptionCharge(_ amount: Double, pending: Bool) -> String {
+        if pending {
+            return amount > 0 ? String(format: "已结算 $%.4f · 另有待核回执", amount) : "费用待核，请先查账单"
+        }
+        return amount > 0 ? String(format: "实花 $%.4f", amount) : "$0.00"
+    }
+
     func runLocalTranscription(force: Bool = false) async {
         await runTranscription(engine: settings.transcriptionEngine, language: activeProject?.sourceLanguage ?? "auto", force: force)
     }
@@ -4924,7 +4977,7 @@ final class AppState: ObservableObject {
         if (engine.isCloudAPI || allowCloudIntroForLocal),
            settings.monthlyBudgetLimitUSD > 0,
            (monthSpendUSD + heldMonthBudgetUSD) >= settings.monthlyBudgetLimitUSD {
-            showToast(String(format: "本月已支出与冻结总额 $%.3f 已达预算上限 $%.2f，已暂停云端转写。", monthSpendUSD + heldMonthBudgetUSD, settings.monthlyBudgetLimitUSD))
+            showToast(String(format: "已用和预留 $%.3f 达上限 $%.2f，转写暂停。", monthSpendUSD + heldMonthBudgetUSD, settings.monthlyBudgetLimitUSD))
             return
         }
 
@@ -5015,6 +5068,28 @@ final class AppState: ObservableObject {
             usageRecords = store.loadUsageRecords()
             cacheStats = store.cacheCounts()
             try input.verify()
+            let costTag = Self.transcriptionCharge(result.actualCostUSD, pending: result.hasPendingReceipt)
+            let rejectedNote = result.rejectedNonSpeechCount > 0
+                ? "已自动拦截 \(result.rejectedNonSpeechCount) 条无人声幻觉" : ""
+            if !rejectedNote.isEmpty {
+                liveTask?.subtitle = rejectedNote
+                if result.cues.isEmpty {
+                    let cost = costTag
+                    job.detailMessage = "\(rejectedNote) · 原稿已保留 · \(cost)"
+                    job.status = .completed
+                    job.progress = 1
+                    job.actualCostUSD = result.actualCostUSD
+                    upsertJob(job)
+                    lastResumeAction = nil
+                    liveTask = LiveTaskBanner(kind: .transcribe, phase: .completed,
+                                              title: "未识别到可用对白，原稿已保留",
+                                              subtitle: "\(rejectedNote) · \(cost)",
+                                              errorReason: result.warningMessage, progress: 1,
+                                              actualCostUSD: result.actualCostUSD,
+                                              savedByCacheUSD: result.savedByCacheUSD)
+                    return
+                }
+            }
             var insertedCues = result.cues
             if let wf = waveform {
                 insertedCues = SegmentationAndQC.snapCuesToWaveformVAD(cues: insertedCues, waveform: wf, maxSnapWindowMs: engine == .geminiAPI ? 320 : 240)
@@ -5029,7 +5104,7 @@ final class AppState: ObservableObject {
             cues = replacement.cues
             insertedCues = replacement.inserted
 
-            let costTag = result.actualCostUSD > 0 ? String(format: "$%.4f", result.actualCostUSD) : "$0.00"
+            if timeRangeMs == nil { project.resetTrackHistory() }
             project.plan[.transcribe] = .completed(summary: "\(engine.shortLabel) · \(cues.count) 句")
             project.plan[.alignSegment] = .completed(summary: "单行智能断句")
 
@@ -5079,7 +5154,7 @@ final class AppState: ObservableObject {
             job.progress = 1.0
             if let rl = rangeLabel {
                 job.detailMessage = "补转 \(rl) 新增 \(insertedCues.count) 句 · 总计 \(cues.count) 句（\(costTag)）"
-                log(.success, tag: "ASR", "\(engine.shortLabel) 局部补转 \(rl) 完成（\(result.modelUsed)）：新增 \(insertedCues.count) 句，合并后共 \(cues.count) 句，实花 \(costTag)。")
+                log(.success, tag: "ASR", "\(engine.shortLabel) 局部补转 \(rl) 完成（\(result.modelUsed)）：新增 \(insertedCues.count) 句，合并后共 \(cues.count) 句，\(costTag)。")
                 if let warn = result.warningMessage, !warn.isEmpty {
                     log(.warning, tag: "ASR", warn)
                     showToast(warn)
@@ -5088,7 +5163,7 @@ final class AppState: ObservableObject {
                     kind: .transcribe,
                     phase: .completed,
                     title: "局部补转完成 · 新增 \(insertedCues.count) 句",
-                    subtitle: "区间 \(rl) 已合并入时间轴，当前共 \(cues.count) 句 · 实花 \(costTag)",
+                    subtitle: "区间 \(rl) 已合并入时间轴，当前共 \(cues.count) 句 · \(costTag)",
                     errorReason: result.warningMessage,
                     progress: 1.0,
                     completedCount: insertedCues.count,
@@ -5101,7 +5176,7 @@ final class AppState: ObservableObject {
                 let alignNote = result.alignmentMethod.isEmpty ? "" : " · \(result.alignmentMethod)"
                 let rescueNote = result.rescuedIntroCueCount > 0 ? " · 已确认补听片头 \(result.rescuedIntroCueCount) 句" : ""
                 job.detailMessage = "完成 \(cues.count) 句 · \(result.modelUsed)\(alignNote)\(rescueNote)（\(costTag)）"
-                log(.success, tag: "ASR", "\(engine.shortLabel) 转写完成（\(result.modelUsed)\(alignNote)\(rescueNote)）：生成 \(cues.count) 句，实花 \(costTag)，缓存命中 \(result.cacheHitChunks) 块。")
+                log(.success, tag: "ASR", "\(engine.shortLabel) 转写完成（\(result.modelUsed)\(alignNote)\(rescueNote)）：生成 \(cues.count) 句，\(costTag)，缓存命中 \(result.cacheHitChunks) 块。")
                 if let warn = result.warningMessage, !warn.isEmpty {
                     log(.warning, tag: "ASR", warn)
                     showToast(warn)
@@ -5112,7 +5187,7 @@ final class AppState: ObservableObject {
                     title: result.rescuedIntroCueCount > 0
                         ? "语音转写完成 · 共 \(cues.count) 句（含补听片头 \(result.rescuedIntroCueCount) 句）"
                         : "语音转写完成 · 共 \(cues.count) 句",
-                    subtitle: "\(result.modelUsed)\(alignNote) · 实花 \(costTag)（缓存复用 \(result.cacheHitChunks) 块）",
+                    subtitle: "\(result.modelUsed)\(alignNote) · \(costTag)（缓存复用 \(result.cacheHitChunks) 块）",
                     errorReason: result.warningMessage,
                     progress: 1.0,
                     completedCount: cues.count,
@@ -5121,6 +5196,10 @@ final class AppState: ObservableObject {
                     savedByCacheUSD: result.savedByCacheUSD,
                     latestCueId: cues.first?.id
                 )
+            }
+            if !rejectedNote.isEmpty {
+                job.detailMessage += " · \(rejectedNote)"
+                liveTask?.subtitle = "\(rejectedNote) · \(costTag)"
             }
             upsertJob(job)
         } catch MediaPreflightError.sourceChanged {
@@ -5149,7 +5228,7 @@ final class AppState: ObservableObject {
             upsertJob(job)
             liveTask?.phase = .paused
             liveTask?.title = "语音转写已暂停"
-            liveTask?.subtitle = "继续时将复用匹配的缓存。云端请求未收到回执时，请先核实是否已扣费。"
+            liveTask?.subtitle = "可复用缓存，缺回执先核对账单。"
             liveTask?.canResume = true
             log(.info, tag: "ASR", "语音转写已由用户暂停。")
         } catch {
@@ -5227,6 +5306,20 @@ final class AppState: ObservableObject {
 
     private var studioQuoteID = UUID()
 
+    /// Drop only derived UI state, not the paid ASR/translation cache or pending receipts.
+    func invalidateCueActions() {
+        pendingCostGate = nil
+        studioQuoteID = UUID()
+        lastResumeAction = nil
+        liveTask?.canResume = false
+        if let latest = liveTask?.latestCueId, !cues.contains(where: { $0.id == latest }) {
+            liveTask?.latestCueId = nil
+        }
+        newCueFocusId = nil
+        pinnedFilterCueIds.removeAll()
+        inlineEditSnapshots.removeAll()
+    }
+
     // A peer can save metadata without touching cueRevision. Adopt those changes when
     // this window has no conflicting draft, otherwise keep the local edits for review.
     @discardableResult
@@ -5267,14 +5360,14 @@ final class AppState: ObservableObject {
         let requested = Set(action.sourceIds)
         let eligible = cues.indices.filter { index in
             let cue = cues[index]
-            guard requested.contains(cue.id) else { return false }
+            guard requested.contains(cue.id), cue.hasSourceText else { return false }
             if action.alternateOnly { return true }
             if cue.isProtectedFromAutomatedOverwrite { return false }
             if action.onlyExisting && cue.targetText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
             return !action.delta || cue.needsTargetedAIReview
         }
         guard !eligible.isEmpty else {
-            showToast("所选范围内已没有待处理的字幕，已保留人工定稿和锁定稿。")
+            showToast("没有可提交的字幕，已保留定稿和锁定句。")
             return nil
         }
         let selection = prepareSingleLineSource(indices: eligible, strictSingleLine: inputs.strict)
@@ -5705,7 +5798,7 @@ final class AppState: ObservableObject {
             upsertJob(job)
             liveTask?.phase = .paused
             liveTask?.title = "双语翻译已暂停 · 已保存 \(doneNow)/\(cues.count) 句"
-            liveTask?.subtitle = "继续时将仅在原批准范围内跳过本次已保存的句子。未收到回执的请求请先核实是否已扣费。"
+            liveTask?.subtitle = "仅续做原范围未完成句，缺回执先核对账单。"
             liveTask?.latestCueId = nextUntranslated?.id ?? liveTask?.latestCueId
             liveTask?.canResume = true
             log(.info, tag: "TRANSLATE", "双语翻译已由用户暂停，已安全落盘 \(doneNow)/\(cues.count) 句。")
@@ -5969,7 +6062,7 @@ final class AppState: ObservableObject {
                 guard persistActiveProject(checkingTextInputs: true) else { stopForDraftConflict(&job); return }
                 usageRecords = store.loadUsageRecords()
                 cacheStats = store.cacheCounts()
-                let msg = summary.budgetWarningMessage ?? "剩余预算不足以覆盖本段最大请求上限，已自动暂停防超支。"
+                let msg = summary.budgetWarningMessage ?? "剩余预算不足，已暂停发送。"
                 job.status = .pausedResumable
                 job.actualCostUSD = summary.actualCostUSD
                 job.errorMessage = msg
@@ -6003,7 +6096,7 @@ final class AppState: ObservableObject {
                 kind: .editorial,
                 phase: .completed,
                 title: "智能审校完成 · 优化 \(summary.modifiedCuesCount)/\(summary.totalReviewedCues) 句\(srcNote)",
-                subtitle: String(format: "%@（%@）· 原时间轴 100%% 未动 · 实花 $%.4f（可点「已审校」逐句对比或一键还原）", modelId, style.title, summary.actualCostUSD),
+                subtitle: String(format: "%@（%@）· 时间轴不变 · 实花 $%.4f", modelId, style.title, summary.actualCostUSD),
                 progress: 1.0,
                 completedCount: summary.totalReviewedCues,
                 totalCount: summary.totalReviewedCues,
@@ -6037,7 +6130,7 @@ final class AppState: ObservableObject {
             upsertJob(job)
             liveTask?.phase = .paused
             liveTask?.title = "智能审校已暂停 · 已优化 \(polishedCueCount) 句"
-            liveTask?.subtitle = "继续时将仅在原批准范围内跳过本次已保存的段落。未收到回执的请求请先核实是否已扣费。"
+            liveTask?.subtitle = "仅续做原范围未完成段，缺回执先核对账单。"
             liveTask?.canResume = true
             log(.info, tag: "POLISH", "智能审校已由用户暂停。")
         } catch {
@@ -6403,7 +6496,7 @@ final class AppState: ObservableObject {
         let pack = GlossaryPack(
             id: "biline_public_starter",
             name: "Biline 开源基础术语词库（脱敏公开版）",
-            notes: "含 AI 视频模型、影视镜头语言与达芬奇后期制作通用术语，不含任何个人或敏感词条",
+            notes: "涵盖 AI 视频、镜头与后期常用词。",
             isBuiltIn: true
         )
         let entries = DefaultGlossaries.publicStarterEntries
@@ -6508,7 +6601,7 @@ final class AppState: ObservableObject {
             copy.isRecommended = isEdRec
             if isEdRec {
                 copy.displayName = cleanModelDisplayName(copy.displayName, badge: "推荐审校")
-                copy.tierNote = "强上下文推理与跨句顺语序 · 适合边译边审与人工级精校"
+                copy.tierNote = "结合上下文翻译和审校。"
             } else {
                 copy.displayName = cleanModelDisplayName(copy.displayName)
             }
@@ -6537,21 +6630,21 @@ final class AppState: ObservableObject {
                 let low = m.id.lowercased()
                 if low == "gpt-transcribe" {
                     copy.displayName = "gpt-transcribe · 最新高准确（自动对轴）"
-                    copy.tierNote = "自动协商时间戳；无原生时间时用本机 Metal / 声纹强制对轴（$0 补轴）"
+                    copy.tierNote = "缺少时间戳时，本机免费对轴。"
                 } else if low == "whisper-1" {
                     copy.displayName = "whisper-1 · 词级时间戳（片头先试听）"
-                    copy.tierNote = "原生词级时间戳。检测到片头缺口时，先试听再决定是否补听。"
+                    copy.tierNote = "逐词对轴，片头先试听再补转。"
                 } else if low == "gpt-4o-transcribe" {
                     copy.displayName = "gpt-4o-transcribe · 多语种（自动对轴）"
-                    copy.tierNote = "按停顿短块切分并用本机 Metal / 声纹自动对轴"
+                    copy.tierNote = "按停顿分段，本机对轴。"
                 } else if low == "gpt-4o-mini-transcribe" {
                     copy.displayName = "gpt-4o-mini-transcribe · 轻量省钱（自动对轴）"
-                    copy.tierNote = "按停顿短块切分并用本机 Metal / 声纹自动对轴"
+                    copy.tierNote = "按停顿分段，本机对轴。"
                 }
                 return copy
             }
             if !list.contains(where: { $0.id == "whisper-1" }) {
-                list.insert(DiscoveredModel(id: "whisper-1", displayName: "whisper-1 · 词级时间戳（片头先试听）", provider: .openAI, supportsTranslation: false, supportsAudioTranscription: true, isRecommended: true, tierNote: "原生词级时间戳。检测到片头缺口时，先试听再决定是否补听。"), at: 0)
+                list.insert(DiscoveredModel(id: "whisper-1", displayName: "whisper-1 · 词级时间戳（片头先试听）", provider: .openAI, supportsTranslation: false, supportsAudioTranscription: true, isRecommended: true, tierNote: "逐词对轴，片头先试听再补转。"), at: 0)
             }
             let cur = settings.openAIASRModel
             if !cur.isEmpty && !list.contains(where: { $0.id == cur }) {
@@ -6832,7 +6925,7 @@ final class AppState: ObservableObject {
         activeProject = project
         showSafeZone = baseline.isVerticalSafeZone || project.height > project.width
         persistActiveProject()
-        showToast("已一键还原到修改前的样式（可点「撤回」反悔）")
+        showToast("已还原初始样式，可撤销。")
     }
 
     func resetStyleToSelectedPreset() {
@@ -7118,7 +7211,7 @@ final class AppState: ObservableObject {
         revealInFinder: Bool = true
     ) {
         guard let project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
-            showToast("当前工程没有本地视频源，请先导入视频后再烧录硬字幕")
+            showToast("请先关联原片再烧录。")
             return
         }
         // A second click must never cancel unrelated work. A replacement can
@@ -7255,7 +7348,7 @@ final class AppState: ObservableObject {
             }
         }
         guard let project = activeProject, let vPath = project.videoPath, FileManager.default.fileExists(atPath: vPath) else {
-            showToast("当前工程没有本地视频源，请先导入视频后再烧录硬字幕")
+            showToast("请先关联原片再烧录。")
             return
         }
         let srcURL = URL(fileURLWithPath: vPath)

@@ -9,7 +9,16 @@ private struct ActiveAppStateKey: FocusedValueKey {
     typealias Value = AppState
 }
 
+private struct CanUndoSubtitleKey: FocusedValueKey {
+    typealias Value = Bool
+}
+
 extension FocusedValues {
+    var canUndoSubtitle: Bool? {
+        get { self[CanUndoSubtitleKey.self] }
+        set { self[CanUndoSubtitleKey.self] = newValue }
+    }
+
     var activeAppState: AppState? {
         get { self[ActiveAppStateKey.self] }
         set { self[ActiveAppStateKey.self] = newValue }
@@ -43,8 +52,8 @@ final class BilineAppDelegate: NSObject, NSApplicationDelegate {
         let warning = NSAlert()
         warning.messageText = unresolved ? "退出会丢失未保存的草稿" : "退出会丢失临时会话"
         var lines = [String]()
-        if unresolved { lines.append("有窗口的修改尚未保存。请先另存本窗草稿或导出字幕。") }
-        if temporary { lines.append("当前工程和词库没有保存到正式库。请先导出需要保留的字幕和术语。") }
+        if unresolved { lines.append("有修改尚未保存，请先另存或导出。") }
+        if temporary { lines.append("临时工程和词库会丢失，请先导出字幕和术语。") }
         warning.informativeText = lines.joined(separator: "\n")
         warning.addButton(withTitle: "返回应用")
         warning.addButton(withTitle: "仍然退出")
@@ -66,6 +75,7 @@ enum BilineEntryPoint {
 struct BilineApp: App {
     @NSApplicationDelegateAdaptor(BilineAppDelegate.self) var appDelegate
     @FocusedValue(\.activeAppState) private var focusedState
+    @FocusedValue(\.canUndoSubtitle) private var canUndoSubtitle
 
     var body: some Scene {
         WindowGroup("Biline · 字轨", id: "workspace", for: WorkspaceTarget.self) { $target in
@@ -78,23 +88,24 @@ struct BilineApp: App {
         .handlesExternalEvents(matching: [])
         .defaultSize(width: 1340, height: 830)
         .commands {
-            BilineMenuCommands(focusedState: focusedState)
+            BilineMenuCommands(focusedState: focusedState, canUndoSubtitle: canUndoSubtitle == true)
         }
     }
 }
 
 struct BilineMenuCommands: Commands {
     let focusedState: AppState?
+    let canUndoSubtitle: Bool
     @Environment(\.openWindow) private var openWindow
 
     var body: some Commands {
         CommandGroup(replacing: .newItem) {
-            Button("新建 / 导入视频与字幕…") {
+            Button("导入素材…") {
                 focusedState?.showImportSheet = true
             }
             .keyboardShortcut("n", modifiers: .command)
 
-            Button("新建独立工作窗口（并行处理另一条视频）") {
+            Button("新建独立窗口") {
                 openWindow(id: "workspace", value: WorkspaceTarget())
             }
             .keyboardShortcut("n", modifiers: [.command, .shift])
@@ -115,7 +126,7 @@ struct BilineMenuCommands: Commands {
             Button("前进下一页") { _ = focusedState?.navigateForward() }
                 .keyboardShortcut("]", modifiers: .command)
             Divider()
-            Button("展开或收起字幕索引") { focusedState?.toggleSubtitleIndex() }
+            Button("切换字幕索引") { focusedState?.toggleSubtitleIndex() }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
             Divider()
             ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
@@ -124,7 +135,7 @@ struct BilineMenuCommands: Commands {
                 }
             }
             Divider()
-            Button("放大查阅视频预览 (⇧F / P)") {
+            Button("放大查阅 (⇧F / P)") {
                 focusedState?.toggleCinemaPreview()
             }
         }
@@ -133,41 +144,59 @@ struct BilineMenuCommands: Commands {
                 .keyboardShortcut("k", modifiers: .command)
             Button("静音 / 取消静音") { focusedState?.toggleMute() }
                 .keyboardShortcut("m", modifiers: [.command, .shift])
-            Button("循环播放当前句") { focusedState?.loopActiveCue.toggle() }
+            Button("循环当前句") { focusedState?.loopActiveCue.toggle() }
                 .keyboardShortcut("l", modifiers: .command)
             Divider()
-            Button("当前句入点吸附播放头 (Q / [)") { focusedState?.setActiveCueStartToPlayhead() }
-            Button("当前句出点吸附播放头 (W / ])") { focusedState?.setActiveCueEndToPlayhead() }
-            Button("在播放头拆分为两句 (C / ⌘B)") { focusedState?.splitCueAtPlayheadOrSelected() }
+            Button("设为入点 (Q / [)") {
+                guard focusedState?.canTriggerStudioMenuEdit == true else { return }
+                focusedState?.setActiveCueStartToPlayhead()
+            }
+            Button("设为出点 (W / ])") {
+                guard focusedState?.canTriggerStudioMenuEdit == true else { return }
+                focusedState?.setActiveCueEndToPlayhead()
+            }
+            Button("拆分字幕 (C / ⌘B)") {
+                guard focusedState?.canTriggerStudioMenuEdit == true else { return }
+                focusedState?.splitCueAtPlayheadOrSelected()
+            }
                 .keyboardShortcut("b", modifiers: .command)
-            Button("与下一句合并") { focusedState?.mergeSelectedWithNext() }
+            Button("与下一句合并") {
+                guard focusedState?.canTriggerStudioMenuEdit == true else { return }
+                focusedState?.mergeSelectedWithNext()
+            }
                 .keyboardShortcut("m", modifiers: .command)
-            Button("切换时间轴磁吸 (N)") { focusedState?.toggleMagneticSnap() }
-            Button("时间轴缩放至全片 (⇧Z)") { focusedState?.requestTimelineZoomFit() }
-            Button("按人声波形吸附对齐") { focusedState?.snapAllCuesToWaveform() }
+            Button("切换磁吸 (N)") { focusedState?.toggleMagneticSnap() }
+            Button("显示全片 (⇧Z)") { focusedState?.requestTimelineZoomFit() }
+            Button("波形对齐") {
+                guard focusedState?.canTriggerStudioMenuEdit == true else { return }
+                focusedState?.snapAllCuesToWaveform()
+            }
             Divider()
-            Button("全片漏句检测与局部补转…") { focusedState?.openGapRescueSheet() }
+            Button("查漏补转…") { focusedState?.openGapRescueSheet() }
                 .keyboardShortcut("g", modifiers: [.command, .shift])
-            Button("智能断句与碎句批量合并…") { focusedState?.openSmartMergeSheet() }
+            Button("碎句合并…") { focusedState?.openSmartMergeSheet() }
                 .keyboardShortcut("m", modifiers: [.command, .option])
-            Button("撤销上一次批量合并") { _ = focusedState?.undoLastCueBatchOperation() }
-                .keyboardShortcut("z", modifiers: [.command, .option])
-                .disabled(focusedState?.canUndoCueBatchOperation != true)
-            Button("仅局部补译与复审异常句…") { focusedState?.openPendingDeltaPolishSheet() }
+            Button("撤销字幕操作") { _ = focusedState?.undoSubtitleFromMenu() }
+                .keyboardShortcut("z", modifiers: .command)
+                .disabled(!canUndoSubtitle)
+            Button("局部复审…") { focusedState?.openPendingDeltaPolishSheet() }
                 .keyboardShortcut("d", modifiers: [.command, .shift])
             Divider()
-            Button("仅重译当前句") { focusedState?.retranslateSelectedCueOnly() }
+            Button("仅重译当前句") {
+                guard focusedState?.canTriggerStudioMenuEdit == true else { return }
+                focusedState?.retranslateSelectedCueOnly()
+            }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-            Button("翻译与智能审校…") { focusedState?.openTranslateSheet() }
+            Button("翻译与审校…") { focusedState?.openTranslateSheet() }
                 .keyboardShortcut("t", modifiers: .command)
-            Button("仅审校已译字幕…") { focusedState?.openEditorialSheet() }
+            Button("仅审校译文…") { focusedState?.openEditorialSheet() }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
-            Button("切换右侧样式排版抽屉") {
+            Button("样式排版") {
                 focusedState?.selectedSection = .studio
                 focusedState?.showStyleInspector.toggle()
             }
             .keyboardShortcut("y", modifiers: .command)
-            Button("导出字幕 / 烧录成片…") { focusedState?.showExportSheet = true }
+            Button("导出与烧录…") { focusedState?.showExportSheet = true }
                 .keyboardShortcut("e", modifiers: .command)
         }
     }
@@ -177,6 +206,7 @@ struct BilineMenuCommands: Commands {
 /// while sharing one thread-safe WAL SQLiteStore and cross-window live sync notifications.
 struct WorkspaceWindowRoot: View {
     @StateObject private var state: AppState
+    @ObservedObject private var updater = UpdateController.shared
     @Binding private var target: WorkspaceTarget
 
     init(target: Binding<WorkspaceTarget>) {
@@ -189,6 +219,11 @@ struct WorkspaceWindowRoot: View {
         MainShellView()
             .environmentObject(state)
             .focusedSceneValue(\.activeAppState, state)
+            // The reference stays the same on deletion. Publish the availability
+            // separately so the menu updates before the next key or focus change.
+            .focusedSceneValue(\.canUndoSubtitle,
+                state.canUndoCueBatchOperation && !state.isBusy && state.saveProblem == nil
+                    && state.isStudioInteractionActive && !updater.showUpdateSheet)
             .preferredColorScheme(state.preferredSwiftUIScheme)
             .frame(minWidth: 1080, minHeight: 700)
             .navigationTitle(windowTitle)
@@ -197,7 +232,10 @@ struct WorkspaceWindowRoot: View {
                 WorkspaceExitGuard.shared.register(state)
                 AppState.applyAppearance(state.settings.appearanceMode)
             }
-            .onDisappear { WorkspaceExitGuard.shared.unregister(state) }
+            .onDisappear {
+                state.stopWorkspaceChecks()
+                WorkspaceExitGuard.shared.unregister(state)
+            }
             .background(WorkspaceBinding(state: state, projectID: state.activeProject?.id, title: windowTitle)
                 .frame(width: 0, height: 0))
             .onChange(of: state.activeProject?.id, initial: true) { _, id in
@@ -323,6 +361,15 @@ struct DaVinciHotkeyHost: NSViewRepresentable {
             case .consumed: return nil
             case .editor: return event
             case .shortcuts: break
+            }
+            if mods == .command, event.charactersIgnoringModifiers?.lowercased() == "z",
+               state.canUndoCueBatchOperation, !state.showCinemaPreview {
+                if !event.isARepeat { state.undoLastCueBatchOperation() }
+                return nil
+            }
+            if event.keyCode == 51, mods == .command, !state.showCinemaPreview {
+                if !event.isARepeat { state.deleteCues(ids: state.visibleDeletionIDs) }
+                return nil
             }
             guard mods.isDisjoint(with: [.command, .option, .control]) else { return event }
 
@@ -517,7 +564,7 @@ struct MainShellView: View {
                         Text("松手即可一键导入视频或字幕")
                             .font(.system(size: 18, weight: .bold))
                             .foregroundColor(.white)
-                        Text("单条视频直接进入工作台 · 同时拖入 2 条及以上自动进入「批量流水线」一条龙处理")
+                        Text("单条进工作台，多条进批量队列。")
                             .font(.system(size: 12.5))
                             .foregroundColor(.white.opacity(0.82))
                             .multilineTextAlignment(.center)
@@ -649,7 +696,7 @@ struct MainShellView: View {
         let untranslatedCount = state.untranslatedCueIndices.count
         let needTranscribe = hasVideo && !hasCues
         let needTranslate = !isChineseDirect && hasCues && untranslatedCount > 0
-        let allTranslated = hasCues && (isChineseDirect || untranslatedCount == 0)
+        let allTranslated = hasCues && translatedCount == state.cues.count
         let isTranscribing = state.liveTask?.phase == .running && state.liveTask?.kind == .transcribe
         let isTranslating = state.liveTask?.phase == .running && state.liveTask?.kind == .translate
         let isPolishing = state.liveTask?.phase == .running && state.liveTask?.kind == .editorial
@@ -682,17 +729,17 @@ struct MainShellView: View {
                         Button {
                             state.revealProjectFolderSmart(p)
                         } label: {
-                            Label("在访达中打开工程文件夹", systemImage: "folder")
+                            Label("工程文件夹", systemImage: "folder")
                         }
                         Button {
                             state.revealProjectWorkspaceInFinder(p)
                         } label: {
-                            Label("打开缓存工作区 (Biline_Work)", systemImage: "tray.full")
+                            Label("缓存文件夹", systemImage: "tray.full")
                         }
                         Button {
                             state.copyProjectSourcePath(p)
                         } label: {
-                            Label("复制原视频路径", systemImage: "doc.on.doc")
+                            Label("复制原片路径", systemImage: "doc.on.doc")
                         }
                     }
                     Divider()
@@ -701,13 +748,13 @@ struct MainShellView: View {
                     state.selectedRecordsTab = .library
                     state.selectedSection = .records
                 } label: {
-                    Label("查看全部历史工程…", systemImage: "clock.arrow.circlepath")
+                    Label("历史工程…", systemImage: "clock.arrow.circlepath")
                 }
                 Button {
                     state.selectedRecordsTab = .batch
                     state.selectedSection = .records
                 } label: {
-                    Label("打开批量流水线…", systemImage: "square.stack.3d.up")
+                    Label("批量流水线…", systemImage: "square.stack.3d.up")
                 }
             } label: {
                 HStack(spacing: 8) {
@@ -745,7 +792,7 @@ struct MainShellView: View {
             .menuIndicator(.hidden)
             .fixedSize()
             .focusEffectDisabled()
-            .help("查看视频规格、切换双语/中文直出、打开工程文件夹或切换历史工程")
+            .help("查看视频、切换模式或打开历史工程")
 
             // Group 2: Subtitle Index Toggle (⇧⌘L)
             Button { state.toggleSubtitleIndex() } label: {
@@ -813,7 +860,7 @@ struct MainShellView: View {
                             state.selectedSection = .studio
                             state.openEditorialSheet()
                         }
-                        .help("中文直出已跳过翻译；可选轻量修正同音错别字与标点（不改原意）")
+                        .help("中文直出跳过翻译，可校对错字和标点")
                     } else {
                         workflowPill(
                             title: "2 翻译",
@@ -882,7 +929,7 @@ struct MainShellView: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help("导入本地视频、字幕或 YouTube 链接（⌘N）；拖入 ≥2 条视频自动进批量流水线")
+            .help("导入视频、字幕或 YouTube 链接 · ⌘N")
 
             Button {
                 state.showExportSheet = true
@@ -1032,7 +1079,7 @@ struct MainShellView: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help("发现新版本 v\(release.version)，点击查看更新日志并一键后台更新")
+            .help("查看 v\(release.version) 更新说明")
 
         case .downloading(let progress):
             Button {
@@ -1053,7 +1100,7 @@ struct MainShellView: View {
             }
             .buttonStyle(.plain)
             .focusEffectDisabled()
-            .help("正在后台下载更新包，你可以继续正常剪辑；点击查看详情或取消")
+            .help("更新下载中，点此查看或取消")
 
         case .installing:
             HStack(spacing: 5) {
@@ -1344,7 +1391,7 @@ private struct UpdateReleaseSheet: View {
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(BilineTheme.warmGold)
                         Spacer()
-                        Button("在浏览器查看完整发布页 ↗") {
+                        Button("查看发布页 ↗") {
                             if let url = URL(string: "https://github.com/YIFO98/Biline/releases/tag/v\(rel.version)") {
                                 NSWorkspace.shared.open(url)
                             }
@@ -1412,7 +1459,7 @@ private struct UpdateReleaseSheet: View {
                     }
                     ProgressView(value: progress)
                         .tint(BilineTheme.warmGold)
-                    Text("关闭本窗口即可继续剪辑，顶部右上角会持续显示下载进度。")
+                    Text("关闭后可在右上角看进度。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
@@ -1467,7 +1514,7 @@ private struct UpdateReleaseSheet: View {
                     .foregroundColor(BilineTheme.textMuted)
                     .focusEffectDisabled()
 
-                    Button("前往「更新与关于」") {
+                    Button("更新与关于") {
                         onOpenSettings()
                     }
                     .buttonStyle(.bordered)
@@ -1482,7 +1529,7 @@ private struct UpdateReleaseSheet: View {
                     Button {
                         updater.downloadAndInstall(runInBackground: true)
                     } label: {
-                        Label("后台下载并更新", systemImage: "arrow.down.circle.fill")
+                        Label("下载并更新", systemImage: "arrow.down.circle.fill")
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)

@@ -193,140 +193,42 @@ struct WaveformTimelineView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
                 .buttonStyle(.plain)
-                .help("拖动字幕边缘时自动吸附播放头与相邻句边界（快捷键 N）")
+                .help("吸附播放头和相邻句边界 · N")
 
-                // Elevated High-Visibility Timeline Calibration Dock ("重新对轴 · 波形对齐 · 防重叠")
-                HStack(spacing: 6) {
-                    Text("对轴校准")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(BilineTheme.warmGold)
-                        .padding(.leading, 4)
-
-                    if state.activeProject?.videoPath != nil && !state.cues.isEmpty {
-                        Button {
-                            state.startOfflineTimelineRecalibration()
-                        } label: {
-                            HStack(spacing: 4.5) {
-                                Image(systemName: "scope")
-                                    .font(.system(size: 12.5, weight: .bold))
-                                Text("重新对轴 · $0")
-                                    .font(.system(size: 12.5, weight: .bold))
-                            }
-                            .foregroundColor(Color(hex: "#191510"))
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(
-                                LinearGradient(
-                                    colors: [Color(hex: "#F6C95E"), Color(hex: "#DFAA3C")],
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            )
-                            .clipShape(Capsule())
-                            .shadow(color: BilineTheme.warmGold.opacity(0.22), radius: 3, y: 1)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(state.hasActiveRunningTask)
-                        .opacity(state.hasActiveRunningTask ? 0.5 : 1.0)
-                        .help("本机 Metal 离线深度校准全片时间轴（$0.00 不耗 API，自动修复跨语种错轴、合并碎词并补齐云端漏块）")
+                Menu {
+                    Section("免费校准") {
+                        Button("重新对轴") { state.startOfflineTimelineRecalibration() }
+                            .disabled(state.activeProject?.videoPath == nil || state.cues.isEmpty)
+                        Button("波形对齐") { state.snapAllCuesToWaveform() }
+                            .disabled(state.cues.isEmpty || state.waveform == nil)
+                        Button("防重叠") { state.fixAllOverlaps() }
+                            .disabled(state.cues.isEmpty)
                     }
-
-                    Button {
-                        state.snapAllCuesToWaveform()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "wand.and.stars")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(BilineTheme.teal)
-                            Text("波形对齐")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(BilineTheme.paperWhite)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(BilineTheme.teal.opacity(0.14))
-                        .overlay(Capsule().stroke(BilineTheme.teal.opacity(0.45), lineWidth: 0.8))
-                        .clipShape(Capsule())
+                    Section("按需补救") {
+                        Button("碎句合并…") { state.openSmartMergeSheet() }
+                            .disabled(state.cues.count < 2)
+                        Button("查漏补转…") { state.openGapRescueSheet() }
+                            .disabled(state.activeProject?.videoPath == nil)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(state.cues.isEmpty || state.hasActiveRunningTask)
-                    .help("将所有字幕起止点微调吸附到最近的人声波形边缘（±260ms）")
-
-                    Button {
-                        state.fixAllOverlaps()
-                    } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "checkmark.shield.fill")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(BilineTheme.green)
-                            Text("防重叠")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(BilineTheme.paperWhite)
-                        }
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 4.5)
-                        .background(BilineTheme.green.opacity(0.13))
-                        .overlay(Capsule().stroke(BilineTheme.green.opacity(0.42), lineWidth: 0.8))
-                        .clipShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(state.cues.isEmpty || state.hasActiveRunningTask)
-                    .help("一键消除全片所有重叠时间码，确保相邻字幕至少留出 40ms 安全间隙")
-
-                    if state.activeProject?.videoPath != nil && !state.cues.isEmpty {
-                        Button {
-                            state.openGapRescueSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "waveform.badge.magnifyingglass")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(BilineTheme.warmGold)
-                                Text("查漏补转")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(BilineTheme.paperWhite)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(BilineTheme.warmGold.opacity(0.12))
-                            .overlay(Capsule().stroke(BilineTheme.warmGold.opacity(0.42), lineWidth: 0.8))
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(state.hasActiveRunningTask)
-                        .help("扫描全片声纹疑似漏句区间（⇧⌘G · 支持多语种混剪预听与批量局部补转）")
-                    }
-
-                    if state.cues.count >= 2 {
-                        Button {
-                            state.openSmartMergeSheet()
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "arrow.triangle.merge")
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(BilineTheme.warmGold)
-                                Text("碎句合并")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(BilineTheme.paperWhite)
-                            }
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 4.5)
-                            .background(BilineTheme.cardBg)
-                            .overlay(Capsule().stroke(BilineTheme.borderSubtle, lineWidth: 0.8))
-                            .clipShape(Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(state.hasActiveRunningTask)
-                        .help("智能识别超短碎句与被拆专名，预览双语和实际宽度后批量合并（⌥⌘M · 支持 ⌥⌘Z 局部撤销，最多 8 步）")
-                    }
+                } label: {
+                    Label("校准与工具", systemImage: "slider.horizontal.3")
                 }
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(BilineTheme.cardElevated.opacity(0.75))
-                .overlay(
-                    Capsule()
-                        .stroke(BilineTheme.warmGold.opacity(0.38), lineWidth: 1)
-                )
-                .clipShape(Capsule())
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .font(.system(size: 12))
+                .foregroundColor(BilineTheme.textSecondary)
+                .disabled(state.hasActiveRunningTask || state.saveProblem != nil)
+                .accessibilityIdentifier("timeline.calibration")
+                .help("免费校准，或按需合并与补转")
+                Button { state.insertBlankCueAtPlayhead() } label: {
+                    Label("新建字幕", systemImage: "plus")
+                }
+                .font(.system(size: 12))
+                .buttonStyle(.plain)
+                .foregroundColor(BilineTheme.textSecondary)
+                .disabled(state.activeProject == nil || state.hasActiveRunningTask || state.saveProblem != nil)
+                .accessibilityIdentifier("timeline.cue.insert")
+                .help("在播放头所在的空隙新增一句")
 
                 // Subtle DaVinci Shortcut Legend Popover
                 Button {
@@ -361,7 +263,7 @@ struct WaveformTimelineView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
-                .help("缩放时间轴以完整显示全片（Shift+Z）")
+                .help("全片适应时间轴 · ⇧Z")
 
                 HStack(spacing: 5) {
                     Button {
@@ -537,7 +439,7 @@ struct WaveformTimelineView: View {
                 Image(systemName: "keyboard.fill")
                     .font(.system(size: 12))
                     .foregroundColor(BilineTheme.warmGold)
-                Text("达芬奇剪辑键位（匹配你的 Resolve-BD 预设）")
+                Text("达芬奇剪辑键位 · Resolve-BD")
                     .font(.system(size: 12.5, weight: .bold))
                     .foregroundColor(BilineTheme.paperWhite)
             }
@@ -548,16 +450,18 @@ struct WaveformTimelineView: View {
                 shortcutRow("Space", "播放 / 暂停")
                 shortcutRow("J / K / L", "倒放加速 / 停止 / 正向快进")
                 shortcutRow("← / → · ⇧← / ⇧→", "逐帧微调（±1 帧）· 快速步进（±10 帧）")
-                shortcutRow("↑ / ↓", "跳转上一句 / 下一句字幕")
+                shortcutRow("↑ / ↓", "上一句 / 下一句")
+                shortcutRow("⌘⌫ · ⌘Z", "删除选中句 · 撤销字幕操作")
+                shortcutRow("⇧⌘G · ⌥⌘M", "查漏补转 · 碎句合并")
                 shortcutRow("Shift + 滚轮 / 触控板", "水平平移时间轴")
                 shortcutRow("Option + 滚轮 / 双指捏合", "以鼠标为中心缩放时间轴")
                 shortcutRow("G / H · ⇧Z", "缩小 / 放大时间轴 · 一键适配全片")
                 shortcutRow("N", "开启 / 关闭人声波形磁吸")
                 shortcutRow("Q / W · C", "吸附当前句入点 / 出点 · 在播放头拆句")
-                shortcutRow("⇧F / P · 双击画面", "放大查阅（影院级缩放审片，Esc 退出）")
+                shortcutRow("⇧F / P · 双击画面", "放大查阅 · Esc 退出")
             }
 
-            Text("注：在左侧编辑字幕文字时不会触发单键快捷键，安心打字。")
+            Text("编辑文字时，剪辑单键暂停。")
                 .font(.system(size: 10.5))
                 .foregroundColor(BilineTheme.textMuted)
                 .padding(.top, 2)

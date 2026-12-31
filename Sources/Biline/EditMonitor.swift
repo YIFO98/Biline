@@ -42,10 +42,10 @@ struct EditMonitor: View {
                     Image(systemName: "film.stack")
                         .font(.system(size: 38, weight: .light))
                         .foregroundStyle(BilineTheme.warmGold.opacity(0.92))
-                    Text("导入视频 / 字幕开始制作")
+                    Text("导入视频或字幕")
                         .font(.system(size: 18, weight: .bold))
                         .foregroundStyle(BilineTheme.cinemaText)
-                    Text("将本地视频或字幕直接拖入窗口，或点击下方按钮导入（多条视频自动进入批量流水线）")
+                    Text("拖入多条视频时自动加入批量队列。")
                         .font(.system(size: 13))
                         .foregroundStyle(BilineTheme.cinemaText.opacity(0.68))
                         .multilineTextAlignment(.center)
@@ -54,7 +54,7 @@ struct EditMonitor: View {
                     Button {
                         state.showImportSheet = true
                     } label: {
-                        Label("导入视频 / 字幕开始制作…", systemImage: "plus.circle.fill")
+                        Label("选择文件…", systemImage: "plus.circle.fill")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundStyle(.white)
                             .padding(.horizontal, 18)
@@ -69,6 +69,7 @@ struct EditMonitor: View {
                             )
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("导入视频 / 字幕开始制作…")
                     .focusEffectDisabled()
                     .padding(.top, 2)
 
@@ -83,7 +84,7 @@ struct EditMonitor: View {
                     }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
-                    .help("重新载入内置 4 句双语演示工程（若已存在则直接打开，不会重复创建）")
+                    .help("打开内置双语示例，不重复创建")
                 }
                 .padding(24)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -152,7 +153,7 @@ struct MonitorCanvas<Backdrop: View>: View {
                     case .second: onPlay?()
                     }
                 })
-            .help("拖动查看细节，双击复位。按 P 进入影院放大。")
+            .help("拖动平移，双击复位，按 P 放大")
             .onChange(of: view) { _,_ in resetView() }
         }
         .onAppear { resetView() }
@@ -229,14 +230,14 @@ private struct MonitorHeader: View {
                                             in: RoundedRectangle(cornerRadius: 4))
                         }
                         .accessibilityLabel(zoom.rawValue)
-                        .help(zoom == .captions ? "放大字幕区域，双击复位" : "完整画面适应视口")
+                        .help(zoom == .captions ? "放大字幕区域，双击复位" : "显示完整画面")
                     }
                 }
                 .padding(1)
                 .background(.white.opacity(0.085), in: RoundedRectangle(cornerRadius: 5))
 
                 tool("安全线", "rectangle.dashed", active: state.showSafeZone, text: !narrow,
-                     tip: "字幕安全区参考线（仅预览辅助，不会烧录进成片）") { state.showSafeZone.toggle() }
+                     tip: "字幕安全线仅供预览，不会烧进成片") { state.showSafeZone.toggle() }
 
                 tool("放大 P", "arrow.up.left.and.arrow.down.right", text: !tiny) { state.toggleCinemaPreview() }
 
@@ -258,15 +259,17 @@ private struct MonitorHeader: View {
                         options.sample.toggle()
                     } label: {
                         HStack {
-                            Text("样字预览（空隙时看效果）")
+                            Text("样字预览")
                             if options.sample { Image(systemName: "checkmark") }
                         }
                     }
+                    .accessibilityLabel("样字预览（空隙时看效果）")
                     Button {
                         preview.toggle(for: state)
                     } label: {
-                        Label(preview.detached ? "收回独立浮窗" : "弹出独立预览浮窗", systemImage: "macwindow.on.rectangle")
+                        Label(preview.detached ? "收回浮窗" : "弹出预览浮窗", systemImage: "macwindow.on.rectangle")
                     }
+                    .accessibilityLabel(preview.detached ? "收回独立浮窗" : "弹出独立预览浮窗")
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.system(size: 11, weight: .semibold))
@@ -277,7 +280,7 @@ private struct MonitorHeader: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("更多预览工具：100% / 200% 倍率、样字预览、弹出独立浮窗")
+                .help("查看倍率、样字和浮窗")
             }
             .buttonStyle(.plain)
             .font(.system(size: narrow ? 10 : 11))

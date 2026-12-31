@@ -38,7 +38,7 @@ struct ExportSourceCheck: View {
                     Text(issue).foregroundStyle(BilineTheme.red)
                 } else {
                     ProgressView().controlSize(.small)
-                    Text("正在本机试读首帧和音轨…").foregroundStyle(.secondary)
+                    Text("正在试读首帧和音轨…").foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("重新预检") {
@@ -47,7 +47,7 @@ struct ExportSourceCheck: View {
                 }.controlSize(.small)
             }
             if let report = state.inspection, report.canBurn, report.signal.requiresSDRConsent {
-                Toggle("我确认本次输出为 SDR Rec.709，接受色彩或精度变化",isOn:$accepted)
+                Toggle("本次输出 SDR Rec.709，我接受色彩或精度变化",isOn:$accepted)
                     .toggleStyle(.checkbox)
                     .font(.system(size:12,weight:.medium))
             }

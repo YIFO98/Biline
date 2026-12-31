@@ -51,18 +51,13 @@ public enum SegmentationAndQC {
 
     // MARK: CoreText Visual Width Measurement
 
+    /// Typographic advance for callers measuring text runs. Placement and
+    /// single-line checks use the optical extents from the same layout.
     public static func measureTextWidth(_ text: String, style: TrackStyle, videoWidth: Int, videoHeight: Int) -> CGFloat {
         guard !text.isEmpty else { return 0 }
-        let scale = Double(min(videoWidth, videoHeight)) / 1080.0
-        let fontSize = CGFloat(max(14.0, style.fontSizeAt1080p * scale))
-        let font = resolveNSFont(name: style.fontName, size: fontSize, weight: style.fontWeight)
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .kern: CGFloat(style.letterSpacing * scale),
-        ]
-        let attr = NSAttributedString(string: text, attributes: attrs)
-        let line = CTLineCreateWithAttributedString(attr)
-        return CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
+        let scale = CGFloat(min(videoWidth, videoHeight)) / 1080
+        return SubtitleFrameRenderer.lineLayout(text, style: style, scale: scale,
+                                                maxWidth: .greatestFiniteMagnitude, fit: false).typographicWidth
     }
 
     public static func resolveNSFont(name: String, size: CGFloat, weight: Int) -> NSFont {
@@ -352,15 +347,14 @@ public enum SegmentationAndQC {
                 maxWidth: placement.layoutWidth(fit: false),
                 fit: false
             )
-            let outline = max(0, CGFloat(style.outlineWidth)) * 2.0 * scale
-            let natOv = placement.overflow(for: layout.naturalWidth + outline)
-            let renOv = placement.overflow(for: layout.width + outline)
+            let natOv = placement.overflow(for: layout.naturalWidthWithOutline)
+            let renOv = placement.overflow(for: layout.widthWithOutline)
             return (natOv.left > 0 || natOv.right > 0, renOv.left > 0 || renOv.right > 0)
         }
 
         for i in out.indices {
             // Preserve user/glossary flags while recalculating mechanical QC flags
-            var flags: Set<CueFlag> = out[i].flags.intersection([.glossaryAffected])
+            var flags: Set<CueFlag> = out[i].flags.intersection([.glossaryAffected, .suspectedHallucination])
             if out[i].effectiveReviewState == .needsPolishReview {
                 flags.insert(.needsReview)
                 needsRev += 1
@@ -525,6 +519,7 @@ public enum SegmentationAndQC {
             sourceText: srcA,
             targetText: zhA,
             words: wordsA,
+            flags: cue.flags.intersection([.suspectedHallucination]),
             lastEngineUsed: cue.lastEngineUsed,
             verticalOffsetAt1080p: cue.verticalOffsetAt1080p,
             originCueIds: lineageOrigins,
@@ -538,6 +533,7 @@ public enum SegmentationAndQC {
             sourceText: srcB,
             targetText: zhB,
             words: wordsB,
+            flags: cue.flags.intersection([.suspectedHallucination]),
             lastEngineUsed: cue.lastEngineUsed,
             verticalOffsetAt1080p: cue.verticalOffsetAt1080p,
             originCueIds: lineageOrigins,
@@ -631,9 +627,17 @@ public enum SegmentationAndQC {
                     : preset.maxSourceCharsPerLine
                 let tooWide: Bool
                 if let width = videoWidth, let height = videoHeight, width > 0, height > 0 {
-                    let allowed = CGFloat(width) * CGFloat(1 - 2 * preset.sideMarginRatio)
-                    tooWide = measureTextWidth(cue.sourceText, style: preset.originalBottom, videoWidth: width, videoHeight: height) > allowed ||
-                        measureTextWidth(cue.targetText, style: preset.chineseTop, videoWidth: width, videoHeight: height) > allowed
+                    let canvas = CGSize(width: max(2, width & ~1), height: max(2, height & ~1))
+                    let placement = SubtitlePlacement(canvas: canvas, preset: preset)
+                    let scale = min(canvas.width, canvas.height) / 1080
+                    let lines = SubtitleCodec.resolveVisibleTracks(for: cue, preset: preset, mode: .bilingual)
+                    func tooLong(_ text: String, _ style: TrackStyle) -> Bool {
+                        guard !text.isEmpty else { return false }
+                        let layout = SubtitleFrameRenderer.lineLayout(text, style: style, scale: scale,
+                            maxWidth: .greatestFiniteMagnitude, fit: false)
+                        return layout.naturalWidthWithOutline > placement.safeWidth
+                    }
+                    tooWide = tooLong(lines.topText, preset.chineseTop) || tooLong(lines.bottomText, preset.originalBottom)
                 } else {
                     tooWide = false
                 }

@@ -104,10 +104,10 @@ struct WidthCheckRow: View {
                     Button("逐句预览") { showingDetails = true }.controlSize(.small)
                 }
             } else if review.failed {
-                Text("预检失败，请关闭后重新打开导出页。").foregroundStyle(BilineTheme.red)
+                Text("预检失败，请重新打开导出页。").foregroundStyle(BilineTheme.red)
             } else {
                 ProgressView().controlSize(.small)
-                Text("按实际画幅逐句测量…").foregroundStyle(.secondary)
+                Text("正在按画幅逐句测量…").foregroundStyle(.secondary)
                 Spacer()
             }
         }
@@ -122,8 +122,8 @@ struct WidthCheckRow: View {
     }
 
     private func detail(_ audit: WidthAudit,_ plan: WidthDelivery) -> String {
-        if selection.cues.isEmpty { return "本次没有可输出的字幕" }
-        if audit.entries.isEmpty { return "未发现超出安全宽度的字幕 · 按烧录排版测量" }
+        if selection.cues.isEmpty { return "本次没有可导出的字幕" }
+        if audit.entries.isEmpty { return "按烧录排版检查，字幕均在安全区内" }
         let done = plan.fitIDs.count+plan.splitCount
         let reason = audit.input.placement.offset == 0 ? "原字号超宽" : "宽度或位置越界"
         return "\(reason) \(audit.entries.count) 句 · 已选 \(done) 处 · 仍越界 \(plan.remaining) 句"
@@ -145,13 +145,13 @@ struct WidthReviewSheet: View {
     var body: some View {
         VStack(alignment:.leading,spacing:12) {
             HStack {
-                Text("逐句检查字幕宽度").font(.title2.weight(.semibold))
+                Text("检查字幕宽度").font(.title2.weight(.semibold))
                 Text(verbatim: "\(audit.input.width) × \(audit.input.height) · 安全宽度 \(Int(audit.input.safeWidth.rounded())) px")
                     .foregroundStyle(.secondary).monospacedDigit()
                 Spacer()
                 Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
             }
-            Text("只调整本次导出。缩小仅用于烧录，拆句同步到所选字幕。虚线标出安全宽度，颜色以成片为准。")
+            Text("仅限本次导出，缩小只影响烧录，拆句同步到字幕。")
                 .font(.callout).foregroundStyle(.secondary)
             Divider()
             HStack(alignment:.top,spacing:16) {
@@ -171,8 +171,9 @@ struct WidthReviewSheet: View {
                     proposed = .original
                     part = 0
                 }.disabled(review.choices[current.id] == nil)
-                Button("应用到本次导出") { review.accept(proposed,for:current) }
+                Button("应用此方案") { review.accept(proposed,for:current) }
                     .buttonStyle(.borderedProminent)
+                    .accessibilityLabel("应用到本次导出")
                     .disabled(proposed == .original || !current.mayApply(proposed) || review.choices[current.id] == proposed)
             }
         }
@@ -260,10 +261,11 @@ struct WidthReviewSheet: View {
                                 }
                             }
                     } else if unavailable {
-                        Text("暂时无法绘制预览")
+                        Text("暂时无法预览")
                     } else { ProgressView() }
                 }
                 .frame(height: min(302,max(180,(NSScreen.main?.visibleFrame.height ?? 800)*0.33)))
+                .help("虚线标出安全区，颜色以成片为准")
                 .task(id: PreviewID(cue:displayed.id,fit:fit)) {
                     preview = nil
                     unavailable = false
@@ -278,8 +280,8 @@ struct WidthReviewSheet: View {
                     Text("\(PacificTime.formatTimecode(ms:displayed.startMs)) – \(PacificTime.formatTimecode(ms:displayed.endMs))")
                         .monospacedDigit()
                     Spacer()
-                    if let preview { Text(preview.usedSource ? "源片抽帧" : "纯色示意") }
-                    Button(magnified ? "看完整画面" : "放大字幕区域") { magnified.toggle() }
+                    if let preview { Text(preview.usedSource ? "原片画面" : "纯色示意") }
+                    Button(magnified ? "看全画面" : "放大字幕区") { magnified.toggle() }
                         .controlSize(.small)
                 }.font(.caption).foregroundStyle(.secondary)
                 ForEach(metrics.indices,id:\.self) { i in
@@ -298,15 +300,15 @@ struct WidthReviewSheet: View {
                 if lines.hasTop { Text(lines.topText).textSelection(.enabled) }
                 if lines.hasBottom { Text(lines.bottomText).textSelection(.enabled).foregroundStyle(.secondary) }
                 if entry.cue.isLocked {
-                    Text("已锁定，仅供查看。").foregroundStyle(.secondary)
+                    Text("此句已锁定，仅可预览。").foregroundStyle(.secondary)
                 } else if audit.input.placement.fittingWidth == 0 {
-                    Text("水平锚点超出安全区，缩小或拆句无法修复。请到“版面安全”调整水平偏移 X 或归零。")
+                    Text("偏移已越界，请在「版面安全」调整 X 或归零。")
                         .foregroundStyle(BilineTheme.warmGold)
                 } else if !entry.mayApply(proposed) {
-                    Text("请检查水平偏移与对齐方式，必要时精简文字或调小字号。")
+                    Text("请检查对齐和偏移，或精简文字、缩小字号。")
                         .foregroundStyle(BilineTheme.warmGold)
                 } else if !split && entry.split.isEmpty {
-                    Text("时长或文字不足以安全拆成两句，原时间保持不变。").font(.caption).foregroundStyle(.secondary)
+                    Text("时长或文字不足，无法拆句，原时间不变。").font(.caption).foregroundStyle(.secondary)
                 }
             }
             .padding(.trailing,5)

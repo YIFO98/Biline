@@ -169,6 +169,17 @@ struct BilineOpticalSlidingLensBar<Option: Hashable & Identifiable, LabelContent
                                 }
                             }
                             .contentShape(Rectangle())
+                            .accessibilityElement(children: .combine)
+                            .accessibilityAddTraits(option == selection ? [.isButton, .isSelected] : .isButton)
+                            .accessibilityAction {
+                                if option != selection {
+                                    onBeforeSwitch?()
+                                    selection = option
+                                    let idx = options.firstIndex(of: option) ?? 0
+                                    let target = slotCenterX(index: idx, slotWidth: slotWidth)
+                                    controller.slide(to: target, slotWidth: slotWidth)
+                                }
+                            }
                     }
                 }
                 .opacity(1.0 - 0.14 * liveClear)
@@ -345,6 +356,7 @@ struct BilineOpticalSlidingLensBar<Option: Hashable & Identifiable, LabelContent
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+        .accessibilityHidden(true)
     }
 
     private func slotCenterX(index: Int, slotWidth: CGFloat) -> CGFloat {

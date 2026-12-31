@@ -268,7 +268,7 @@ public enum SmartCueMerger {
             rightWasPolished: b.isPolished
         )
 
-        var preservedFlags = a.flags.union(b.flags).intersection([.glossaryAffected])
+        var preservedFlags = a.flags.union(b.flags).intersection([.glossaryAffected, .suspectedHallucination])
         if nextReviewState == .needsPolishReview {
             preservedFlags.insert(.needsReview)
         }
@@ -321,13 +321,14 @@ public enum SmartCueMerger {
         var rawCandidates: [ScoredCandidate] = []
 
         for i in 0..<(cues.count - 1) {
+            if Task.isCancelled { return [] }
             let a = cues[i]
             let b = cues[i + 1]
             if a.isLocked || b.isLocked { continue }
 
             let srcA = a.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
             let srcB = b.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            if srcA.isEmpty && srcB.isEmpty { continue }
+            if srcA.isEmpty || srcB.isEmpty { continue }
 
             // Speaker turn / dialogue dash / language switch protection
             if hasSpeakerChangeMarker(srcA) || hasSpeakerChangeMarker(srcB) { continue }
@@ -340,16 +341,6 @@ public enum SmartCueMerger {
 
             let mergedSrc = smartJoinSource(srcA, srcB)
             let mergedTgt = smartJoinTarget(a.targetText, b.targetText, sourceLeft: srcA, sourceRight: srcB)
-
-            // Actual CoreText pixel width measurement (identical to burn-in placement math!)
-            let widthCheck = measurePairWidth(
-                mergedSource: mergedSrc,
-                mergedTarget: mergedTgt,
-                preset: preset,
-                placement: placement,
-                scale: scale
-            )
-            if widthCheck.overflows { continue }
 
             let combZhUnits = visualCJKUnits(mergedTgt)
             if mergedSrc.count > 66 || combZhUnits > 28.0 { continue }
@@ -413,6 +404,15 @@ public enum SmartCueMerger {
             }
 
             guard score >= 25.0 else { continue }
+            // Only shape text that could qualify for a merge.
+            let widthCheck = measurePairWidth(
+                mergedSource: mergedSrc,
+                mergedTarget: mergedTgt,
+                preset: preset,
+                placement: placement,
+                scale: scale
+            )
+            if widthCheck.overflows { continue }
             let totalSec = max(0.3, Double(b.endMs - a.startMs) / 1000.0)
             let cps = Double(max(mergedTgt.count, mergedSrc.count / 2)) / totalSec
             let needsOrderPolish = detectsPotentialWordOrderInversion(sourceB: srcB, gapMs: gap, endsHard: endsHard)
@@ -590,11 +590,10 @@ public enum SmartCueMerger {
                 text,
                 style: style,
                 scale: scale,
-                maxWidth: placement.layoutWidth(fit: false),
+                maxWidth: .greatestFiniteMagnitude,
                 fit: false
             )
-            let outline = max(0, CGFloat(style.outlineWidth)) * 2.0 * scale
-            let totalW = layout.naturalWidth + outline
+            let totalW = layout.naturalWidthWithOutline
             let ov = placement.overflow(for: totalW)
             if ov.left > 0 || ov.right > 0 {
                 overflows = true
@@ -602,8 +601,8 @@ public enum SmartCueMerger {
             maxRatio = max(maxRatio, Double(totalW / safeAvail))
         }
 
-        checkTrack(mergedTarget, style: preset.chineseTop)
-        checkTrack(mergedSource, style: preset.originalBottom)
+        checkTrack(preset.swapTrackOrder ? mergedSource : mergedTarget, style: preset.chineseTop)
+        checkTrack(preset.swapTrackOrder ? mergedTarget : mergedSource, style: preset.originalBottom)
         return (overflows, maxRatio)
     }
 

@@ -205,7 +205,7 @@ final class BatchPipelineStore: ObservableObject {
     ) throws {
         guard !isRunning, !items.contains(where: { $0.projectId == record.projectId }) else {
             throw NSError(domain: "Biline.Batch", code: 10, userInfo: [
-                NSLocalizedDescriptionKey: "队列中已有此工程或正在运行。请先处理已有条目，再选择这次交付。"
+                NSLocalizedDescriptionKey: "工程已在队列，请先处理已有任务。"
             ])
         }
         let review = try store.reviewBatchDelivery(id: record.id)
@@ -721,7 +721,7 @@ final class BatchPipelineStore: ObservableObject {
             if fail == 0 {
                 if pendingTotal > 0 {
                     self.lastSummaryBanner = String(
-                        format: "批量完成：%d 条字幕已就绪 · 含 %d 笔费用待核（已结算 $%.4f，待核预留未计入）",
+                        format: "完成 %d 条 · 待核 %d 笔 · 已结算 $%.4f，不含预留",
                         ok, pendingTotal, totalCost
                     )
                 } else {
@@ -730,7 +730,7 @@ final class BatchPipelineStore: ObservableObject {
             } else {
                 if pendingTotal > 0 {
                     self.lastSummaryBanner = String(
-                        format: "批量结束：成功 %d 条，失败 %d 条 · 含 %d 笔费用待核（已结算 $%.4f）",
+                        format: "成功 %d，失败 %d · 待核 %d 笔 · 已结算 $%.4f",
                         ok, fail, pendingTotal, totalCost
                     )
                 } else {
@@ -884,6 +884,7 @@ final class BatchPipelineStore: ObservableObject {
             var project = initialSnap.project
             var cues = initialSnap.cues
             var currentRevision = initialSnap.revision
+            var screeningNote = ""
 
             var effectiveStyle = itemOverride ?? recipe.resolvedStylePreset(
                 forWidth: project.width,
@@ -976,12 +977,25 @@ final class BatchPipelineStore: ObservableObject {
 
                 if let asrResult {
                     cues = asrResult.cues
+                    if asrResult.hasPendingReceipt && billingTracker.pendingCount == 0 {
+                        // A cached answer can still have an unresolved provider receipt.
+                        billingTracker.markPending()
+                    }
                     try verifyRunStillActive()
                     guard let approved = confirmedPaidScope, let stamp = approved.sourceStamp,
                           (try? MediaStamp(videoURL)) == stamp,
                           try store.projectSnapshot(id: projectId).project.videoPath == approved.sourcePath else {
                         throw TaskLifecycleGuards.missingBatchApproval()
                     }
+                    if asrResult.rejectedNonSpeechCount > 0 {
+                        screeningNote = " · 已拦截 \(asrResult.rejectedNonSpeechCount) 条无人声幻觉"
+                    }
+                    guard !cues.isEmpty else {
+                        throw NSError(domain: "Biline.Batch", code: 16, userInfo: [
+                            NSLocalizedDescriptionKey: "未识别到可用对白，已停止后续处理" + screeningNote
+                        ])
+                    }
+                    project.resetTrackHistory()
                     project.plan[.transcribe] = .completed(summary: "\(recipe.asrEngine.shortLabel) · \(cues.count) 句")
                     project.plan[.alignSegment] = .completed(summary: "单行智能断句")
                     currentRevision = try store.saveProjectSnapshot(
@@ -1528,11 +1542,12 @@ final class BatchPipelineStore: ObservableObject {
                 $0.progress = 1.0
                 $0.actualCostUSD = finalCost
                 $0.outputPaths = producedPaths
-                let replacedHint = (recipe.willBurnVideo && recipe.sourceVideoAction == .trashOriginalAndKeepName) ? " · 原片已入废纸篓" : ""
+                let replacedHint = (recipe.willBurnVideo && recipe.sourceVideoAction == .trashOriginalAndKeepName) ? " · 原片已入回收站" : ""
                 let pendingHint = itemPending > 0 ? " · 费用待核（\(itemPending) 笔待核回执）" : ""
-                $0.statusDetail = !recipe.willExportFiles
-                    ? "字幕已就绪（\(cues.count) 句）\(pendingHint.isEmpty ? "· 可进工作台抽查" : pendingHint)"
-                    : (producedPaths.isEmpty ? "已完成\(pendingHint)" : "已完成 · \(producedPaths.count) 个输出\(replacedHint)\(pendingHint)")
+                let status = !recipe.willExportFiles
+                    ? "字幕已就绪（\(cues.count) 句）"
+                    : (producedPaths.isEmpty ? "已完成" : "已完成 · \(producedPaths.count) 个输出\(replacedHint)")
+                $0.statusDetail = status + pendingHint + screeningNote
             }
         } catch is CancellationError {
             let partialCost = billingTracker.settledUSD

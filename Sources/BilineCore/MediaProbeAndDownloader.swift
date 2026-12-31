@@ -242,7 +242,7 @@ public enum YouTubeService {
         try requireOnlineBuild()
         guard let bin = ShellRunner.locateBinary("yt-dlp", preferred: ytdlpPath) else {
             throw NSError(domain: "Biline.YouTube", code: 404, userInfo: [
-                NSLocalizedDescriptionKey: "未检测到 yt-dlp。可在「设置 › 本地工具」指定路径，或在终端执行 brew install yt-dlp 后立即启用 YouTube 探测与下载。",
+                NSLocalizedDescriptionKey: "未找到 yt-dlp，请在设置中指定路径后再下载。",
             ])
         }
         let res = try await ShellRunner.run(

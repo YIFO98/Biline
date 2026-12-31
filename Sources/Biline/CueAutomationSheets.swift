@@ -18,7 +18,7 @@ struct GapRescueSheet: View {
     @State private var selectedEngine: TranscriptionEngine = .geminiAPI
     @State private var selectedModelId: String = ""
     @State private var selectedLanguage: String = "auto"
-    @State private var autoChainPolish: Bool = true
+    @State private var autoChainPolish: Bool = false
     @State private var showAmbientGaps: Bool = false
     @State private var selectedIds: Set<String> = []
     @State private var rangeOverrides: [String: (startText: String, endText: String)] = [:]
@@ -27,9 +27,10 @@ struct GapRescueSheet: View {
     @State private var manualStartText: String = ""
     @State private var manualEndText: String = ""
     @State private var auditioningId: String? = nil
+    @State private var originalMute: Bool?
 
     private let languageOptions: [(code: String, label: String)] = [
-        ("auto", "自动原语识别（英 / 韩 / 日 / 中混剪推荐）"),
+        ("auto", "自动识别"),
         ("en", "英文（English）"),
         ("ko", "韩语（한국어）"),
         ("ja", "日语（日本語）"),
@@ -83,27 +84,6 @@ struct GapRescueSheet: View {
         return validatedRange(startText: draft.startText, endText: draft.endText).error
     }
 
-    private func childWindowRanges() -> [(startMs: Int, endMs: Int)] {
-        var ranges: [(startMs: Int, endMs: Int)] = []
-        for sub in state.pendingResidualSubWindows {
-            let draft = rangeOverrides[sub.id] ?? (PacificTime.formatTimecode(ms: sub.startMs), PacificTime.formatTimecode(ms: sub.endMs))
-            let r = validatedRange(startText: draft.startText, endText: draft.endText).range ?? (sub.startMs, sub.endMs)
-            ranges.append(r)
-        }
-        for custom in customIntervals {
-            let draft = rangeOverrides[custom.id] ?? (PacificTime.formatTimecode(ms: custom.startMs), PacificTime.formatTimecode(ms: custom.endMs))
-            let r = validatedRange(startText: draft.startText, endText: draft.endText).range ?? (custom.startMs, custom.endMs)
-            ranges.append(r)
-        }
-        return ranges
-    }
-
-    private func overlapsAnyChildWindow(_ parentRange: (startMs: Int, endMs: Int)) -> Bool {
-        childWindowRanges().contains { child in
-            min(parentRange.endMs, child.endMs) - max(parentRange.startMs, child.startMs) >= 80
-        }
-    }
-
     private func deselectOverlappingParents(for childRange: (startMs: Int, endMs: Int)) {
         for gap in state.suspectedGaps {
             let gr = effectiveRange(for: gap)
@@ -137,50 +117,18 @@ struct GapRescueSheet: View {
             manualStartText = PacificTime.formatTimecode(ms: baseStart)
             manualEndText = PacificTime.formatTimecode(ms: baseEnd)
         }
-        var nextSelected = Set<String>()
         for sub in state.pendingResidualSubWindows {
             if rangeOverrides[sub.id] == nil {
-                rangeOverrides[sub.id] = (
-                    PacificTime.formatTimecode(ms: sub.startMs),
-                    PacificTime.formatTimecode(ms: sub.endMs)
-                )
+                rangeOverrides[sub.id] = (PacificTime.formatTimecode(ms: sub.startMs), PacificTime.formatTimecode(ms: sub.endMs))
             }
-            if subWindowLangOverrides[sub.id] == nil {
-                subWindowLangOverrides[sub.id] = sub.suggestedLanguage
-            }
-            nextSelected.insert(sub.id)
+            if subWindowLangOverrides[sub.id] == nil { subWindowLangOverrides[sub.id] = sub.suggestedLanguage }
         }
-        for custom in customIntervals {
-            let done = state.isGapIntervalAlreadyCompleted(
-                engine: selectedEngine,
-                modelOverride: selectedModelId,
-                language: subWindowLangOverrides[custom.id] ?? selectedLanguage,
-                startMs: custom.startMs,
-                endMs: custom.endMs
-            )
-            if !done { nextSelected.insert(custom.id) }
+        for gap in state.suspectedGaps where rangeOverrides[gap.id] == nil {
+            rangeOverrides[gap.id] = (PacificTime.formatTimecode(ms: gap.suggestedStartMs),
+                                      PacificTime.formatTimecode(ms: gap.suggestedEndMs))
         }
-        for gap in state.suspectedGaps {
-            if rangeOverrides[gap.id] == nil {
-                rangeOverrides[gap.id] = (
-                    PacificTime.formatTimecode(ms: gap.suggestedStartMs),
-                    PacificTime.formatTimecode(ms: gap.suggestedEndMs)
-                )
-            }
-            let r = effectiveRange(for: gap)
-            let done = state.isGapIntervalAlreadyCompleted(
-                engine: selectedEngine,
-                modelOverride: selectedModelId,
-                language: selectedLanguage,
-                startMs: r.startMs,
-                endMs: r.endMs
-            )
-            // Never auto-check a parent gap when split child sub-windows or custom sub-ranges already cover it (`P0-01`)!
-            if gap.classification == .suspectedDialogue && !done && !overlapsAnyChildWindow(r) {
-                nextSelected.insert(gap.id)
-            }
-        }
-        selectedIds = nextSelected
+        // Scanning, reopening or splitting a range is never permission to send audio.
+        selectedIds.removeAll()
     }
 
     private struct ApprovedItemPreview {
@@ -323,12 +271,12 @@ struct GapRescueSheet: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("全片漏句检测与局部 API 补转")
+                        Text("查漏补转")
                             .font(.system(size: 16.5, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        PillBadge(text: "保留原语种 · 锁区间外字幕", color: BilineTheme.teal)
+                        PillBadge(text: "区间外字幕不变", color: BilineTheme.teal)
                     }
-                    Text("按人声共振峰与音节调制识别片头及片中混剪漏句（支持韩语 / 日语 / 英文），自动过滤喷雾、界面音效与洗盘噪声。")
+                    Text("先试听，确认有人声再勾选。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -364,8 +312,8 @@ struct GapRescueSheet: View {
                     .pickerStyle(.segmented)
                     .frame(width: 340)
                     .onChange(of: selectedEngine) { _, eng in
-                        let list = state.availableASRModels(for: eng)
-                        selectedModelId = state.activeASRModelId(for: eng, modelOverride: list.first?.id)
+                        selectedIds.removeAll()
+                        selectedModelId = state.activeASRModelId(for: eng)
                     }
 
                     if !models.isEmpty {
@@ -377,7 +325,7 @@ struct GapRescueSheet: View {
                         .labelsHidden()
                         .frame(maxWidth: .infinity)
                     } else {
-                        Text("本机离线引擎（$0.00）")
+                        Text("本机免费")
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.teal)
                         Spacer()
@@ -385,7 +333,7 @@ struct GapRescueSheet: View {
                 }
 
                 HStack(spacing: 10) {
-                    Text("语种策略")
+                    Text("原语种")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                         .frame(width: 60, alignment: .leading)
@@ -399,7 +347,7 @@ struct GapRescueSheet: View {
                     .frame(width: 280)
 
                     if !state.isChineseDirectMode {
-                        Toggle("补转后衔接局部补译审校（仅译新增句）", isOn: $autoChainPolish)
+                        Toggle("补译新增句，费用另确认", isOn: $autoChainPolish)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.paperWhite)
@@ -409,16 +357,22 @@ struct GapRescueSheet: View {
                 }
 
                 if selectedEngine.isCloudAPI && !hasCloudKey {
+                    #if BILINE_OFFLINE_TESTS
+                    Text("离线验收仅估算，不发送云端请求。")
+                        .font(.system(size: 11))
+                        .foregroundColor(BilineTheme.textSecondary)
+                    #else
                     let keyName = selectedEngine.shortLabel.hasSuffix("API") ? "\(selectedEngine.shortLabel) Key" : "\(selectedEngine.shortLabel) API Key"
                     HStack(spacing: 6) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 11))
                             .foregroundColor(BilineTheme.red)
-                        Text("尚未配置 \(keyName)（严格遵循不暗中切到离线转录规则，请先配置 Key 或显式切换引擎）。")
+                        Text("请先设置 \(keyName)，或选择本机转写。")
                             .font(.system(size: 11))
                             .foregroundColor(BilineTheme.red)
                         Spacer()
                     }
+                    #endif
                 }
             }
             .padding(12)
@@ -430,12 +384,23 @@ struct GapRescueSheet: View {
             HStack(spacing: 8) {
                 let dialogueCount = state.suspectedDialogueGapCount
                 PillBadge(
-                    text: state.isScanningGaps ? "正在扫描全片声纹…" : "高疑似漏句 \(dialogueCount) 处",
-                    color: dialogueCount > 0 ? BilineTheme.warmGold : BilineTheme.green
+                    text: state.isScanningGaps ? "正在检查…" : "疑似漏句 \(dialogueCount)",
+                    color: BilineTheme.textSecondary
                 )
 
+                Button {
+                    if originalMute == nil { originalMute = state.isMuted }
+                    state.toggleMute()
+                } label: {
+                    Label(state.isMuted ? "取消静音" : "静音",
+                          systemImage: state.isMuted ? "speaker.slash" : "speaker.wave.2")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("仅在本次试听期间切换静音")
+
                 if ambientCount > 0 {
-                    Toggle("显示已过滤的环境音 / BGM 空档（\(ambientCount) 处）", isOn: $showAmbientGaps)
+                    Toggle("其他声音（\(ambientCount)）", isOn: $showAmbientGaps)
                         .toggleStyle(.checkbox)
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textSecondary)
@@ -466,7 +431,6 @@ struct GapRescueSheet: View {
                         let cid = "custom-\(valid.startMs)-\(valid.endMs)-\(customIntervals.count)"
                         customIntervals.append(CustomIntervalDraft(id: cid, startMs: valid.startMs, endMs: valid.endMs))
                         rangeOverrides[cid] = (PacificTime.formatTimecode(ms: valid.startMs), PacificTime.formatTimecode(ms: valid.endMs))
-                        selectedIds.insert(cid)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -475,6 +439,8 @@ struct GapRescueSheet: View {
 
                 Button {
                     Task {
+                        selectedIds.removeAll()
+                        for gap in state.suspectedGaps { rangeOverrides.removeValue(forKey: gap.id) }
                         await state.scanTimelineSpeechGaps(forceRescanAudio: true)
                         syncInitialSelection()
                     }
@@ -492,7 +458,7 @@ struct GapRescueSheet: View {
             if state.isScanningGaps {
                 VStack(spacing: 10) {
                     ProgressView()
-                    Text("正在以 8kHz 单声道快速提取全片人声共振峰与调制包络…")
+                    Text("正在本机检查声音…")
                         .font(.system(size: 12))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -501,15 +467,15 @@ struct GapRescueSheet: View {
                 .clipShape(RoundedRectangle(cornerRadius: 10))
             } else if visibleGaps.isEmpty && customIntervals.isEmpty && state.pendingResidualSubWindows.isEmpty {
                 VStack(spacing: 8) {
-                    Image(systemName: "checkmark.seal.fill")
+                    Image(systemName: state.audioProfile.samples == nil ? "speaker.slash" : "checkmark.circle")
                         .font(.system(size: 26))
                         .foregroundColor(BilineTheme.green)
-                    Text("全片未检测到疑似漏转的人声空档")
+                    Text(state.audioProfile.samples == nil ? "未读取到可分析的声音" : "未发现明显漏句")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                     Text(ambientCount > 0
-                         ? "已自动排除 \(ambientCount) 处纯环境动作音/背景音乐空档（可勾选上方开关查看对照，或手动输入任意缩短区间单独补转）。"
-                         : "如需针对特定混剪句重听补转，可在上方输入自定义起止时间。")
+                         ? "另有 \(ambientCount) 处可在「其他声音」中试听。"
+                         : "也可输入起止时间，单独试听。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textMuted)
                         .multilineTextAlignment(.center)
@@ -542,17 +508,17 @@ struct GapRescueSheet: View {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2.5) {
                     HStack(spacing: 6) {
-                        Text(String(format: "待补转 %d 段（共 %.1f 秒）· 预估 ~$%.4f", runnable.count, totalDurSec, totalEstUSD))
+                        Text(String(format: "已选 %d 段 · %.1f 秒 · 预计 $%.4f", runnable.count, totalDurSec, totalEstUSD))
                             .font(.system(size: 13.5, weight: .bold, design: .monospaced))
                             .foregroundColor(totalEstUSD > 0 ? BilineTheme.warmGold : BilineTheme.green)
                         if duplicateSelectedCount > 0 {
-                            PillBadge(text: "已自动跳过重复已完成 \(duplicateSelectedCount) 段", color: BilineTheme.teal)
+                            PillBadge(text: "跳过已完成 \(duplicateSelectedCount) 段", color: BilineTheme.teal)
                         }
                         if invalidSelectedCount > 0 {
-                            PillBadge(text: "\(invalidSelectedCount) 段起止无效（已拦截）", color: BilineTheme.red)
+                            PillBadge(text: "\(invalidSelectedCount) 段时间无效", color: BilineTheme.red)
                         }
                     }
-                    Text("相同的已完整贴回区间绝不重发；未覆盖子窗支持指定原语种精准补救；区间外已改字幕、译文与时间码 100% 不动。")
+                    Text("本机试听免费，云端仅发送所选片段并计费。")
                         .font(.system(size: 10.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
@@ -565,7 +531,7 @@ struct GapRescueSheet: View {
                 }
                 .buttonStyle(.bordered)
 
-                Button("批量补转所选 \(runnable.count) 段") {
+                Button("补转 \(runnable.count) 段") {
                     state.stopGapAudition()
                     guard let proj = state.activeProject, let vPath = proj.videoPath else { return }
                     let reqs = runnable.map {
@@ -597,7 +563,9 @@ struct GapRescueSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(BilineTheme.warmGoldDim)
-                .disabled(runnable.isEmpty || invalidSelectedCount > 0 || (selectedEngine.isCloudAPI && !hasCloudKey) || state.isBusy)
+                .accessibilityIdentifier("rescue.run")
+                .disabled(runnable.isEmpty || invalidSelectedCount > 0 || (selectedEngine.isCloudAPI && !hasCloudKey)
+                          || state.isBusy || state.isScanningGaps || state.saveProblem != nil || state.activeProject?.videoPath == nil)
             }
         }
         .padding(.horizontal, 20)
@@ -610,8 +578,13 @@ struct GapRescueSheet: View {
             selectedModelId = state.activeASRModelId(for: selectedEngine)
             syncInitialSelection()
         }
-        .onChange(of: state.suspectedGaps) { _, _ in
-            syncInitialSelection()
+        .onChange(of: state.suspectedGaps) { _, _ in syncInitialSelection() }
+        .onChange(of: showAmbientGaps) { _, visible in
+            if !visible { selectedIds.subtract(state.suspectedGaps.filter { $0.classification == .ambientOrBGM }.map(\.id)) }
+        }
+        .onDisappear {
+            state.stopGapAudition()
+            if let originalMute, originalMute != state.isMuted { state.toggleMute() }
         }
     }
 
@@ -655,17 +628,19 @@ struct GapRescueSheet: View {
                         .foregroundColor(isChecked ? BilineTheme.warmGold : BilineTheme.textMuted)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("勾选分段")
+                .accessibilityValue(isChecked ? "已勾选" : "未勾选")
 
-                PillBadge(text: sub.kind.label, color: BilineTheme.red)
+                PillBadge(text: sub.kind.label, color: BilineTheme.textSecondary)
 
-                Text("父窗 \(PacificTime.formatTimecode(ms: sub.parentStartMs)) → \(PacificTime.formatTimecode(ms: sub.parentEndMs))")
+                Text("原区间 \(PacificTime.formatTimecode(ms: sub.parentStartMs)) → \(PacificTime.formatTimecode(ms: sub.parentEndMs))")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundColor(BilineTheme.textSecondary)
 
                 if let err = validCheck.error {
                     PillBadge(text: err, color: BilineTheme.red)
                 } else if alreadyDone {
-                    PillBadge(text: "子窗已完成（免重发）", color: BilineTheme.teal)
+                    PillBadge(text: "已完成，跳过", color: BilineTheme.teal)
                 }
 
                 Spacer()
@@ -678,12 +653,12 @@ struct GapRescueSheet: View {
                     auditioningId = sub.id
                     state.previewGapInterval(startMs: max(0, s - 1_500), endMs: e + 1_500)
                 } label: {
-                    Text("带前后文预听")
+                    Text("连听前后")
                         .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("连同前后 1.5s 上下文语境核听，方便辨别短句或首词同音歧义")
+                .help("连同前后各 1.5 秒一起试听")
 
                 Button {
                     if isAuditioning {
@@ -695,7 +670,7 @@ struct GapRescueSheet: View {
                     }
                 } label: {
                     Label(
-                        isAuditioning ? "停止预听" : (state.isMuted ? "静音预听" : "预听子窗"),
+                        isAuditioning ? "停止试听" : (state.isMuted ? "静音试听" : "试听"),
                         systemImage: isAuditioning ? "stop.fill" : "headphones"
                     )
                     .font(.system(size: 11.5, weight: .medium))
@@ -705,7 +680,7 @@ struct GapRescueSheet: View {
             }
 
             HStack(spacing: 8) {
-                Text("子窗范围")
+                Text("分段范围")
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(BilineTheme.textSecondary)
 
@@ -756,7 +731,7 @@ struct GapRescueSheet: View {
 
                 Spacer()
 
-                Text(sub.diagnosticNote)
+                Text(sub.kind == .crossShotRunOn ? "请试听相邻两句的衔接。" : "可试听后单独补转。")
                     .font(.system(size: 10.5))
                     .foregroundColor(BilineTheme.textMuted)
                     .lineLimit(1)
@@ -808,6 +783,9 @@ struct GapRescueSheet: View {
                         .foregroundColor(isChecked ? BilineTheme.warmGold : BilineTheme.textMuted)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("勾选补转区间")
+                .accessibilityValue(isChecked ? "已勾选" : "未勾选")
+                .accessibilityIdentifier("rescue.select.\(gap.id)")
 
                 PillBadge(
                     text: gap.classification.label,
@@ -821,7 +799,7 @@ struct GapRescueSheet: View {
                 if let err = validationErr {
                     PillBadge(text: err, color: BilineTheme.red)
                 } else if alreadyDone {
-                    PillBadge(text: "同区间已完成（免重发 · 缩短区间可单跑）", color: BilineTheme.teal)
+                    PillBadge(text: "已完成，跳过", color: BilineTheme.teal)
                 }
 
                 Spacer()
@@ -834,12 +812,12 @@ struct GapRescueSheet: View {
                     auditioningId = gap.id
                     state.previewGapInterval(startMs: max(0, range.startMs - 1_500), endMs: range.endMs + 1_500)
                 } label: {
-                    Text("带前后文预听")
+                    Text("连听前后")
                         .font(.system(size: 11, weight: .medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("连同前后 1.5s 上下文语境试听，便于人工复核同音首词或无语境短句")
+                .help("连同前后各 1.5 秒一起试听")
 
                 Button {
                     if isAuditioning {
@@ -851,7 +829,7 @@ struct GapRescueSheet: View {
                     }
                 } label: {
                     Label(
-                        isAuditioning ? "停止预听" : (state.isMuted ? "静音预听" : "预听区间"),
+                        isAuditioning ? "停止试听" : (state.isMuted ? "静音试听" : "试听"),
                         systemImage: isAuditioning ? "stop.fill" : "headphones"
                     )
                     .font(.system(size: 11.5, weight: .medium))
@@ -918,11 +896,11 @@ struct GapRescueSheet: View {
                 .foregroundColor(BilineTheme.textSecondary)
 
                 if (range.endMs - range.startMs) >= 4_000 {
-                    Button("按停顿拆子窗") {
+                    Button("按停顿拆分") {
                         Task {
                             let islands = await state.proposeVoiceIslandSubWindowsAsync(startMs: range.startMs, endMs: range.endMs)
                             guard islands.count >= 2 else {
-                                state.showToast("当前区间人声连贯，无需拆分（可手动改起止时间）")
+                                state.showToast("未找到合适的停顿，可手动调整。")
                                 return
                             }
                             selectedIds.remove(gap.id)
@@ -936,14 +914,13 @@ struct GapRescueSheet: View {
                                 ))
                                 rangeOverrides[cid] = (PacificTime.formatTimecode(ms: isl.startMs), PacificTime.formatTimecode(ms: isl.endMs))
                                 subWindowLangOverrides[cid] = isl.suggestedLanguage == "auto" ? selectedLanguage : isl.suggestedLanguage
-                                selectedIds.insert(cid)
                             }
-                            state.showToast("已按镜头切换与人声停顿拆为 \(islands.count) 个独立子窗，可逐段指定原语种")
+                            state.showToast("已拆成 \(islands.count) 段，请试听后勾选。")
                         }
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
-                    .help("将长混剪区间按停顿拆成多个短子窗，可为韩语/日语/英文镜头分别指定语种")
+                    .help("拆分后可逐段选择语种")
                 }
 
                 Spacer()
@@ -1001,6 +978,8 @@ struct GapRescueSheet: View {
                     .foregroundColor(isChecked ? BilineTheme.warmGold : BilineTheme.textMuted)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("勾选手动区间")
+            .accessibilityValue(isChecked ? "已勾选" : "未勾选")
 
             PillBadge(text: "手动指定区间", color: BilineTheme.teal)
 
@@ -1048,7 +1027,7 @@ struct GapRescueSheet: View {
             if let err = validCheck.error {
                 PillBadge(text: err, color: BilineTheme.red)
             } else if alreadyDone {
-                PillBadge(text: "已完成（免重发）", color: BilineTheme.teal)
+                PillBadge(text: "已完成，跳过", color: BilineTheme.teal)
             }
 
             Spacer()
@@ -1057,15 +1036,15 @@ struct GapRescueSheet: View {
                 .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                 .foregroundColor(BilineTheme.warmGold)
 
-            Button("带前后文") {
+            Button("连听前后") {
                 auditioningId = custom.id
                 state.previewGapInterval(startMs: max(0, s - 1_500), endMs: e + 1_500)
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("连同前后 1.5s 上下文语境预听，辅助人工确认同音词与短句")
+            .help("连同前后各 1.5 秒一起试听")
 
-            Button("预听") {
+            Button("试听") {
                 auditioningId = custom.id
                 state.previewGapInterval(startMs: s, endMs: e)
             }
@@ -1098,8 +1077,8 @@ struct SmartMergeReviewSheet: View {
     private enum ProposalFilter: String, CaseIterable, Identifiable {
         case all = "全部候选"
         case recommended = "推荐合并"
-        case manualOptional = "长停顿可手选"
-        case competing = "相邻互斥备选"
+        case manualOptional = "停顿较长"
+        case competing = "相邻备选"
 
         var id: String { rawValue }
     }
@@ -1164,12 +1143,12 @@ struct SmartMergeReviewSheet: View {
             HStack(alignment: .top, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 8) {
-                        Text("智能断句与碎句批量合并")
+                        Text("碎句合并")
                             .font(.system(size: 16.5, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        PillBadge(text: "CoreText 实测安全宽 · 防双逗号 · 可重开撤销", color: BilineTheme.warmGold)
+                        PillBadge(text: "本机免费 · 可撤销", color: BilineTheme.warmGold)
                     }
-                    Text("结合语法未完结词、停顿毫秒、专名连写（如 Ad Multiplier）、说话人/语种切换与画幅宽度综合评分；相邻抢句绝不自动连并。")
+                    Text("先看合并效果，同一句只能选一次。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -1217,14 +1196,14 @@ struct SmartMergeReviewSheet: View {
 
                 Spacer()
 
-                Button("仅勾选推荐 (\(recommendedCount))") {
+                Button("只选推荐 (\(recommendedCount))") {
                     resetToRecommendedSelection()
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
                 if optionalCount > 0 {
-                    Button("含长停顿可手选 (\(recommendedCount + optionalCount))") {
+                    Button("含长停顿 (\(recommendedCount + optionalCount))") {
                         selectAllNonOverlappingRecommendedAndOptional()
                     }
                     .buttonStyle(.bordered)
@@ -1244,10 +1223,10 @@ struct SmartMergeReviewSheet: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 26))
                         .foregroundColor(BilineTheme.green)
-                    Text("当前筛选下没有可合并的碎句候选")
+                    Text("没有匹配的碎句")
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("全片断句时长与安全宽度已处于舒适区间。若刚执行过批量合并，可随时点击下方「撤销上次合并」恢复原状。")
+                    Text("可切换筛选，也可直接关闭。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
@@ -1274,7 +1253,7 @@ struct SmartMergeReviewSheet: View {
                     Text("已选 \(acceptedIds.count) 组 · 预计总句数 \(state.cues.count) → \(projectedTotal) 句")
                         .font(.system(size: 13.5, weight: .bold, design: .monospaced))
                         .foregroundColor(BilineTheme.warmGold)
-                    Text("未合并句 100% 保留「已审校」标记；合并句若直接在上方手改译文则标为「人工已确认 ($0)」，否则标为「已改待复审」。")
+                    Text("手改译文视为已确认，云端复审另计费。")
                         .font(.system(size: 10.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
@@ -1287,7 +1266,7 @@ struct SmartMergeReviewSheet: View {
                             resetToRecommendedSelection()
                         }
                     } label: {
-                        Label("撤销上次合并", systemImage: "arrow.uturn.backward")
+                        Label("撤销字幕操作", systemImage: "arrow.uturn.backward")
                     }
                     .buttonStyle(.bordered)
                 }
@@ -1299,7 +1278,7 @@ struct SmartMergeReviewSheet: View {
                 .buttonStyle(.bordered)
 
                 if !state.isChineseDirectMode {
-                    Button("应用并局部复审合并句") {
+                    Button("合并并复审") {
                         state.stopGapAudition()
                         let ids = acceptedIds
                         let edits = customTargets
@@ -1313,7 +1292,7 @@ struct SmartMergeReviewSheet: View {
                     .disabled(acceptedIds.isEmpty || state.isBusy)
                 }
 
-                Button("一键应用合并 (\(acceptedIds.count) 组)") {
+                Button("合并 \(acceptedIds.count) 组") {
                     state.stopGapAudition()
                     _ = state.applySmartMergeBatch(acceptedPairIds: acceptedIds, customTargetsByPairId: customTargets)
                     dismiss()
@@ -1326,9 +1305,8 @@ struct SmartMergeReviewSheet: View {
         .padding(20)
         .frame(width: 780)
         .background(BilineTheme.canvasBg)
-        .onAppear {
-            resetToRecommendedSelection()
-        }
+        .onAppear { resetToRecommendedSelection() }
+        .onDisappear { state.stopGapAudition() }
     }
 
     private func proposalCard(_ item: SmartMergeProposal) -> some View {
@@ -1368,12 +1346,12 @@ struct SmartMergeReviewSheet: View {
                     .foregroundColor(BilineTheme.textMuted)
 
                 if item.recommendsLocalPolish {
-                    PillBadge(text: "建议局部顺语序", color: BilineTheme.purple)
+                    PillBadge(text: "核对语序", color: BilineTheme.purple)
                 }
 
                 Spacer()
 
-                Button("预听") {
+                Button("试听") {
                     state.previewGapInterval(startMs: item.startMs, endMs: item.endMs)
                 }
                 .buttonStyle(.bordered)
@@ -1404,7 +1382,7 @@ struct SmartMergeReviewSheet: View {
 
                 VStack(alignment: .leading, spacing: 4) {
                     HStack(spacing: 6) {
-                        Text("合并后预览（可直接手改定稿）")
+                        Text("合并后 · 可改译文")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(BilineTheme.warmGold)
                         Spacer()

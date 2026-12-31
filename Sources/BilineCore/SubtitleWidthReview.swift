@@ -53,14 +53,13 @@ public struct WidthInputs: Equatable, Sendable {
         let position = placement
         func inspect(_ text: String, _ style: TrackStyle, _ isChinese: Bool) {
             let layout = SubtitleFrameRenderer.lineLayout(text,style:style,scale:scale,maxWidth:position.layoutWidth(fit: fit),fit:fit)
-            let outline = max(0,CGFloat(style.outlineWidth)) * 2 * scale
-            let natural = position.overflow(for: layout.naturalWidth + outline)
-            let rendered = position.overflow(for: layout.width + outline)
+            let natural = position.overflow(for: layout.naturalWidthWithOutline)
+            let rendered = position.overflow(for: layout.widthWithOutline)
             measurements.append(TrackWidth(
-                isChinese: isChinese, original: layout.naturalWidth + outline, rendered: layout.width + outline,
+                isChinese: isChinese, original: layout.naturalWidthWithOutline, rendered: layout.widthWithOutline,
                 available: position.safeWidth, sizeRatio: layout.fontSize / layout.baseSize,
                 fontSize: layout.fontSize, lineHeight: layout.height,
-                originX: position.origin(for: layout.width), contentWidth: layout.width,
+                originX: position.origin(for: layout.opticalWidth), contentWidth: layout.opticalWidth,
                 initiallyWide: natural.left > 0 || natural.right > 0,
                 leftOverflow: rendered.left, rightOverflow: rendered.right
             ))

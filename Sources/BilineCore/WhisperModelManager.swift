@@ -41,7 +41,7 @@ public struct WhisperModelOption: Identifiable, Hashable, Sendable {
             sizeLabel: "约 874 MB",
             expectedMinBytes: 750_000_000,
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin")!,
-            summary: "中文准度接近全精度、体积减半，Apple Silicon 跑 3 分钟约 5 秒。"
+            summary: "体积较小，适合中文转写。"
         ),
         WhisperModelOption(
             id: "large-v3-turbo",
@@ -51,7 +51,7 @@ public struct WhisperModelOption: Identifiable, Hashable, Sendable {
             sizeLabel: "约 1.62 GB",
             expectedMinBytes: 1_450_000_000,
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo.bin")!,
-            summary: "全精度多语种主力模型，中英混读与口语断句最稳。"
+            summary: "适合中英混读和多语种对白。"
         ),
         WhisperModelOption(
             id: "medium",
@@ -71,7 +71,7 @@ public struct WhisperModelOption: Identifiable, Hashable, Sendable {
             sizeLabel: "约 148 MB",
             expectedMinBytes: 120_000_000,
             downloadURL: URL(string: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin")!,
-            summary: "下载最快，适合先测试本机离线链路；正式中文片建议上 Turbo。"
+            summary: "体积小，适合先试用本机转写。"
         ),
     ]
 }

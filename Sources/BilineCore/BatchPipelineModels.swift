@@ -120,7 +120,7 @@ public enum BatchSourceVideoAction: String, Codable, Hashable, Sendable, CaseIte
     public var label: String {
         switch self {
         case .keepOriginal: return "保留原片"
-        case .trashOriginalAndKeepName: return "烧完移原片进废纸篓"
+        case .trashOriginalAndKeepName: return "原片入回收站"
         }
     }
 }
@@ -133,8 +133,8 @@ public enum BatchStyleRoutingMode: String, Codable, Hashable, Sendable, CaseIter
 
     public var label: String {
         switch self {
-        case .autoByAspectRatio: return "智能分幅（横/竖屏自动套用）"
-        case .singleUnified: return "全部强制统一一套预设"
+        case .autoByAspectRatio: return "按画幅套用"
+        case .singleUnified: return "统一预设"
         }
     }
 }
@@ -649,7 +649,7 @@ public struct BatchCostSummary: Equatable, Sendable {
             id: "asr",
             stepNumber: "①",
             title: "语音转文字（\(recipe.sourceLanguage.label)）",
-            roleDescription: "将视频口播人声转为带时间轴原文字幕",
+            roleDescription: "生成带时间码的原文字幕",
             engineAndModel: recipe.activeASRModelLabel(settings: settings),
             isPaid: asrIsPaid,
             isSkipped: asrItemCount == 0,
@@ -666,8 +666,8 @@ public struct BatchCostSummary: Equatable, Sendable {
                 stepNumber: "②",
                 title: isCombined ? "边译边审 → \(targetName)（同步修错字）" : "快速直译 → \(targetName)",
                 roleDescription: isCombined
-                    ? "一次 AI 调用同步修正听写错字并译成单行\(targetName)（\(modeTag)）"
-                    : "对照术语词库译成自然单行\(targetName)（\(modeTag)）",
+                    ? "校对原文并译成\(targetName)"
+                    : "参考词库译成\(targetName)",
                 engineAndModel: isCombined ? recipe.activeEditorialModelLabel(settings: settings) : recipe.activeTranslationModelLabel(settings: settings),
                 isPaid: transCost > 0,
                 estimatedCostUSD: transCost,
@@ -691,7 +691,7 @@ public struct BatchCostSummary: Equatable, Sendable {
                 id: "translate_skipped",
                 stepNumber: "②",
                 title: "翻译与审校",
-                roleDescription: "当前设为不翻译且未勾选错字轻校，本步直接跳过",
+                roleDescription: "未启用翻译或校对",
                 engineAndModel: "已跳过",
                 isPaid: false,
                 isSkipped: true,
@@ -707,7 +707,7 @@ public struct BatchCostSummary: Equatable, Sendable {
                 stepNumber: deliverNum,
                 title: recipe.willBurnVideo ? "字幕排版与硬件烧录" : "字幕 / 逐字稿导出",
                 roleDescription: recipe.willBurnVideo
-                    ? "本机 Apple Silicon 硬件渲染硬字幕（\(recipe.burnPreset.title)）"
+                    ? "本机烧录 · \(recipe.burnPreset.title)"
                     : "导出 \(recipe.deliveryMode.label) 到目标目录",
                 engineAndModel: "本机免费运行",
                 isPaid: false,

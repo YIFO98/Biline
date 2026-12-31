@@ -1272,16 +1272,19 @@ public final class SQLiteStore: @unchecked Sendable {
         public let cues: [SubtitleCue]
         public let words: [WordTiming]
         public let savedCostHintUSD: Double
+        public let screening: ASRScreeningReport?
 
-        public init(cues: [SubtitleCue], words: [WordTiming], savedCostHintUSD: Double) {
+        public init(cues: [SubtitleCue], words: [WordTiming], savedCostHintUSD: Double, screening: ASRScreeningReport? = nil) {
+            self.screening = screening
             self.cues = cues
             self.words = words
             self.savedCostHintUSD = savedCostHintUSD
         }
     }
 
-    public func saveASRCache(hash: String, engine: String, modelId: String, cues: [SubtitleCue], words: [WordTiming], costUSD: Double) throws {
-        let payload = try encodeJSON(CachedASRChunk(cues: cues, words: words, savedCostHintUSD: costUSD))
+    public func saveASRCache(hash: String, engine: String, modelId: String, cues: [SubtitleCue], words: [WordTiming], costUSD: Double,
+                             screening: ASRScreeningReport? = nil) throws {
+        let payload = try encodeJSON(CachedASRChunk(cues: cues, words: words, savedCostHintUSD: costUSD, screening: screening))
         try serialized {
             let sql = "INSERT OR REPLACE INTO asr_cache (chunk_hash, engine, model_id, result_json, saved_cost_hint, created_at) VALUES (?, ?, ?, ?, ?, ?)"
             var stmt: OpaquePointer?
@@ -1630,6 +1633,14 @@ public final class SQLiteStore: @unchecked Sendable {
         }
     }
 
+    func isAwaitingASRReceipt(for key: String) -> Bool {
+        serialized {
+            do {
+                return try openReceiptScopesLocked(projectId: nil, exactKey: key).contains { $0.unknown }
+            } catch { return true }
+        }
+    }
+
     public func hasUnresolvedBudgetReceipt(projectId: UUID?, cueIds: [UUID], spans: [String] = []) -> Bool {
         hasOpenReceipt(projectId: projectId, coverage: ReceiptScope(ids: cueIds, spans: spans))
     }
@@ -1690,6 +1701,7 @@ public final class SQLiteStore: @unchecked Sendable {
         provider: String,
         modelId: String,
         scopeKey: String = "",
+        previousScopeKey: String? = nil,
         at date: Date = Date()
     ) throws -> UUID? {
         let safeAmount = max(0, amountUSD)
@@ -1699,6 +1711,11 @@ public final class SQLiteStore: @unchecked Sendable {
                 try recoverOrphanedActiveReservationsLocked()
             }
 
+            if let previousScopeKey, !previousScopeKey.isEmpty, previousScopeKey != scopeKey,
+               let previous = try openReceiptScopesLocked(projectId: projectId, exactKey: previousScopeKey).first {
+                if previous.unknown { throw TranslationError.pendingReceiptRequiresReconciliation(scopeKey: previous.key) }
+                throw TranslationError.duplicateRequestInFlight(scopeKey: previous.key)
+            }
             if !scopeKey.isEmpty {
                 let incoming = ReceiptScope(key: scopeKey)
                 let root = Self.extractScopeBatchRoot(from: scopeKey)
@@ -1933,9 +1950,9 @@ public final class SQLiteStore: @unchecked Sendable {
 
     func saveASRCheckpoint(hash: String, engine: String, modelId: String, cues: [SubtitleCue],
                            words: [WordTiming], costUSD: Double, usage: UsageRecord?,
-                           reservationId: UUID? = nil) throws {
+                           reservationId: UUID? = nil, screening: ASRScreeningReport? = nil) throws {
         try transaction {
-            try saveASRCache(hash: hash, engine: engine, modelId: modelId, cues: cues, words: words, costUSD: costUSD)
+            try saveASRCache(hash: hash, engine: engine, modelId: modelId, cues: cues, words: words, costUSD: costUSD, screening: screening)
             if let reservationId {
                 var del: OpaquePointer?
                 guard sqlite3_prepare_v2(db, "DELETE FROM budget_reservations WHERE id = ?", -1, &del, nil) == SQLITE_OK else {

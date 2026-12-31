@@ -6,10 +6,10 @@ enum DraftProblem: Equatable {
 
     var label: String {
         switch self {
-        case .newer: return "另一窗口已保存新内容。本窗不会覆盖它。"
+        case .newer: return "另一窗口已保存新内容，本窗不会覆盖。"
         case .deleted: return "原工程已移除，本窗草稿仍可另存。"
-        case .busy: return "另一窗口正在处理这个工程，修改还在本窗。"
-        case .unavailable: return "工程库读写失败。本窗草稿尚未落盘。"
+        case .busy: return "另一窗口正在处理，修改仍留在本窗。"
+        case .unavailable: return "工程库读写失败，本窗草稿尚未保存。"
         }
     }
 }
@@ -100,7 +100,7 @@ struct WorkspaceProtectionBar: View {
                     Text(state.store.recoveredFromOpenFailure ? "工程库未能打开 · 临时会话" : "临时会话")
                         .fontWeight(.semibold)
                     #endif
-                    Text("工程和词库仅留在内存中，退出前请导出。")
+                    Text("工程和词库仅本次有效，退出前请导出。")
                     Spacer()
                     #if BILINE_OFFLINE_TESTS
                     Button("片头试听") { Task { await state.rehearseOpening() } }
@@ -153,13 +153,14 @@ struct WorkspaceProtectionBar: View {
                             .disabled(state.isBusy)
                             .confirmationDialog("放弃本窗未保存的修改并关闭？", isPresented: $confirmClose,
                                                 titleVisibility: .visible) {
-                                Button("放弃并关闭本窗", role: .destructive) {
+                                Button("放弃并关闭", role: .destructive) {
                                     guard state.protectsDraft, !state.isBusy else { return }
                                     state.workspaceHost?.window?.close()
                                 }
+                                .accessibilityLabel("放弃并关闭本窗")
                                 Button("保留本窗草稿", role: .cancel) {}
                             } message: {
-                                Text("此操作不能撤销。其他窗口已保存的工程不会更改。")
+                                Text("无法撤销，不影响其他窗口保存的工程。")
                             }
                     }
                 }
@@ -182,16 +183,17 @@ struct WorkspaceProtectionBar: View {
                 .disabled(copyName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         } message: {
             Text(state.isTemporarySession
-                 ? "副本也只在本次会话有效，需要长期保留时请导出字幕。"
-                 : "保留当前字幕、样式和工程术语。副本引用同一份原片，不会复制视频、账单或任务。")
+                 ? "副本仅本次有效，退出前请导出字幕。"
+                 : "保留字幕、样式和术语，共用原片，不复制视频、账单或任务。")
         }
         .confirmationDialog("放弃本窗未保存的修改？", isPresented: $confirmReload, titleVisibility: .visible) {
-            Button("放弃本窗修改并重载", role: .destructive) {
+            Button("放弃并重载", role: .destructive) {
                 state.reloadAfterConflict(discardLocalEdits: true)
             }
+            .accessibilityLabel("放弃本窗修改并重载")
             Button("保留本窗草稿", role: .cancel) {}
         } message: {
-            Text("只在成功读回最新工程后替换。需要留底时请先另存。")
+            Text("成功读取后才替换本窗草稿，需保留请先另存。")
         }
     }
 }

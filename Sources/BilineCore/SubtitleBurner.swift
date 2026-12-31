@@ -21,23 +21,30 @@ public enum SubtitleFrameRenderer {
         return CGColor(srgbRed: r, green: g, blue: b, alpha: alpha)
     }
 
-    /// Draws bilingual cue directly onto a bottom-left CoreGraphics context matching exact video resolution.
+    /// Optical extents are measured in output pixels, relative to the text pen.
+    /// The natural extent is the ink width before any automatic shrink.
     struct RenderedLine {
         let text: String
         let style: TrackStyle
         let baseSize: CGFloat
         let fontSize: CGFloat
-        let naturalWidth: CGFloat
-        let width: CGFloat
+        let naturalOpticalWidth: CGFloat
+        let typographicWidth: CGFloat
+        let opticalMinX: CGFloat
+        let opticalWidth: CGFloat
+        let outlinePadding: CGFloat
         let ascent: CGFloat
         let descent: CGFloat
         var height: CGFloat { ascent + descent }
+        var naturalWidthWithOutline: CGFloat { naturalOpticalWidth + outlinePadding }
+        var widthWithOutline: CGFloat { opticalWidth + outlinePadding }
     }
 
     /// Shared by the burn and inspection paths. Additional shrinking is opt-in per cue.
     static func lineLayout(_ text: String, style: TrackStyle, scale: CGFloat,
                            maxWidth: CGFloat, fit: Bool) -> RenderedLine {
         let base = max(14, CGFloat(style.fontSizeAt1080p) * scale)
+        let outline = 2 * max(0, CGFloat(style.outlineWidth)) * scale
         var size = base
         var natural: CGFloat = 0
         for step in 0...64 {
@@ -45,12 +52,18 @@ public enum SubtitleFrameRenderer {
             let attrs: [NSAttributedString.Key:Any] = [.font:font, .kern:CGFloat(style.letterSpacing) * scale]
             let line = CTLineCreateWithAttributedString(NSAttributedString(string:text,attributes:attrs))
             var ascent: CGFloat = 0, descent: CGFloat = 0
-            let width = CGFloat(CTLineGetTypographicBounds(line,&ascent,&descent,nil))
+            let advance = CGFloat(CTLineGetTypographicBounds(line, &ascent, &descent, nil))
+            // Full-width punctuation, italic overhangs and kerning can put the
+            // ink far from the middle of the advance. A blank line has no ink.
+            let ink = CTLineGetBoundsWithOptions(line, .useGlyphPathBounds)
+            let hasInk = !ink.isEmpty && ink.minX.isFinite && ink.width.isFinite
+            let width = hasInk ? ink.width : advance
             if step == 0 { natural = width }
-            let padding = fit ? 2 * max(0,CGFloat(style.outlineWidth)) * scale : 0
-            if width + padding <= maxWidth || size <= (fit ? 8 : base * 0.78) || step == 64 {
-                return RenderedLine(text:text,style:style,baseSize:base,fontSize:size,
-                                    naturalWidth:natural,width:width,ascent:ascent,descent:descent)
+            if width + (fit ? outline : 0) <= maxWidth || size <= (fit ? 8 : base * 0.78) || step == 64 {
+                return RenderedLine(text: text, style: style, baseSize: base, fontSize: size,
+                                    naturalOpticalWidth: natural, typographicWidth: advance,
+                                    opticalMinX: hasInk ? ink.minX : 0, opticalWidth: width,
+                                    outlinePadding: outline, ascent: ascent, descent: descent)
             }
             size = max(8,size * 0.94)
         }
@@ -86,7 +99,7 @@ public enum SubtitleFrameRenderer {
 
         // Optional background pill ONLY if explicitly enabled (default is false: 无黑底)
         if preset.hasBackgroundBox && preset.backgroundOpacity > 0.01 {
-            let contentWidth = max(bottomLine?.width ?? 0, topLine?.width ?? 0)
+            let contentWidth = max(bottomLine?.opticalWidth ?? 0, topLine?.opticalWidth ?? 0)
             let boxW = contentWidth + 28 * scale
             let boxH = (bottomLine?.height ?? 0) + (topLine?.height ?? 0) + ((bottomLine != nil && topLine != nil) ? gap : 0) + 18 * scale
             let boxRect = CGRect(
@@ -104,7 +117,7 @@ public enum SubtitleFrameRenderer {
         }
 
         func drawRenderedLine(_ item: RenderedLine, baselineY: CGFloat) {
-            let x = placement.origin(for: item.width)
+            let x = placement.origin(for: item.opticalWidth) - item.opticalMinX
             let font = SegmentationAndQC.resolveNSFont(name: item.style.fontName, size: item.fontSize, weight: item.style.fontWeight)
             let outlinePx = CGFloat(item.style.outlineWidth) * scale
             let strokePct = outlinePx > 0.1 ? (outlinePx / item.fontSize * 100.0 * 2.2) : 0

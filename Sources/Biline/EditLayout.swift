@@ -79,6 +79,6 @@ struct EditDivider: View {
         .accessibilityLabel(vertical ? "字幕索引宽度" : "监视器与时间轴高度")
         .accessibilityValue("\(Int(value.rounded())) 点")
         .accessibilityAdjustableAction { direction in update(value + (direction == .increment ? 12 : -12)) }
-        .help(vertical ? "拖动调整字幕索引宽度，双击恢复 340 pt" : "上下拖动调整画面和时间轴，双击恢复 66% / 34%")
+        .help(vertical ? "拖动调整索引宽度，双击恢复 340 pt" : "拖动调整高度，双击恢复 66% / 34%")
     }
 }

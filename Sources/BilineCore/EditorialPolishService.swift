@@ -485,7 +485,7 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
                 savedUSD: 0
             )
             let unknownDetail: String? = (!callRes.recorded && !callRes.usageSettleable)
-                ? "HTTP 200 有效审校回复缺少完整可核算的 token 用量回执，已保留费用占用待人工核销"
+                ? "审校已完成，用量回执不全，费用已预留待核。"
                 : nil
             do {
                 revision = try store.saveTranslationCheckpoint(
@@ -1266,7 +1266,7 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
                 }
                 if nearbyHasSubDollarContext, let val = Int(rawDigits) {
                     let decimalHint = String(format: "%.2f", Double(val) / 100.0)
-                    return "口语金额小数点待复核：原文 \(rawDigits) 结合上下文可能指 \(decimalHint)，请核听原声"
+                    return "\(rawDigits) 可能是 \(decimalHint)，请听原声核对金额。"
                 }
             }
         }
@@ -1284,7 +1284,7 @@ public final class EditorialPolishPipeline: @unchecked Sendable {
 
         // 4. Video production idiom literalism (e.g. "talking head" -> literal "说话头" instead of 口播镜头/真人出镜)
         if lowSrc.contains("talking head") && zhTrim.contains("说话头") {
-            return "影视术语直译待复核：talking head 在视频语境通常指「真人出镜/口播镜头」，请确认是否保留字面「说话头」"
+            return "talking head 常指真人出镜，请核对译文。"
         }
 
         return nil

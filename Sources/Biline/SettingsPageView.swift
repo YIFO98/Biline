@@ -49,7 +49,7 @@ struct SettingsPageView: View {
                                 .font(.system(size: 21, weight: .bold))
                                 .foregroundColor(BilineTheme.paperWhite)
                             PillBadge(text: "自动保存", color: BilineTheme.teal)
-                            BilineInfoTip(text: "默认直连你的 Gemini 或 OpenAI API 自动识别最新模型，同时开放兼容接口；所有修改即时生效。")
+                            BilineInfoTip(text: "设置自动保存，预算和地址需点「应用」。")
                         }
                         Spacer()
                         Button {
@@ -110,13 +110,13 @@ struct SettingsPageView: View {
                 refreshWorkCacheBytes()
             }
         }
-        .alert("确认清空 AI 去重缓存？", isPresented: $confirmClearAICache) {
+        .alert("清空翻译与转写缓存？", isPresented: $confirmClearAICache) {
             Button("取消", role: .cancel) {}
             Button("确认清空", role: .destructive) {
                 state.clearAllCaches()
             }
         } message: {
-            Text("将清空 \(state.cacheStats.translationChunks) 个翻译块与 \(state.cacheStats.asrChunks) 个转写块缓存。不会删除任何已保存工程的字幕，也不会触碰原视频；仅下次对完全相同的片段重新转写或翻译时会重新请求 API。")
+            Text("清空翻译 \(state.cacheStats.translationChunks) 段、转写 \(state.cacheStats.asrChunks) 段缓存，不删原视频和已存字幕，云端重跑可能再次收费。")
         }
     }
 
@@ -171,17 +171,17 @@ struct SettingsPageView: View {
                         .font(.system(size: 19, weight: .semibold))
                         .foregroundColor(hasAnyKey ? BilineTheme.green : BilineTheme.warmGold)
                     HStack(spacing: 6) {
-                        Text(hasAnyKey ? "基础配置已就绪" : "快速开始 · 30 秒配好开用")
+                        Text(hasAnyKey ? "已填写云端密钥" : "快速开始")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        BilineInfoTip(text: "按顺序填好 ① API 密钥、② 文件存放与导出路径、③ 默认模型即可。支持 Gemini / OpenAI 官方及第三方开放接口。")
+                        BilineInfoTip(text: "云端需填写密钥，离线转写可跳过。")
                     }
                     Spacer()
                     if hasAnyKey {
                         Button {
                             state.selectedSection = .studio
                         } label: {
-                            Label("回工作台做片", systemImage: "arrow.right.circle.fill")
+                            Label("进入工作台", systemImage: "arrow.right.circle.fill")
                                 .font(.system(size: 13.5, weight: .semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -195,19 +195,19 @@ struct SettingsPageView: View {
                     quickStartStepPill(
                         step: "①",
                         title: "API 密钥",
-                        status: hasAnyKey ? "已填写" : "待填写",
+                        status: hasAnyKey ? "已填写" : "云端需要",
                         done: hasAnyKey
                     )
                     quickStartStepPill(
                         step: "②",
-                        title: "工作区与导出路径",
+                        title: "工作区与导出位置",
                         status: state.settings.workspaceStorageMode.title,
                         done: true
                     )
                     quickStartStepPill(
                         step: "③",
                         title: "默认模型",
-                        status: modelsReady ? "已同步推荐" : "可一键推荐",
+                        status: modelsReady ? "已同步" : "可用推荐",
                         done: modelsReady
                     )
                     Spacer(minLength: 0)
@@ -217,12 +217,12 @@ struct SettingsPageView: View {
 
         // Step 1: API Keys + Open Compatible Endpoint
         #if BILINE_OFFLINE_TESTS
-        BilineGlassCard(title: "① API 密钥与开放接口", subtitle: "离线验收保护模式") {
+        BilineGlassCard(title: "① API 密钥与开放接口", subtitle: "离线验收") {
             HStack(spacing: 10) {
                 Image(systemName: "network.slash")
                     .font(.system(size: 16))
                     .foregroundColor(BilineTheme.warmGold)
-                Text("当前为离线验收包，已关闭联网、钥匙串读写与外部模型探测。正式版在此保存 Gemini / OpenAI 密钥并支持自定义 OpenAI 兼容接口地址。")
+                Text("离线包禁用联网、钥匙串和外部模型探测。")
                     .font(.system(size: 13.5))
                     .foregroundColor(BilineTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -231,7 +231,7 @@ struct SettingsPageView: View {
         #else
         BilineGlassCard(
             title: "① API 密钥与开放接口",
-            subtitle: "必填其一即可用云端转写与翻译；密钥仅存本机 macOS 钥匙串，绝不写入工程或上传第三方"
+            subtitle: "云端任选一项，密钥只存本机钥匙串，不写入工程。"
         ) {
             VStack(alignment: .leading, spacing: 16) {
                 apiKeyRow(
@@ -247,13 +247,13 @@ struct SettingsPageView: View {
                         try? state.keyStore.saveKey(trimmed, for: .gemini)
                         geminiKeyInput = ""
                         hasGeminiKey = true
-                        state.showToast("Gemini Key 已存入钥匙串，正在自动探测最新可用模型…")
+                        state.showToast("Gemini 密钥已存入钥匙串，正在刷新模型…")
                         Task { await state.refreshAvailableModels(for: .gemini) }
                     },
                     onDelete: {
                         try? state.keyStore.deleteKey(for: .gemini)
                         hasGeminiKey = false
-                        state.showToast("已从钥匙串移除 Gemini Key")
+                        state.showToast("已从钥匙串移除 Gemini 密钥")
                     }
                 )
 
@@ -272,13 +272,13 @@ struct SettingsPageView: View {
                         try? state.keyStore.saveKey(trimmed, for: .openAI)
                         openAIKeyInput = ""
                         hasOpenAIKey = true
-                        state.showToast("API Key 已存入钥匙串，正在自动探测可用模型…")
+                        state.showToast("密钥已存入钥匙串，正在刷新模型…")
                         Task { await state.refreshAvailableModels(for: .openAI) }
                     },
                     onDelete: {
                         try? state.keyStore.deleteKey(for: .openAI)
                         hasOpenAIKey = false
-                        state.showToast("已从钥匙串移除 OpenAI / 兼容接口 Key")
+                        state.showToast("已从钥匙串移除 OpenAI 或兼容接口密钥")
                     }
                 )
 
@@ -287,14 +287,14 @@ struct SettingsPageView: View {
                 // OpenAI-Compatible Open Endpoint Configuration
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        Text("开放接口地址")
+                        Text("OpenAI 兼容地址")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                         PillBadge(
                             text: isCustomBaseURL ? "自定义" : "OpenAI 官方",
                             color: isCustomBaseURL ? BilineTheme.teal : BilineTheme.textMuted
                         )
-                        BilineInfoTip(text: "OpenAI 兼容 Base URL，支持切换 DeepSeek、OpenRouter 或本机 Ollama。")
+                        BilineInfoTip(text: "密钥会发往此地址，请只填可信服务。")
                         Spacer()
                     }
 
@@ -311,7 +311,7 @@ struct SettingsPageView: View {
                     }
 
                     HStack(spacing: 6) {
-                        Text("快捷预设：")
+                        Text("快速选择")
                             .font(.system(size: 13))
                             .foregroundColor(BilineTheme.textMuted)
                         ForEach(endpointPresets) { preset in
@@ -341,7 +341,7 @@ struct SettingsPageView: View {
                 // Model Auto-Discovery Status Bar
                 HStack(spacing: 12) {
                     HStack(spacing: 8) {
-                        Text("已探测模型：Gemini \(state.settings.discoveredGeminiModels.count) · OpenAI \(state.settings.discoveredOpenAIModels.count)")
+                        Text("可用模型 · Gemini \(state.settings.discoveredGeminiModels.count) · OpenAI \(state.settings.discoveredOpenAIModels.count)")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
                         if let synced = state.settings.modelsLastSyncedAt {
@@ -357,7 +357,7 @@ struct SettingsPageView: View {
                         if state.isDiscoveringModels {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
-                                Text("探测中…")
+                                Text("刷新中…")
                             }
                         } else {
                             Label("刷新模型", systemImage: "arrow.clockwise")
@@ -372,20 +372,20 @@ struct SettingsPageView: View {
 
         // Step 2: Workspace & Default Export Path (Right Below API Keys in Quick Start!)
         BilineGlassCard(
-            title: "② 工作区与导出路径",
-            subtitle: "所有中间文件均与原视频隔离，绝不误删原片"
+            title: "② 工作区与导出位置",
+            subtitle: "临时文件单独存放，不删原视频。"
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(alignment: .center, spacing: 8) {
                     Text("工程工作区")
                         .font(.system(size: 14.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "存放转写分块、对轴锚点等临时文件。选「与原视频同目录」最方便访达查看。")
+                    BilineInfoTip(text: "工作区存放转写和对轴产生的临时文件。")
                     Spacer()
                     Button {
                         state.revealWorkspaceRootInFinder()
                     } label: {
-                        Label("在访达中打开", systemImage: "folder")
+                        Label("在访达打开", systemImage: "folder")
                             .font(.system(size: 13, weight: .medium))
                     }
                     .buttonStyle(.bordered)
@@ -467,7 +467,7 @@ struct SettingsPageView: View {
                         Image(systemName: "trash.circle.fill")
                             .font(.system(size: 14))
                             .foregroundColor(BilineTheme.red)
-                        Text("旧工作区残留 \(AppState.formatBytes(inactiveWorkBytes)) 缓存")
+                        Text("旧工作区缓存 \(AppState.formatBytes(inactiveWorkBytes))")
                             .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(BilineTheme.red)
                         Spacer()
@@ -498,10 +498,10 @@ struct SettingsPageView: View {
                 HStack(alignment: .center, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 6) {
-                            Text("回收站存放位置")
+                            Text("回收站位置")
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            BilineInfoTip(text: "删除历史工程、批量组合或替换后的原视频会先暂存到这里，二次确认后才彻底清理。")
+                            BilineInfoTip(text: "暂存工程和原片，彻底删除需另确认。")
                         }
                         Text(state.displayTrashRootPath)
                             .font(.system(size: 12.5, design: .monospaced))
@@ -532,7 +532,7 @@ struct SettingsPageView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .help("在访达中打开回收站目录")
+                        .help("在访达中查看回收站")
                     }
                 }
 
@@ -560,7 +560,7 @@ struct SettingsPageView: View {
                             panel.canChooseFiles = false
                             panel.canChooseDirectories = true
                             panel.canCreateDirectories = true
-                            panel.prompt = "设为默认导出目录"
+                            panel.prompt = "设为默认目录"
                             if panel.runModal() == .OK, let dir = panel.url {
                                 state.saveDefaultExportDirectory(mode: "custom", customPath: dir.path)
                             }
@@ -571,10 +571,10 @@ struct SettingsPageView: View {
                 }
 
                 HStack(alignment: .center, spacing: 8) {
-                    Text("导出时弹窗选路径")
+                    Text("每次导出时选路径")
                         .font(.system(size: 13.5, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "开启后每次点导出都会弹出系统保存框，方便临时指定目录或改名。")
+                    BilineInfoTip(text: "每次导出都可更改目录或文件名。")
                     Spacer()
                     Toggle("", isOn: binding(\.askExportLocationOnSave))
                         .labelsHidden()
@@ -593,13 +593,13 @@ struct SettingsPageView: View {
                         Text("③ 默认模型")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        BilineInfoTip(text: "按工作顺序展示当前启用引擎的模型，不确定选哪个点右侧一键套用最新推荐。")
+                        BilineInfoTip(text: "可分别选择转写、翻译和审校模型。")
                     }
                     Spacer()
                     Button {
                         state.applyRecommendedLatestModels()
                     } label: {
-                        Label("一键选用最新推荐", systemImage: "sparkles")
+                        Label("使用推荐模型", systemImage: "sparkles")
                             .font(.system(size: 13, weight: .semibold))
                     }
                     .buttonStyle(.borderedProminent)
@@ -645,7 +645,7 @@ struct SettingsPageView: View {
                             HStack(spacing: 8) {
                                 Image(systemName: "desktopcomputer")
                                     .foregroundColor(BilineTheme.green)
-                                Text("本机离线转写 · 免费 $0")
+                                Text("本机转写 · $0")
                                     .font(.system(size: 13.5, weight: .medium))
                                     .foregroundColor(BilineTheme.green)
                             }
@@ -738,7 +738,7 @@ struct SettingsPageView: View {
                         HStack(spacing: 4) {
                             Text("中文片自动直出")
                                 .font(.system(size: 13.5, weight: .medium))
-                            BilineInfoTip(text: "识别到中文原片（如抖音口播）时自动跳过翻译并切单轨中文字幕。")
+                            BilineInfoTip(text: "识别为中文时只出中文字幕，跳过翻译。")
                         }
                     }
                     .toggleStyle(.checkbox)
@@ -747,7 +747,7 @@ struct SettingsPageView: View {
                         HStack(spacing: 4) {
                             Text("本地转写繁转简")
                                 .font(.system(size: 13.5, weight: .medium))
-                            BilineInfoTip(text: "使用本地 Whisper 或 Apple 离线转写中文时自动将繁体转为简体。")
+                            BilineInfoTip(text: "本机转写时自动将繁体中文转为简体。")
                         }
                     }
                     .toggleStyle(.checkbox)
@@ -816,25 +816,25 @@ struct SettingsPageView: View {
     private var billingAndCacheTab: some View {
         // Card 1: Billing Mode & Monthly Usage
         BilineGlassCard(
-            title: "计费模式与本月用量",
-            subtitle: "直连你的 API 账号按量实付，Biline 零抽成、无订阅；所有本机剪辑、样式精校与硬字幕烧录永久免费"
+            title: "本月用量与费用",
+            subtitle: "云端按量付费，无抽成或订阅费，本机免费。"
         ) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 12) {
                     glassMetricTile(
-                        title: "本月已记账实花",
+                        title: "本月已记账",
                         value: String(format: "$%.4f", state.monthSpendUSD),
-                        note: String(format: "月度预警上限 $%.2f", state.settings.monthlyBudgetLimitUSD),
+                        note: String(format: "月度上限 $%.2f", state.settings.monthlyBudgetLimitUSD),
                         accent: BilineTheme.warmGold
                     )
                     glassMetricTile(
-                        title: "块级缓存累计省下",
+                        title: "缓存累计节省",
                         value: String(format: "$%.4f", state.totalSavedByCacheUSD),
-                        note: "已复用译块 \(state.cacheStats.translationChunks) · 听块 \(state.cacheStats.asrChunks)",
+                        note: "复用翻译 \(state.cacheStats.translationChunks) 段 · 转写 \(state.cacheStats.asrChunks) 段",
                         accent: BilineTheme.green
                     )
                     glassMetricTile(
-                        title: "本机离线免费转写",
+                        title: "本机免费转写",
                         value: String(format: "%.1f 分钟", state.totalLocalAudioSeconds / 60.0),
                         note: "Apple Silicon $0.00",
                         accent: BilineTheme.teal
@@ -852,12 +852,12 @@ struct SettingsPageView: View {
                             .foregroundColor(BilineTheme.paperWhite)
                         if state.heldMonthBudgetUSD > 0.000001 {
                             PillBadge(
-                                text: String(format: "含待核/运行预留 $%.4f", state.heldMonthBudgetUSD),
+                                text: String(format: "含待核与运行预留 $%.4f", state.heldMonthBudgetUSD),
                                 color: BilineTheme.warmGold
                             )
                         }
                         Spacer()
-                        Text(String(format: "剩余额度 $%.2f USD（已占 %.0f%%）", max(0, limit - committedSpend), ratio * 100))
+                        Text(String(format: "剩余 $%.2f（已占 %.0f%%）", max(0, limit - committedSpend), ratio * 100))
                             .font(.system(size: 13.5, design: .monospaced))
                             .foregroundColor(ratio > 0.85 ? BilineTheme.red : BilineTheme.textSecondary)
                     }
@@ -875,12 +875,12 @@ struct SettingsPageView: View {
                             Image(systemName: "clock.badge.exclamationmark")
                                 .font(.system(size: 12.5))
                                 .foregroundColor(BilineTheme.warmGold)
-                            Text("超时 / 中断待核回执（共 \(pendingReceipts.count) 笔 · 已暂占安全预算防重复扣费）")
+                            Text("待核回执 \(pendingReceipts.count) 笔 · 已预留预算，请核对官方账单。")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(BilineTheme.paperWhite)
                             Spacer()
                             if pendingReceipts.count > 6 {
-                                Button(showAllPendingReceipts ? "收起至前 6 笔" : "展开全部 (\(pendingReceipts.count) 笔)") {
+                                Button(showAllPendingReceipts ? "只看前 6 笔" : "展开全部 (\(pendingReceipts.count) 笔)") {
                                     showAllPendingReceipts.toggle()
                                 }
                                 .buttonStyle(.bordered)
@@ -904,15 +904,19 @@ struct SettingsPageView: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer()
-                                        Button("核实未扣费 · 释放") {
+                                        Button("未扣费 · 释放") {
                                             state.reconcilePendingBudgetReceipt(item, didCharge: false)
                                         }
                                         .buttonStyle(.bordered)
+                                        .accessibilityLabel("核实未扣费 · 释放")
+                                        .help("已核实未扣费时才释放预留额度")
                                         .controlSize(.mini)
-                                        Button("核实已扣费 · 入账") {
+                                        Button("已扣费 · 入账") {
                                             state.reconcilePendingBudgetReceipt(item, didCharge: true)
                                         }
                                         .buttonStyle(.borderedProminent)
+                                        .accessibilityLabel("核实已扣费 · 入账")
+                                        .help("已核实扣费后按预留金额记账")
                                         .tint(BilineTheme.warmGoldDim)
                                         .controlSize(.mini)
                                     }
@@ -930,7 +934,7 @@ struct SettingsPageView: View {
                 Divider().opacity(0.45)
 
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("启动前展示逐项预估，跑完按真实 Token 记账；账户余额与礼金以官方页为准。")
+                    Text("费用先估后记，余额和赠金以官方账单为准。")
                         .font(.system(size: 13))
                         .foregroundColor(BilineTheme.textSecondary)
 
@@ -940,7 +944,7 @@ struct SettingsPageView: View {
                                 NSWorkspace.shared.open(url)
                             }
                         } label: {
-                            Label("打开 OpenAI 官方账单 ↗", systemImage: "arrow.up.right.square")
+                            Label("OpenAI 账单 ↗", systemImage: "arrow.up.right.square")
                                 .font(.system(size: 14, weight: .medium))
                         }
                         .buttonStyle(.bordered)
@@ -956,7 +960,7 @@ struct SettingsPageView: View {
                                 NSWorkspace.shared.open(url)
                             }
                         } label: {
-                            Label("打开 Google AI Studio 结算与礼金 ↗", systemImage: "arrow.up.right.square")
+                            Label("Google AI 账单 ↗", systemImage: "arrow.up.right.square")
                                 .font(.system(size: 14, weight: .medium))
                         }
                         .buttonStyle(.bordered)
@@ -969,7 +973,7 @@ struct SettingsPageView: View {
                             state.selectedRecordsTab = .ledger
                             state.selectedSection = .records
                         } label: {
-                            Label("查看每笔 Token 明细", systemImage: "list.bullet.rectangle")
+                            Label("查看用量明细", systemImage: "list.bullet.rectangle")
                                 .font(.system(size: 14, weight: .semibold))
                         }
                         .buttonStyle(.plain)
@@ -979,10 +983,10 @@ struct SettingsPageView: View {
 
                     // Optional local-only custom Gemini billing deep-link (keeps personal billing account IDs out of source code!)
                     HStack(spacing: 8) {
-                        Text("Gemini 结算直达链接（可选，仅存本机）")
+                        Text("Gemini 账单链接（选填，仅存本机）")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(BilineTheme.textSecondary)
-                        TextField("默认 https://aistudio.google.com/billing（可贴你的专属 ?billing=... 链接）", text: binding(\.customGeminiBillingURL))
+                        TextField("默认 https://aistudio.google.com/billing", text: binding(\.customGeminiBillingURL))
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 13.5, design: .monospaced))
                         if !state.settings.customGeminiBillingURL.isEmpty {
@@ -1003,16 +1007,16 @@ struct SettingsPageView: View {
         // Card 2: Plain-Language Budget Guardrails & Chunk Size
         BilineGlassCard(
             title: "预算与分段",
-            subtitle: "新手保持默认即可安心使用"
+            subtitle: "以美元计费，调整金额后点「应用」。"
         ) {
             VStack(alignment: .leading, spacing: 16) {
                 // Monthly limit
                 HStack(alignment: .center, spacing: 16) {
                     HStack(spacing: 5) {
-                        Text("月度费用预警上限")
+                        Text("月度预算上限")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        BilineInfoTip(text: "本月累计记账达到该上限时自动弹窗拦截，防止批量任务超支。")
+                        BilineInfoTip(text: "新请求将超出本月预算时自动暂停。")
                     }
                     Spacer()
                     HStack(spacing: 6) {
@@ -1036,10 +1040,10 @@ struct SettingsPageView: View {
                 // Small auto-confirm threshold
                 HStack(alignment: .center, spacing: 16) {
                     HStack(spacing: 5) {
-                        Text("小额免确认阈值")
+                        Text("小额免确认上限")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        BilineInfoTip(text: "只重译或微调少量句子、且预估花销低于该金额时直接开跑，省去重复点确认。")
+                        BilineInfoTip(text: "重译金额不超上限可免确认，设为 0 关闭。")
                     }
                     Spacer()
                     HStack(spacing: 6) {
@@ -1067,7 +1071,7 @@ struct SettingsPageView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                         PillBadge(text: "推荐 25 句", color: BilineTheme.green)
-                        BilineInfoTip(text: "长视频会自动按批分段发给 AI 并即时落盘。默认 25 句最均衡。")
+                        BilineInfoTip(text: "字幕按批翻译，每批完成就保存。")
                     }
                     Spacer()
                     HStack(spacing: 10) {
@@ -1085,7 +1089,7 @@ struct SettingsPageView: View {
         // Card 3: One-Click Safe Cache Cleanup
         BilineGlassCard(
             title: "缓存清理",
-            subtitle: "清理一律移入废纸篓，绝不触碰原视频与已保存字幕"
+            subtitle: "不删原视频和已存字幕。"
         ) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .center, spacing: 12) {
@@ -1094,7 +1098,7 @@ struct SettingsPageView: View {
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                         PillBadge(text: AppState.formatBytes(managedWorkBytes), color: managedWorkBytes > 0 ? BilineTheme.warmGold : BilineTheme.textMuted)
-                        BilineInfoTip(text: "音频提取与中间文件（\(state.settings.workspaceStorageMode.title)）。移入废纸篓随时可还原。")
+                        BilineInfoTip(text: "音频等临时文件可从废纸篓还原。")
                     }
                     Spacer()
                     Button("改路径") {
@@ -1122,11 +1126,11 @@ struct SettingsPageView: View {
                 let totalCachedChunks = state.cacheStats.translationChunks + state.cacheStats.asrChunks
                 HStack(alignment: .center, spacing: 12) {
                     HStack(spacing: 8) {
-                        Text("AI 去重缓存")
+                        Text("AI 缓存")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        PillBadge(text: "译块 \(state.cacheStats.translationChunks) · 听块 \(state.cacheStats.asrChunks)", color: BilineTheme.teal)
-                        BilineInfoTip(text: "相同音频或台词二次处理免费复用（$0）。清空后不影响现有工程，仅下次重跑同片段会重新调用 API。")
+                        PillBadge(text: "翻译 \(state.cacheStats.translationChunks) · 转写 \(state.cacheStats.asrChunks)", color: BilineTheme.teal)
+                        BilineInfoTip(text: "复用免费，清空后云端重跑可能收费。")
                     }
                     Spacer()
                     Button(role: .destructive) {
@@ -1189,8 +1193,8 @@ struct SettingsPageView: View {
     private var appearanceAndToolsTab: some View {
         // Card 1: Theme Visual Selector
         BilineGlassCard(
-            title: "界面外观主题",
-            subtitle: "全局实时同步所有窗口与顶部系统菜单栏，视频监视器画布始终保持影院级纯黑防偏色"
+            title: "界面外观",
+            subtitle: "所有窗口同步切换，监视器始终用黑底。"
         ) {
             HStack(spacing: 12) {
                 ForEach(AppAppearanceMode.allCases, id: \.self) { mode in
@@ -1233,8 +1237,8 @@ struct SettingsPageView: View {
         // Card 2: Code Signing & Keychain Stability
         #if !BILINE_OFFLINE_TESTS
         BilineGlassCard(
-            title: "应用代码签名与钥匙串授权",
-            subtitle: "使用稳定的签名身份，可避免每次版本更新后反复弹出钥匙串密码框"
+            title: "应用签名与钥匙串",
+            subtitle: "使用相同签名更新可减少重复授权。"
         ) {
             let signingInfo = CodeSigningInspector.inspectCurrentApp()
             HStack(spacing: 12) {
@@ -1252,12 +1256,12 @@ struct SettingsPageView: View {
                 }
                 Spacer()
                 if !signingInfo.isStableForKeychain {
-                    Button("复制本地签名命令") {
+                    Button("复制签名命令") {
                         let appPath = Bundle.main.bundleURL.path
                         let cmd = "bash scripts/sign-app.sh --create-cert \"\(appPath)\""
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(cmd, forType: .string)
-                        state.showToast("已复制本地签名命令。")
+                        state.showToast("已复制签名命令。")
                     }
                     .buttonStyle(.bordered)
                 }
@@ -1267,30 +1271,30 @@ struct SettingsPageView: View {
 
         // Card 3: Apple Silicon Toolchain Diagnostics
         BilineGlassCard(
-            title: "本机 Apple Silicon 工具链体检",
-            subtitle: "核心烧录、字幕导出与苹果离线语音全部内置免依赖；仅选配项按需安装"
+            title: "本机工具",
+            subtitle: "内置烧录、字幕导出和 Apple 语音，其余按需安装。"
         ) {
             VStack(alignment: .leading, spacing: 11) {
-                diagRow("原生 CoreText + VideoToolbox 硬件烧录", ok: true, note: "内置免依赖（HEVC / H.264 / ProRes + 音频直通）")
+                diagRow("硬件烧录", ok: true, note: "内置 H.264 / HEVC / ProRes")
                 diagRow(
-                    "whisper-cli (Metal GPU 离线转写)",
+                    "whisper-cli（离线转写）",
                     ok: state.hasWhisperCLI && !state.discoveredWhisperModels.isEmpty,
                     optional: true,
-                    note: state.discoveredWhisperModels.first.map { "已发现模型：\($0.lastPathComponent)" } ?? (state.hasWhisperCLI ? "已装 CLI，可下方指定 ggml 模型" : "可选 · 离线 Whisper 需要")
+                    note: state.discoveredWhisperModels.first.map { "模型 · \($0.lastPathComponent)" } ?? (state.hasWhisperCLI ? "工具已安装，请在下方选择模型" : "离线 Whisper 需要此工具")
                 )
-                diagRow("Apple 原生离线语音 (Speech)", ok: true, note: "已内置作为免费回退方案")
-                diagRow("yt-dlp (可选 · 仅直接粘贴 YouTube 链接时需要)", ok: state.hasYtdlp, optional: true, note: state.hasYtdlp ? "已就绪" : "未安装（本地拖视频完全不受影响）")
-                diagRow("ffmpeg (内嵌软字幕提取)", ok: state.hasFFmpeg, optional: true, note: state.ffmpegHasLibass ? "含 libass 滤镜" : (state.hasFFmpeg ? "已就绪（默认走原生烧录）" : "未安装"))
+                diagRow("Apple 离线语音", ok: true, note: "内置，免费")
+                diagRow("yt-dlp（YouTube 导入）", ok: state.hasYtdlp, optional: true, note: state.hasYtdlp ? "已就绪" : "未安装，不影响本地导入")
+                diagRow("ffmpeg（提取内嵌字幕）", ok: state.hasFFmpeg, optional: true, note: state.ffmpegHasLibass ? "支持 ASS 样式" : (state.hasFFmpeg ? "已就绪" : "未安装"))
 
                 Divider().opacity(0.45).padding(.vertical, 2)
 
                 // One-Click Local Whisper Model Manager (v0.2 D5)
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 6) {
-                        Text("本地 Whisper 模型一键管理（$0 离线 · 自动繁转简）")
+                        Text("Whisper 模型 · 本机转写 $0")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        BilineInfoTip(text: "下载到 ~/Library/Application Support/Biline/models/，无需手找文件；支持随时移入废纸篓释放空间。")
+                        BilineInfoTip(text: "模型保存在本机，可移入废纸篓释放空间。")
                         Spacer()
                         if let status = state.whisperDownloadStatus {
                             Text(status)
@@ -1341,9 +1345,9 @@ struct SettingsPageView: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .help("移入废纸篓释放空间")
+                                .help("移入废纸篓")
                             } else {
-                                Button(isDownloadingThis ? "下载中…" : "一键下载") {
+                                Button(isDownloadingThis ? "下载中…" : "下载") {
                                     state.downloadWhisperModel(option)
                                 }
                                 .buttonStyle(.bordered)
@@ -1361,13 +1365,13 @@ struct SettingsPageView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 5) {
-                        Text("自定义 Whisper 模型路径")
+                        Text("Whisper 模型位置")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(BilineTheme.textSecondary)
-                        BilineInfoTip(text: "留空自动探测 Biline / Subtitle Edit / MacWhisper / Homebrew 目录，也可手动指定已有 ggml .bin 文件。")
+                        BilineInfoTip(text: "留空自动查找，也可选择已有的 ggml .bin 文件。")
                     }
                     HStack(spacing: 8) {
-                        TextField("留空自动探测", text: binding(\.whisperModelPath))
+                        TextField("留空自动查找", text: binding(\.whisperModelPath))
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 13.5))
                         Button("选择…") {
@@ -1378,7 +1382,7 @@ struct SettingsPageView: View {
                                 var updated = state.settings
                                 updated.whisperModelPath = u.path
                                 state.saveSettings(updated)
-                                state.showToast("已更新 Whisper 模型路径")
+                                state.showToast("已更新 Whisper 模型位置")
                             }
                         }
                         .buttonStyle(.bordered)
@@ -1395,8 +1399,8 @@ struct SettingsPageView: View {
     private var updatesAndAboutTab: some View {
         // Card 1: Ed25519 Signed Remote Updater
         BilineGlassCard(
-            title: "软件更新（直连官网与 GitHub Releases）",
-            subtitle: "所有更新包均经 Ed25519 数字签名与 SHA-256 双重校验，安全一键升级"
+            title: "软件更新",
+            subtitle: "安装前校验更新包，方式见版本号旁。"
         ) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 10) {
@@ -1406,7 +1410,7 @@ struct SettingsPageView: View {
                                 .font(.system(size: 14, weight: .bold))
                                 .foregroundColor(BilineTheme.paperWhite)
                             if updater.isOfflineBuild {
-                                PillBadge(text: "离线验收已禁用", color: BilineTheme.textMuted)
+                                PillBadge(text: "离线包", color: BilineTheme.textMuted)
                             } else if updater.verifiesSignatures {
                                 PillBadge(text: "Ed25519 + SHA-256", color: BilineTheme.green)
                             } else {
@@ -1420,7 +1424,7 @@ struct SettingsPageView: View {
                         }
                     }
                     Spacer()
-                    Button(updater.isBusy ? "检查中…" : "立即检查更新") {
+                    Button(updater.isBusy ? "检查中…" : "检查更新") {
                         updater.checkNow()
                     }
                     .buttonStyle(.borderedProminent)
@@ -1429,22 +1433,22 @@ struct SettingsPageView: View {
                 }
 
                 if updater.isOfflineBuild {
-                    Text("离线验收包不联网检查更新；正式发布版支持从 biline.duyifo.com 与 GitHub Releases 验签检查并一键升级。")
+                    Text("离线验收包不联网检查更新。")
                         .font(.system(size: 13.5))
                         .foregroundColor(BilineTheme.textMuted)
                 } else {
                     Divider().opacity(0.45)
 
                     HStack(spacing: 20) {
-                        Toggle("启动时自动检查更新", isOn: $updater.autoCheck)
+                        Toggle("自动检查更新", isOn: $updater.autoCheck)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 13.5))
-                            .help("启动与切回前台时静默检查（10 分钟防抖）；发现新版本只在右上角亮起提示胶囊，不弹窗打断剪辑")
+                            .help("启动和切回前台时检查，间隔至少 10 分钟。")
                         Toggle("接收测试版（Beta）", isOn: $updater.includeBeta)
                             .toggleStyle(.checkbox)
                             .font(.system(size: 13.5))
                         Spacer()
-                        Button(showCustomUpdateSource ? "收起自定义源" : "自定义更新镜像") {
+                        Button(showCustomUpdateSource ? "收起更新源" : "更改更新源") {
                             showCustomUpdateSource.toggle()
                         }
                         .buttonStyle(.plain)
@@ -1457,7 +1461,7 @@ struct SettingsPageView: View {
 
                     if showCustomUpdateSource {
                         HStack(spacing: 8) {
-                            TextField("自定义更新源（留空默认 biline.duyifo.com + GitHub）", text: $updater.customBaseURL)
+                            TextField("更新源（留空使用官网和 GitHub）", text: $updater.customBaseURL)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 13.5))
                             if !updater.customBaseURL.isEmpty {
@@ -1501,12 +1505,12 @@ struct SettingsPageView: View {
                             .foregroundColor(BilineTheme.paperWhite)
                         PillBadge(text: "MIT 开源免费", color: BilineTheme.warmGold)
                     }
-                    Text("专为 Apple Silicon Mac 创作者打造的原生双语字幕工作台——达芬奇风格剪辑页、多引擎转写审校、水平位置五处同步与 VideoToolbox 硬件直出。")
+                    Text("为 Apple Silicon Mac 设计的双语字幕工作台。")
                         .font(.system(size: 13.5))
                         .foregroundColor(BilineTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack(spacing: 14) {
-                        Button("官方网站 biline.duyifo.com ↗") {
+                        Button("官方网站 ↗") {
                             if let url = URL(string: "https://biline.duyifo.com") { NSWorkspace.shared.open(url) }
                         }
                         .buttonStyle(.plain)
@@ -1514,7 +1518,7 @@ struct SettingsPageView: View {
                         .foregroundColor(BilineTheme.warmGold)
                         .disabled(updater.isOfflineBuild)
 
-                        Button("GitHub 开源仓库 ↗") {
+                        Button("GitHub 仓库 ↗") {
                             if let url = URL(string: "https://github.com/YIFO98/Biline") { NSWorkspace.shared.open(url) }
                         }
                         .buttonStyle(.plain)
@@ -1727,7 +1731,7 @@ struct SettingsPageView: View {
         case .checking:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在检查 biline.duyifo.com 与 GitHub Releases…")
+                Text("正在检查更新…")
                     .font(.system(size: 13.5))
                     .foregroundColor(BilineTheme.textSecondary)
             }
@@ -1735,7 +1739,7 @@ struct SettingsPageView: View {
             HStack(spacing: 8) {
                 Image(systemName: "checkmark.circle.fill")
                     .foregroundColor(BilineTheme.green)
-                Text("已是最新版本（v\(updater.currentVersion)）。")
+                Text("已是最新版本 v\(updater.currentVersion)")
                     .font(.system(size: 13.5))
                     .foregroundColor(BilineTheme.paperWhite)
             }
@@ -1785,12 +1789,12 @@ struct SettingsPageView: View {
         case .installing:
             HStack(spacing: 8) {
                 ProgressView().controlSize(.small)
-                Text("正在校验 Ed25519 签名与 SHA-256 并准备替换重启…")
+                Text("正在校验更新包，完成后将重启应用…")
                     .font(.system(size: 13.5))
                     .foregroundColor(BilineTheme.warmGold)
             }
         case .installedInFinder(let url):
-            Text("更新包已校验解压至访达（\(url.lastPathComponent)），请保存未提交草稿后手动替换 /Applications/Biline.app。")
+            Text("「\(url.lastPathComponent)」已校验，请先存稿再手动替换「应用程序」中的 Biline。")
                 .font(.system(size: 13.5))
                 .foregroundColor(BilineTheme.warmGold)
         case .failed(let message):
@@ -1848,13 +1852,13 @@ struct SettingsPageView: View {
     private func applyBaseURL(_ raw: String) {
         let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty, URL(string: cleaned) != nil else {
-            state.showToast("接口地址格式无效，请输入 http:// 或 https:// 开头的完整地址")
+            state.showToast("请输入完整的 http:// 或 https:// 地址。")
             return
         }
         var updated = state.settings
         updated.openAIBaseURL = cleaned
         state.saveSettings(updated)
-        state.showToast("已更新开放接口地址：\(cleaned)")
+        state.showToast("已更新接口地址。")
         #if !BILINE_OFFLINE_TESTS
         if hasOpenAIKey {
             Task { await state.refreshAvailableModels(for: .openAI) }
@@ -1869,7 +1873,7 @@ struct SettingsPageView: View {
         monthlyBudgetDraft = updated.monthlyBudgetLimitUSD
         autoConfirmDraft = updated.autoConfirmThresholdUSD
         state.saveSettings(updated)
-        state.showToast("预算阈值已保存")
+        state.showToast("已保存预算设置。")
     }
 }
 

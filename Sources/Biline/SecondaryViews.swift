@@ -299,21 +299,21 @@ struct ProjectLibraryView: View {
                     Image(systemName: "trash.circle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(BilineTheme.red)
-                    Text("将全部历史工程移入回收站")
+                    Text("将全部工程移入回收站？")
                         .font(.system(size: 15.5, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                 }
 
-                Text("将把当前全部 \(state.projects.count) 个工程的字幕记录先安全移入「回收站」（可随时一键还原，在回收站二次确认后才彻底清理）。原视频绝不会被删除。")
+                Text("共 \(state.projects.count) 个工程，可还原，不删原视频，彻底删除需再次确认。")
                     .font(.system(size: 12.5))
                     .foregroundColor(BilineTheme.textSecondary)
 
                 Toggle(isOn: $alsoTrashLocalFiles) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("同时将内部工作缓存移入回收站（\(AppState.formatBytes(totalCacheBytes))）")
+                        Text("同时移入工作缓存（\(AppState.formatBytes(totalCacheBytes))）")
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("仅搬移各工程 Biline_Work 临时切片到你指定的回收站目录，可随时还原，绝不碰原视频。")
+                        Text("临时文件可还原，原视频保留。")
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.textMuted)
                     }
@@ -351,11 +351,11 @@ struct ProjectLibraryView: View {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 22))
                             .foregroundColor(BilineTheme.red)
-                        Text("风险确认：彻底删除记录")
+                        Text("彻底删除记录？")
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
                     }
-                    Text("将跳过回收站，永久清除「\(wipe.title)」的字幕与历史记录（无法在软件内还原）；你的原始本地视频绝对不会被删除。")
+                    Text("跳过回收站，永久删除「\(wipe.title)」的字幕和记录，无法恢复，不删原视频。")
                         .font(.system(size: 13))
                         .foregroundColor(BilineTheme.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -392,7 +392,7 @@ struct ProjectLibraryView: View {
                 Text("历史记录")
                     .font(.system(size: 18, weight: .bold))
                     .foregroundColor(BilineTheme.paperWhite)
-                BilineInfoTip(text: "批量导入的视频会自动归入同一个「批量组合」卡片，点开可查看全部成员或一键整批载回流水线；删除的工程会先安全进入「回收站」。")
+                BilineInfoTip(text: "批量视频自动分组，可整组载入队列。")
             }
             Spacer()
 
@@ -401,17 +401,20 @@ struct ProjectLibraryView: View {
                     alsoTrashLocalFiles = false
                     showClearAllSheet = true
                 } label: {
-                    Label("全部移入回收站…", systemImage: "trash")
+                    Label("回收全部工程…", systemImage: "trash")
                         .font(.system(size: 13, weight: .semibold))
                 }
                 .buttonStyle(.bordered)
+                .accessibilityLabel("全部移入回收站…")
+                .help("将全部工程移入回收站，可还原")
                 .tint(BilineTheme.red)
                 .controlSize(.regular)
             }
 
-            warmGoldActionButton("新建 / 导入素材", icon: "plus.circle.fill") {
+            warmGoldActionButton("导入素材", icon: "plus.circle.fill") {
                 state.showImportSheet = true
             }
+            .accessibilityLabel("新建 / 导入素材")
         }
         .contentShape(Rectangle())
         .onTapGesture { clearSelectionImmediately() }
@@ -421,7 +424,7 @@ struct ProjectLibraryView: View {
             Image(systemName: "arrow.down.doc.fill")
                 .font(.system(size: 19))
                 .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.textSecondary)
-            Text("将视频或字幕拖到这里（单条进工作台 · 多条自动编组并进入批量流水线）")
+            Text("拖入视频或字幕，多条视频会自动分组。")
                 .font(.system(size: 13.5, weight: .medium))
                 .foregroundColor(BilineTheme.paperWhite)
             Spacer()
@@ -442,7 +445,7 @@ struct ProjectLibraryView: View {
 
         // Search + Storage Summary Row
         HStack(spacing: 10) {
-            Text("历史工程（共 \(state.projects.count) 条 · \(displayEntries.count) 组/项）")
+            Text("共 \(state.projects.count) 个工程 · \(displayEntries.count) 项")
                 .font(.system(size: 15, weight: .bold))
                 .foregroundColor(BilineTheme.paperWhite)
 
@@ -460,10 +463,10 @@ struct ProjectLibraryView: View {
                     }
                 }
                 Divider()
-                Button("选择自定义工作区文件夹…") {
+                Button("选择工作区…") {
                     state.chooseCustomWorkspaceRoot()
                 }
-                Button("前往工作区与路径设置…") {
+                Button("打开路径设置…") {
                     state.openSettings(tab: .apiAndModels)
                 }
             } label: {
@@ -484,7 +487,7 @@ struct ProjectLibraryView: View {
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
             .fixedSize()
-            .help("设置运行工程时工作区缓存的存放位置")
+            .help("更改工作缓存位置")
 
             PillBadge(
                 text: "缓存 \(AppState.formatBytes(totalCacheBytes))",
@@ -497,7 +500,7 @@ struct ProjectLibraryView: View {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 12))
                     .foregroundColor(BilineTheme.textMuted)
-                TextField("搜索历史工程或批量组合…", text: $historySearch)
+                TextField("搜索工程或组合…", text: $historySearch)
                     .textFieldStyle(.plain)
                     .font(.system(size: 13))
                     .foregroundColor(BilineTheme.paperWhite)
@@ -519,7 +522,7 @@ struct ProjectLibraryView: View {
 
         if displayEntries.isEmpty {
             HStack(spacing: 12) {
-                Text(state.projects.isEmpty ? "暂无历史工程，点击右上「新建 / 导入素材」开始制作。" : "未找到匹配「\(historySearch)」的工程。")
+                Text(state.projects.isEmpty ? "还没有工程，可拖入视频或字幕。" : "找不到「\(historySearch)」。")
                     .font(.system(size: 13))
                     .foregroundColor(BilineTheme.textMuted)
                 if state.projects.isEmpty {
@@ -538,7 +541,7 @@ struct ProjectLibraryView: View {
             fixedSelectionActionStrip(
                 selectedCount: selectedEntryIds.count,
                 unitLabel: "项",
-                idleHint: "单击选中 · 空白处左键拖拽可框选多条 · 双击卡片直接打开 · 点空白处取消选中",
+                idleHint: "双击打开，在空白处拖动可框选。",
                 onLoadToBatch: nil,
                 onMoveToTrash: { moveSelectedEntriesToTrash() }
             )
@@ -586,7 +589,7 @@ struct ProjectLibraryView: View {
         HStack(spacing: 10) {
             if selectedCount > 0 {
                 PillBadge(text: "已选 \(selectedCount) \(unitLabel)", color: BilineTheme.warmGold)
-                Text("支持 ⇧ Shift 连选、⌘ 增减，或点击空白处取消选中")
+                Text("⇧ 连选 · ⌘ 增减 · 点空白处取消")
                     .font(.system(size: 12))
                     .foregroundColor(BilineTheme.textSecondary)
                     .lineLimit(1)
@@ -611,7 +614,7 @@ struct ProjectLibraryView: View {
                 Button {
                     onMoveToTrash()
                 } label: {
-                    Label("移入回收站（推荐）", systemImage: "trash")
+                    Label("移入回收站", systemImage: "trash")
                         .font(.system(size: 12, weight: .semibold))
                 }
                 .buttonStyle(.bordered)
@@ -812,7 +815,7 @@ struct ProjectLibraryView: View {
                     }
                 }
                 if members.count > 3 {
-                    Text("…还有 \(members.count - 3) 条视频")
+                    Text("另有 \(members.count - 3) 条视频")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textMuted)
                         .padding(.leading, 11)
@@ -853,29 +856,31 @@ struct ProjectLibraryView: View {
 
                 moreActionPopoverButton(popoverKey: popoverKey) {
                     VStack(alignment: .leading, spacing: 2) {
-                        popoverActionRow("整批载入批量流水线", icon: "square.stack.3d.up") {
+                        popoverActionRow("整批载入", icon: "square.stack.3d.up") {
                             activePopoverId = nil
                             loadGroupIntoBatchPipeline(groupId: groupId, groupName: groupName, members: members)
                         }
                         if let first = members.first {
-                            popoverActionRow("在访达中打开素材目录", icon: "folder") {
+                            popoverActionRow("打开素材目录", icon: "folder") {
                                 activePopoverId = nil
                                 state.revealProjectFolderSmart(first)
                             }
                         }
                         Divider().padding(.vertical, 4)
-                        popoverActionRow("整批移入回收站（推荐 · 可还原）", icon: "arrow.uturn.backward.circle.fill", tint: BilineTheme.green, weight: .semibold) {
+                        popoverActionRow("回收整组", icon: "arrow.uturn.backward.circle.fill", tint: BilineTheme.green, weight: .semibold) {
                             activePopoverId = nil
                             state.deleteBatchGroup(groupId: groupId, groupName: groupName, memberProjects: members, trashLocalFiles: true)
                         }
-                        popoverActionRow("彻底删除整批记录…", icon: "trash.fill", tint: BilineTheme.red, weight: .semibold) {
+                        .help("整组移入回收站，可还原")
+                        popoverActionRow("彻底删除整组…", icon: "trash.fill", tint: BilineTheme.red, weight: .semibold) {
                             activePopoverId = nil
                             var revMap: [UUID: Double] = [:]
                             for m in members {
                                 if let r = state.store.cueRevision(for: m.id) { revMap[m.id] = r }
                             }
-                            pendingPermanentWipe = (title: "批量组合「\(groupName)」", projects: members, expectedRevisions: revMap)
+                            pendingPermanentWipe = (title: "批量组合 \(groupName)", projects: members, expectedRevisions: revMap)
                         }
+                        .accessibilityLabel("彻底删除整批记录…")
                     }
                     .padding(8)
                     .frame(width: 248)
@@ -913,7 +918,7 @@ struct ProjectLibraryView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.regular)
-            .help("返回历史记录总览（也支持鼠标侧键返回或 ⌘[）")
+            .help("返回历史记录，也可按 ⌘[ 或鼠标侧键")
 
             HStack(spacing: 7) {
                 Image(systemName: "square.stack.3d.up.fill")
@@ -926,7 +931,7 @@ struct ProjectLibraryView: View {
 
             Spacer()
 
-            warmGoldActionButton("整批载入批量流水线", icon: "play.square.stack") {
+            warmGoldActionButton("整批载入", icon: "play.square.stack") {
                 loadGroupIntoBatchPipeline(groupId: groupId, groupName: groupName, members: members)
             }
 
@@ -936,10 +941,12 @@ struct ProjectLibraryView: View {
                 state.openedBatchGroupKey = nil
                 state.deleteBatchGroup(groupId: groupId, groupName: groupName, memberProjects: members, trashLocalFiles: true)
             } label: {
-                Label("整批移入回收站", systemImage: "trash")
+                Label("回收整组", systemImage: "trash")
                     .font(.system(size: 13, weight: .semibold))
             }
             .buttonStyle(.bordered)
+            .accessibilityLabel("整批移入回收站")
+            .help("将整个组合移入回收站，可还原")
             .tint(BilineTheme.red)
             .controlSize(.regular)
         }
@@ -952,12 +959,12 @@ struct ProjectLibraryView: View {
         fixedSelectionActionStrip(
             selectedCount: selectedMembers.count,
             unitLabel: "条",
-            idleHint: "单击选中 · 空白处左键拖拽框选 · 双击视频直接进工作台 · 鼠标侧键 / ⌘[ 返回上一页",
+            idleHint: "双击进工作台 · 拖动框选 · ⌘[ 或鼠标侧键返回",
             onLoadToBatch: {
                 let added = BatchPipelineStore.shared.enqueue(projects: selectedMembers, store: state.store)
                 clearSelectionImmediately()
                 state.selectedRecordsTab = .batch
-                state.showToast(added > 0 ? "已将所选 \(added) 条视频加入批量流水线" : "所选视频已在批量队列中")
+                state.showToast(added > 0 ? "已加入 \(added) 条视频" : "所选视频已在队列")
             },
             onMoveToTrash: {
                 let toTrash = selectedMembers
@@ -985,7 +992,7 @@ struct ProjectLibraryView: View {
         batch.activeBatchGroupName = groupName
         let added = batch.enqueue(projects: members, store: state.store)
         state.selectedRecordsTab = .batch
-        state.showToast(added > 0 ? "已将「\(groupName)」中 \(added) 条视频载入批量流水线" : "该组合的视频已在批量队列中")
+        state.showToast(added > 0 ? "已从「\(groupName)」加入 \(added) 条视频" : "整组已在队列")
     }
 
     private func projectCard(_ project: BilineProject, entryId: String? = nil, siblingIds: [String]? = nil) -> some View {
@@ -1085,7 +1092,7 @@ struct ProjectLibraryView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
-                .help("在访达中打开该视频所在文件夹")
+                .help("在访达中查看素材")
 
                 Spacer(minLength: 4)
 
@@ -1097,26 +1104,27 @@ struct ProjectLibraryView: View {
 
                 moreActionPopoverButton(popoverKey: popoverKey) {
                     VStack(alignment: .leading, spacing: 2) {
-                        popoverActionRow("在新窗口独立打开", icon: "macwindow.badge.plus") {
+                        popoverActionRow("在新窗口打开", icon: "macwindow.badge.plus") {
                             activePopoverId = nil
                             openWindow(id: "workspace", value: WorkspaceTarget(projectID: project.id))
                         }
+                        .accessibilityLabel("在新窗口独立打开")
                         if project.videoPath != nil {
-                            popoverActionRow("加入批量流水线", icon: "square.stack.3d.up") {
+                            popoverActionRow("加入批量队列", icon: "square.stack.3d.up") {
                                 activePopoverId = nil
                                 _ = BatchPipelineStore.shared.enqueue(projects: [project], store: state.store)
                                 state.selectedRecordsTab = .batch
-                                state.showToast("已将「\(project.title)」加入批量流水线")
+                                state.showToast("「\(project.title)」已加入批量队列")
                             }
                         }
                         if project.videoPath != nil || project.sourceSubtitlePath != nil {
-                            popoverActionRow("复制原文件路径", icon: "doc.on.doc") {
+                            popoverActionRow("复制文件路径", icon: "doc.on.doc") {
                                 activePopoverId = nil
                                 state.copyProjectSourcePath(project)
                             }
                         }
                         Divider().padding(.vertical, 4)
-                        popoverActionRow("移入回收站（推荐 · 可还原）", icon: "arrow.uturn.backward.circle.fill", tint: BilineTheme.green, weight: .semibold) {
+                        popoverActionRow("移入回收站", icon: "arrow.uturn.backward.circle.fill", tint: BilineTheme.green, weight: .semibold) {
                             activePopoverId = nil
                             state.deleteProject(project, trashLocalFiles: true)
                         }
@@ -1309,9 +1317,9 @@ struct TrashBinView: View {
                             .font(.system(size: 18, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
                         if !state.trashItems.isEmpty {
-                            PillBadge(text: "\(state.trashItems.count) 项待确认", color: BilineTheme.red)
+                            PillBadge(text: "\(state.trashItems.count) 项", color: BilineTheme.red)
                         }
-                        BilineInfoTip(text: "两步防误删保护：删除的历史工程、批量组合或替换后的原视频会先安全暂存在这里；随时可「还原」，只有在这里二次确认「彻底删除」后才会清理。")
+                        BilineInfoTip(text: "工程和原片可还原，彻底删除需再确认。")
                     }
                     Spacer()
 
@@ -1402,7 +1410,7 @@ struct TrashBinView: View {
                         Text("回收站是空的")
                             .font(.system(size: 15.5, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("以后删除历史工程、批量组合，或在烧录时选择替换原视频，都会先安全进入这里，不怕误删。")
+                        Text("可在这里还原工程和替换下来的原片。")
                             .font(.system(size: 13))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
@@ -1428,12 +1436,12 @@ struct TrashBinView: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(BilineTheme.red)
-                    Text("第二步确认：彻底删除")
+                    Text("确认彻底删除？")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                 }
 
-                Text("确认彻底删除「\(item.title)」吗？\n软件内的历史记录与字幕快照将被永久清除，不再可从 Biline 回收站还原；暂存的实体文件会交由 macOS 系统废纸篓兜底。")
+                Text("「\(item.title)」的记录和字幕将永久删除，无法恢复，暂存文件移入系统废纸篓。")
                     .font(.system(size: 13))
                     .foregroundColor(BilineTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1462,12 +1470,12 @@ struct TrashBinView: View {
                     Image(systemName: "trash.circle.fill")
                         .font(.system(size: 22))
                         .foregroundColor(BilineTheme.red)
-                    Text("第二步确认：清空整个回收站")
+                    Text("确认清空回收站？")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                 }
 
-                Text("将永久清除回收站内全部 \(state.trashItems.count) 项记录（无法再从软件内一键还原）。暂存于回收站文件夹中的实体文件将统一移交 macOS 系统废纸篓。")
+                Text("全部 \(state.trashItems.count) 项记录和字幕将永久删除，无法恢复，暂存文件移入系统废纸篓。")
                     .font(.system(size: 13))
                     .foregroundColor(BilineTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1527,7 +1535,7 @@ struct TrashBinView: View {
                             .font(.system(size: 12.5))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
-                    Text("移入于 \(PacificTime.shortTimestamp(item.deletedAt))")
+                    Text("\(PacificTime.shortTimestamp(item.deletedAt)) 移入")
                         .font(.system(size: 12))
                         .foregroundColor(BilineTheme.textMuted)
                 }
@@ -1599,10 +1607,10 @@ struct ImportWizardSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text("导入视频或字幕，进入一体式工作台")
+                    Text("导入视频或字幕")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("导入后默认直接进入工作台，由你自由选择何时语音转写、选用词库双语翻译、调样式与烧录。")
+                    Text("进入工作台后再选转写、翻译或烧录。")
                         .font(.system(size: 12))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -1615,7 +1623,7 @@ struct ImportWizardSheet: View {
             Picker("导入来源", selection: $mode) {
                 Text("本地视频 / 字幕").tag("local")
                 #if !BILINE_OFFLINE_TESTS
-                Text("YouTube 链接（免费探测）").tag("youtube")
+                Text("YouTube 链接").tag("youtube")
                 #endif
             }
             .pickerStyle(.segmented)
@@ -1624,10 +1632,10 @@ struct ImportWizardSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("视频文件（支持 MP4 / MOV / MKV / M4V）")
+                            Text("视频 · MP4 / MOV / MKV / M4V")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            Text(selectedVideoURL?.path ?? "未选择视频（如仅精校字幕可留空）")
+                            Text(selectedVideoURL?.path ?? "只编辑字幕时可留空")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(BilineTheme.textMuted)
                                 .lineLimit(1)
@@ -1642,10 +1650,10 @@ struct ImportWizardSheet: View {
 
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("外挂字幕（可选，自动搜索同名 SRT/VTT/ASS）")
+                            Text("字幕（可选）· SRT / VTT / ASS")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            Text(selectedSubURL?.path ?? "自动识别视频同目录同名字幕，也可手动指定")
+                            Text(selectedSubURL?.path ?? "自动匹配同目录的同名字幕，也可手选")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundColor(BilineTheme.textMuted)
                                 .lineLimit(1)
@@ -1661,7 +1669,7 @@ struct ImportWizardSheet: View {
             } else {
                 VStack(alignment: .leading, spacing: 8) {
                     HStack(spacing: 8) {
-                        TextField("粘贴 YouTube 视频链接（https://www.youtube.com/watch?v=...）", text: $youtubeURL)
+                        TextField("粘贴 YouTube 视频链接", text: $youtubeURL)
                             .textFieldStyle(.roundedBorder)
                         Button {
                             Task { await probeYouTube() }
@@ -1669,7 +1677,7 @@ struct ImportWizardSheet: View {
                             if isProbing {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("免费探测轨道")
+                                Text("免费查看轨道")
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -1677,7 +1685,7 @@ struct ImportWizardSheet: View {
                         .disabled(youtubeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProbing)
                     }
                     if !state.hasYtdlp {
-                        Text("提示：本机未检测到 yt-dlp。可在「设置」指定路径，或在终端执行 brew install yt-dlp。")
+                        Text("导入 YouTube 链接需先安装 yt-dlp。")
                             .font(.system(size: 11))
                             .foregroundColor(BilineTheme.warmGold)
                     }
@@ -1698,7 +1706,7 @@ struct ImportWizardSheet: View {
                 VStack(alignment: .leading, spacing: 10) {
                     if let inspection = probe.inspection { SourceCheckRow(report:inspection) }
                     HStack {
-                        Text("探测结果：\(probe.title)")
+                        Text(probe.title)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(BilineTheme.paperWhite)
                             .lineLimit(1)
@@ -1721,8 +1729,8 @@ struct ImportWizardSheet: View {
                                         .foregroundColor(BilineTheme.teal)
                                         .lineLimit(1)
                                 default:
-                                    PillBadge(text: "工作台触发", color: BilineTheme.warmGold)
-                                    Text(st == .transcribe ? "进入工作台后自由选引擎与词库" : "进入工作台后一步操作")
+                                    PillBadge(text: "手动开始", color: BilineTheme.warmGold)
+                                    Text(st == .transcribe ? "可选引擎和词库" : "在工作台操作")
                                         .font(.system(size: 11.5))
                                         .foregroundColor(BilineTheme.textSecondary)
                                 }
@@ -1734,9 +1742,9 @@ struct ImportWizardSheet: View {
                     Divider().background(BilineTheme.border)
 
                     HStack(spacing: 16) {
-                        Toggle("导入后立即弹出转写确认", isOn: $autoTranscribe)
+                        Toggle("导入后询问转写", isOn: $autoTranscribe)
                             .font(.system(size: 12))
-                        Toggle("完成后弹出翻译确认", isOn: $autoTranslate)
+                        Toggle("转写后询问翻译", isOn: $autoTranslate)
                             .font(.system(size: 12))
                     }
                 }
@@ -1752,7 +1760,7 @@ struct ImportWizardSheet: View {
                 Spacer()
                 Button("取消") { dismiss() }
                     .buttonStyle(.bordered)
-                Button(probe?.inspection?.canBurn == false ? "导入工程 · 暂不可烧录" : "导入并进入一体式工作台") {
+                Button(probe?.inspection?.canBurn == false ? "导入（不可烧录）" : "导入工作台") {
                     guard let p = probe, let pl = plan else { return }
                     dismiss()
                     Task {
@@ -1765,6 +1773,7 @@ struct ImportWizardSheet: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier(probe?.inspection?.canBurn == false ? "导入工程 · 暂不可烧录" : "导入并进入一体式工作台")
                 .tint(BilineTheme.warmGoldDim)
                 .disabled(probe == nil || isProbing)
             }
@@ -1923,7 +1932,7 @@ struct GlossaryStudioView: View {
 
                 if showNewPackForm {
                     VStack(alignment: .leading, spacing: 7) {
-                        TextField("新词库名称（如：动漫术语 / AI 工具）", text: $newPackName)
+                        TextField("新词库名称", text: $newPackName)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 12))
                         TextField("用途备注（可选）", text: $newPackNotes)
@@ -2001,7 +2010,7 @@ struct GlossaryStudioView: View {
                                             .foregroundColor(BilineTheme.textMuted)
                                     }
                                     .buttonStyle(.plain)
-                                    .help("编辑词库名称与备注")
+                                    .help("修改名称和备注")
 
                                     if !pack.isBuiltIn {
                                         Button(role: .destructive) {
@@ -2038,9 +2047,9 @@ struct GlossaryStudioView: View {
                     VStack(spacing: 6) {
                         Button {
                             state.setActiveProjectGlossaryPack(selectedPack.id)
-                            state.showToast("当前工程已切换词库：\(selectedPack.name)")
+                            state.showToast("已选用「\(selectedPack.name)」")
                         } label: {
-                            Label("设为当前工程专用词库", systemImage: "checkmark.circle")
+                            Label("设为工程专用", systemImage: "checkmark.circle")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .frame(maxWidth: .infinity)
                         }
@@ -2061,21 +2070,21 @@ struct GlossaryStudioView: View {
                         Text(selectedPack.name)
                             .font(.system(size: 16, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text(selectedPack.notes.isEmpty ? "翻译和语音转写时可在面板中自由指定此词库（共 \(state.glossary.filter { $0.packId == selectedPack.id }.count) 条）" : "\(selectedPack.notes) · 共 \(state.glossary.filter { $0.packId == selectedPack.id }.count) 条")
+                        Text(selectedPack.notes.isEmpty ? "供转写和翻译参考 · 共 \(state.glossary.filter { $0.packId == selectedPack.id }.count) 条" : "\(selectedPack.notes) · 共 \(state.glossary.filter { $0.packId == selectedPack.id }.count) 条")
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
                     Spacer()
 
                     Menu {
-                        Button("导入本地术语文件 (CSV / TSV / TXT / JSON)…") {
+                        Button("本地文件…") {
                             pickAndImportGlossaryFile()
                         }
-                        Button("从 Subtitle Edit 导入词库…") {
+                        Button("从 Subtitle Edit 导入…") {
                             importSubtitleEditGlossaryFlow()
                         }
                         Divider()
-                        Button("补充内置开源基础词库（AI / 影视 / 达芬奇）") {
+                        Button("补充内置词库") {
                             _ = state.restorePublicStarterGlossaries()
                         }
                     } label: {
@@ -2093,7 +2102,7 @@ struct GlossaryStudioView: View {
                     }
                     .menuStyle(.borderlessButton)
                     .fixedSize()
-                    .help("支持导入 CSV / TSV / TXT / JSON、直接导入 Subtitle Edit 词库，或一键补充内置开源基础词库")
+                    .help("支持 CSV / TSV / TXT / JSON、Subtitle Edit 和内置词库")
 
                     Button {
                         bulkPasteText = ""
@@ -2106,17 +2115,18 @@ struct GlossaryStudioView: View {
                     .controlSize(.small)
 
                     Menu {
-                        Button("导出当前词库为 CSV（Excel / 飞书 / Notion 通用）") {
+                        Button("当前词库 · CSV") {
                             pickAndExportGlossary(format: "csv")
                         }
-                        Button("导出当前词库为 JSON（完整保留策略与备注）") {
+                        Button("当前词库 · JSON") {
                             pickAndExportGlossary(format: "json")
                         }
+                        .help("保留术语、策略和备注")
                         Divider()
-                        Button("导出公开脱敏基础词库 · CSV（适合上传 GitHub）") {
+                        Button("脱敏基础词库 · CSV") {
                             pickAndExportPublicStarterGlossary(format: "csv")
                         }
-                        Button("导出公开脱敏基础词库 · JSON（适合上传 GitHub）") {
+                        Button("脱敏基础词库 · JSON") {
                             pickAndExportPublicStarterGlossary(format: "json")
                         }
                     } label: {
@@ -2142,14 +2152,15 @@ struct GlossaryStudioView: View {
                         HStack(spacing: 10) {
                             Image(systemName: "text.badge.checkmark")
                                 .foregroundColor(BilineTheme.purple)
-                            Text("当前工程有 \(state.qcSummary.glossaryAffectedCount) 句命中了最新修改的术语，可直接局部重译这几句。")
+                            Text("有 \(state.qcSummary.glossaryAffectedCount) 句用到了刚修改的术语。")
                                 .font(.system(size: 12))
                                 .foregroundColor(BilineTheme.paperWhite)
                             Spacer()
-                            Button("仅重译受影响 \(state.qcSummary.glossaryAffectedCount) 句") {
+                            Button("仅重译 \(state.qcSummary.glossaryAffectedCount) 句") {
                                 state.retranslateGlossaryAffectedCues()
                             }
                             .buttonStyle(.borderedProminent)
+                            .help("仅重译受影响的字幕，云端请求可能计费")
                             .tint(BilineTheme.purple)
                             .controlSize(.small)
                         }
@@ -2161,9 +2172,9 @@ struct GlossaryStudioView: View {
                     // Add Single Entry Card
                     VStack(spacing: 8) {
                         HStack(spacing: 8) {
-                            TextField("原文术语（如 Kling 4.5 / Itokiri）", text: $newSourceTerm)
+                            TextField("原文术语", text: $newSourceTerm)
                                 .textFieldStyle(.roundedBorder)
-                            TextField("中文译法（留空默认保留原词）", text: $newTargetTerm)
+                            TextField("译法（留空保留原词）", text: $newTargetTerm)
                                 .textFieldStyle(.roundedBorder)
                             TextField("备注（可选）", text: $newNotes)
                                 .textFieldStyle(.roundedBorder)
@@ -2182,7 +2193,7 @@ struct GlossaryStudioView: View {
 
                             Spacer()
 
-                            Button("添加到「\(selectedPack.name)」") {
+                            Button("添加术语") {
                                 let src = newSourceTerm.trimmingCharacters(in: .whitespacesAndNewlines)
                                 let tgt = newTargetTerm.trimmingCharacters(in: .whitespacesAndNewlines)
                                 guard !src.isEmpty else { return }
@@ -2203,6 +2214,7 @@ struct GlossaryStudioView: View {
                                 newNotes = ""
                             }
                             .buttonStyle(.borderedProminent)
+                            .accessibilityLabel("添加到「\(selectedPack.name)」")
                             .tint(BilineTheme.warmGoldDim)
                             .controlSize(.small)
                             .disabled(newSourceTerm.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -2218,7 +2230,7 @@ struct GlossaryStudioView: View {
                         Image(systemName: "magnifyingglass")
                             .font(.system(size: 11))
                             .foregroundColor(BilineTheme.textMuted)
-                        TextField("在「\(selectedPack.name)」中搜索术语…", text: $searchQuery)
+                        TextField("搜索「\(selectedPack.name)」…", text: $searchQuery)
                             .textFieldStyle(.plain)
                             .font(.system(size: 12))
                             .foregroundColor(BilineTheme.paperWhite)
@@ -2241,10 +2253,10 @@ struct GlossaryStudioView: View {
                             Image(systemName: "tray")
                                 .font(.system(size: 24))
                                 .foregroundColor(BilineTheme.textMuted)
-                            Text("当前词库暂无匹配术语")
+                            Text("未找到匹配术语")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            Text("可在上方手动添加，或点击右上「导入文件…」（支持 CSV / TSV / TXT / JSON）与「批量粘贴」。")
+                            Text("可手动添加、导入词库或批量粘贴。")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(BilineTheme.textMuted)
                         }
@@ -2301,10 +2313,10 @@ struct GlossaryStudioView: View {
         }
         .sheet(isPresented: $showBulkPasteSheet) {
             VStack(alignment: .leading, spacing: 12) {
-                Text("批量粘贴导入到「\(selectedPack.name)」")
+                Text("粘贴到「\(selectedPack.name)」")
                     .font(.system(size: 15.5, weight: .bold))
                     .foregroundColor(BilineTheme.paperWhite)
-                Text("每行一条，支持 `原文, 译文` / `原文 => 译文` / `原文=译文` / `Tab 分隔`；只写一列则自动设为「保留原词」。")
+                Text("每行一条，用逗号、=、=> 或 Tab 分隔，单列保留原词。")
                     .font(.system(size: 11.5))
                     .foregroundColor(BilineTheme.textSecondary)
 
@@ -2318,10 +2330,10 @@ struct GlossaryStudioView: View {
                 HStack {
                     Button("填入示例") {
                         bulkPasteText = """
-                        Kling 4.5, 可灵 4.5, force, AI 视频生成模型
-                        Higgsfield, Higgsfield, keep, 平台专名
-                        Itokiri => Itokiri
-                        DaVinci Resolve = 达芬奇
+                        close-up, 特写, force, 景别
+                        HDR, HDR, keep, 格式
+                        voice-over => 旁白
+                        wide shot = 全景
                         """
                     }
                     .buttonStyle(.bordered)
@@ -2329,7 +2341,7 @@ struct GlossaryStudioView: View {
                     Spacer()
                     Button("取消") { showBulkPasteSheet = false }
                         .buttonStyle(.bordered)
-                    Button("解析并导入") {
+                    Button("导入词库") {
                         let count = state.importGlossaryText(bulkPasteText, filename: "批量粘贴", intoPackId: selectedPack.id)
                         if count > 0 { showBulkPasteSheet = false }
                     }
@@ -2545,10 +2557,10 @@ struct TranslateAndPolishSheet: View {
     private var primaryActionTitle: String {
         let n = resolvedTargetIndices().count
         switch mode {
-        case .translateAndPolish: return "开始边译边审（\(n) 句）"
-        case .pendingDeltaReview: return "开始局部补译复审（\(n) 句）"
-        case .fastTranslate: return forceBypassCache ? "开始强制直译（\(n) 句）" : "开始快速直译（\(n) 句）"
-        case .polishExisting: return "开始智能审校（\(n) 句）"
+        case .translateAndPolish: return "边译边审 \(n) 句"
+        case .pendingDeltaReview: return "补译复审 \(n) 句"
+        case .fastTranslate: return forceBypassCache ? "重新直译 \(n) 句" : "快速直译 \(n) 句"
+        case .polishExisting: return "智能审校 \(n) 句"
         }
     }
 
@@ -2630,7 +2642,7 @@ struct TranslateAndPolishSheet: View {
                     Text("翻译与智能审校")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("自由选择处理板块与模型 · 时间轴入出点 100% 锁定 · 支持单句一键还原")
+                    Text("审校时保留时间轴，可逐句还原译文。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -2792,11 +2804,11 @@ struct TranslateAndPolishSheet: View {
                         .frame(width: 148)
 
                         if targetLanguageChoice == .custom {
-                            TextField("输入任意语言（如：粤语、荷兰语、Hindi）", text: $customTargetLanguageDraft)
+                            TextField("输入目标语言", text: $customTargetLanguageDraft)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 12))
                         } else {
-                            Text("译文写入译文轨 · 原文保留在原文轨（样式中可自由切换上下顺序）")
+                            Text("原文和译文分轨，可在样式中调整顺序。")
                                 .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.textSecondary)
                                 .lineLimit(1)
@@ -2865,7 +2877,7 @@ struct TranslateAndPolishSheet: View {
                         .buttonStyle(.plain)
                         .focusEffectDisabled()
                         .disabled(state.isDiscoveringModels || !hasKey)
-                        .help("从官方 API 实时刷新当前 Key 可用的最新模型列表（$0.00 只读）")
+                        .help("免费刷新此账号可用的模型")
                     }
 
                     HStack(spacing: 8) {
@@ -2875,7 +2887,7 @@ struct TranslateAndPolishSheet: View {
                                 Image(systemName: "key.fill")
                                     .font(.system(size: 10))
                                     .foregroundColor(BilineTheme.red)
-                                Text("未保存 \(selectedProvider.displayName) API Key")
+                                Text("未保存 \(selectedProvider.displayName) 密钥")
                                     .font(.system(size: 11))
                                     .foregroundColor(BilineTheme.red)
                                 Button("去设置") {
@@ -2926,7 +2938,7 @@ struct TranslateAndPolishSheet: View {
                         let modInTarget = targetIndices.count - untransInTarget
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
-                            Text("精准局部计费：新增未译 \(untransInTarget) 句 + 已改待审 \(modInTarget) 句 · 原已审 \(state.polishedCueCount) 句与人工确认 \(state.humanConfirmedCueCount) 句免审 $0（前后邻句仅只读参考）")
+                            Text("补译 \(untransInTarget) 句 · 复审 \(modInTarget) 句 · 已审 \(state.polishedCueCount) 句和已确认 \(state.humanConfirmedCueCount) 句不重审（$0）")
                                 .font(.system(size: 10.5, weight: .medium))
                                 .foregroundColor(BilineTheme.teal)
                             Spacer()
@@ -2934,7 +2946,7 @@ struct TranslateAndPolishSheet: View {
                     } else if scope != .customRange && !(scope == .smartPrimary && mode == .polishExisting && state.translatedCueCount == 0) && !(scope == .selectedCues && state.selectedCueIds.isEmpty) {
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
-                            Text("决定只翻还没译的句、左侧多选的几句、指定时间段，或整片重翻")
+                            Text("可按选中字幕、序号或时间指定范围。")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(BilineTheme.textMuted)
                             Spacer()
@@ -2945,7 +2957,7 @@ struct TranslateAndPolishSheet: View {
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
                             Picker("", selection: $rangeByTime) {
-                                Text("句号 #").tag(false)
+                                Text("序号").tag(false)
                                 Text("时间").tag(true)
                             }
                             .pickerStyle(.segmented)
@@ -2994,7 +3006,7 @@ struct TranslateAndPolishSheet: View {
                     } else if scope == .smartPrimary && mode == .polishExisting && state.translatedCueCount == 0 {
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
-                            Text("当前还没有已译句，推荐使用「边译边审」一步翻译并顺排。")
+                            Text("还没有译文，可先用「边译边审」。")
                                 .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.warmGold)
                             Button("切到边译边审") {
@@ -3009,7 +3021,7 @@ struct TranslateAndPolishSheet: View {
                     } else if scope == .selectedCues && state.selectedCueIds.isEmpty {
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
-                            Text("当前尚未多选字幕：可先在左侧点「多选」勾选片段，或切到「\(UnifiedScope.smartPrimary.label(for: mode)) / 指定片段」。")
+                            Text("先在左侧多选字幕，或切到「指定片段」。")
                                 .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.textSecondary)
                             Spacer()
@@ -3036,14 +3048,14 @@ struct TranslateAndPolishSheet: View {
                                 selectedGlossaryPackId = GlossaryPack.allPacksId
                             } label: {
                                 HStack {
-                                    Text("全部词库（默认 · 共 \(state.glossary.count) 条）")
+                                    Text("全部词库 · \(state.glossary.count) 条")
                                     if selectedGlossaryPackId == GlossaryPack.allPacksId {
                                         Image(systemName: "checkmark")
                                     }
                                 }
                             }
                             Divider()
-                            Section("可同时勾选多个词库联合参考") {
+                            Section("可多选词库") {
                                 ForEach(state.glossaryPacks) { pack in
                                     let cnt = state.glossary.filter { $0.packId == pack.id }.count
                                     Button {
@@ -3105,7 +3117,7 @@ struct TranslateAndPolishSheet: View {
                             .foregroundColor(BilineTheme.textSecondary)
                             .frame(width: 58, alignment: .leading)
 
-                        TextField("选填：一句话说明片子主题（如：AI 工具评测、动漫幕后），帮 AI 拿准专名和口吻", text: $videoSummaryDraft)
+                        TextField("选填视频主题，帮助判断用词和语气", text: $videoSummaryDraft)
                             .textFieldStyle(.plain)
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.paperWhite)
@@ -3125,10 +3137,10 @@ struct TranslateAndPolishSheet: View {
                 VStack(spacing: 8) {
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 1.5) {
-                            Text("严格单行护航（中文一行、英文一行）")
+                            Text("原文和译文各占一行")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            Text("翻译前自动拆分超过 \(maxSrc) 字符的长英文槽，并严控中文在 \(maxZh) 字单行内不折行")
+                            Text(mode == .pendingDeltaReview ? "复审保留现有分句。" : "原文超 \(maxSrc) 字符先拆句，中文每行最多 \(maxZh) 字。")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(BilineTheme.textSecondary)
                         }
@@ -3143,10 +3155,10 @@ struct TranslateAndPolishSheet: View {
                     if usesEditorialPipeline {
                         HStack(alignment: .center, spacing: 10) {
                             VStack(alignment: .leading, spacing: 1.5) {
-                                Text("顺手修正明显听写错词")
+                                Text("修正听写错误")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(BilineTheme.paperWhite)
-                                Text("如 chachapiti → ChatGPT、Klingon → Kling，绝不改正常台词")
+                                Text("结合词库和上下文修正原文。")
                                     .font(.system(size: 10.5))
                                     .foregroundColor(BilineTheme.textSecondary)
                             }
@@ -3161,10 +3173,10 @@ struct TranslateAndPolishSheet: View {
 
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 1.5) {
-                            Text("忽略旧缓存，重新问 AI")
+                            Text("忽略缓存")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundColor(forceBypassCache ? BilineTheme.warmGold : BilineTheme.textSecondary)
-                            Text("默认关：翻过的片段再点免费秒填（$0）；打开后会忽略旧结果重新调用 API 计费")
+                            Text("缓存免费，开启后重新请求并计费。")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(BilineTheme.textMuted)
                         }
@@ -3190,7 +3202,7 @@ struct TranslateAndPolishSheet: View {
                 VStack(alignment: .leading, spacing: 2.5) {
                     if let est = estimate {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Text(est.estimatedCostUSD > 0 ? String(format: "预估 ~$%.4f", est.estimatedCostUSD) : "$0.00（缓存复用）")
+                            Text(est.estimatedCostUSD > 0 ? String(format: "预计 $%.4f", est.estimatedCostUSD) : "$0.00（缓存复用）")
                                 .font(.system(size: 14.5, weight: .semibold, design: .monospaced))
                                 .foregroundColor(est.estimatedCostUSD > 0 ? BilineTheme.warmGold : BilineTheme.green)
                             Text("· \(est.totalCues) 句 / \(est.totalChunks) 段")
@@ -3203,13 +3215,13 @@ struct TranslateAndPolishSheet: View {
                             }
                         }
                     } else {
-                        Text("当前范围内暂无待处理字幕")
+                        Text("所选范围没有待处理字幕")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(BilineTheme.textMuted)
                     }
                     Text(usesEditorialPipeline
-                         ? "时间轴 100% 锁定 · 中文 ≤\(maxZh) 字单行 · 保留原译可撤回"
-                         : "按块保存进度 · 续作时复用匹配缓存")
+                         ? "保留原译文，可撤回审校。"
+                         : "逐段保存，继续时可复用缓存。")
                         .font(.system(size: 10.5))
                         .foregroundColor(BilineTheme.textMuted)
                         .lineLimit(1)
@@ -3246,7 +3258,7 @@ struct TranslateAndPolishSheet: View {
                             targetLanguageChoice = TranslationTargetLanguage.from(code: p.targetLanguage)
                             if targetLanguageChoice == .custom { customTargetLanguageDraft = p.targetLanguage }
                             selectedGlossaryPackId = p.selectedGlossaryPackId
-                            state.showToast("工程输入已更新，请核对新报价。")
+                            state.showToast("工程已变动，请核对新报价。")
                             return
                         }
                         p.videoSummary = videoSummaryDraft
@@ -3663,7 +3675,7 @@ struct ExportBurnSheet: View {
                     Text("导出成片与字幕")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "硬字幕成片统一输出为达芬奇全兼容的 SDR Rec.709 规格；如原片为 HDR，下方会自动弹出色调确认。")
+                    BilineInfoTip(text: "成片为 SDR Rec.709，HDR 原片需确认色彩变化。")
                 }
                 Spacer()
                 Button { dismiss() } label: {
@@ -3690,7 +3702,7 @@ struct ExportBurnSheet: View {
                 .pickerStyle(.segmented)
                 .controlSize(.regular)
             } else {
-                Text("正在导出本窗草稿。另存为新工程后可继续烧录。")
+                Text("可导出本窗字幕，烧录前请另存为新工程。")
                     .font(.callout).foregroundStyle(.secondary)
             }
 
@@ -3753,7 +3765,7 @@ struct ExportBurnSheet: View {
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
-                                .help("在访达中打开当前输出目录")
+                                .help("在访达中查看导出目录")
                             }
                         }
                         .padding(.horizontal, 13)
@@ -3768,7 +3780,7 @@ struct ExportBurnSheet: View {
                                 .foregroundColor(BilineTheme.paperWhite)
                                 .frame(width: 58, alignment: .leading)
 
-                            TextField("输入导出文件基础名…", text: $baseFileName)
+                            TextField("输入文件名…", text: $baseFileName)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
@@ -3785,7 +3797,7 @@ struct ExportBurnSheet: View {
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
-                            .help("一键套用 HF【美西日期】命名主干，SRT 与 MP4 同主干并自动防覆盖原片")
+                            .help("加 HF 和美西日期前缀，重名不覆盖原片")
                         }
                         .padding(.horizontal, 13)
                         .padding(.vertical, 8.5)
@@ -3850,7 +3862,7 @@ struct ExportBurnSheet: View {
                                     Image(systemName: "exclamationmark.triangle.fill")
                                         .font(.system(size: 11.5))
                                         .foregroundColor(BilineTheme.red)
-                                    Text("当前工程尚未绑定本地视频源，请先导入视频，或切到「仅导出字幕 ($0)」。")
+                                    Text("请先导入视频，或选「仅导出字幕 ($0)」。")
                                         .font(.system(size: 11.5))
                                         .foregroundColor(BilineTheme.red)
                                 }
@@ -3958,22 +3970,22 @@ struct ExportBurnSheet: View {
                             HStack(spacing: 16) {
                                 if includesVideo {
                                     HStack(spacing: 4) {
-                                        Toggle("烧完移原片进废纸篓（沿用原名）", isOn: $trashOriginalAfterBurn)
+                                        Toggle("原片入回收站", isOn: $trashOriginalAfterBurn)
                                             .toggleStyle(.checkbox)
                                             .font(.system(size: 12.5, weight: trashOriginalAfterBurn ? .semibold : .regular))
                                             .foregroundColor(trashOriginalAfterBurn ? BilineTheme.red : BilineTheme.paperWhite)
-                                        BilineInfoTip(text: "确认新成片完整无误后，才会将原视频安全移入废纸篓，并把成片改为原文件名。")
+                                        BilineInfoTip(text: "校验后再移原片，可从回收站还原。")
                                     }
                                 }
                                 if includesVideo && deliveryPreset != .resolveProResMOV {
-                                    Toggle("达芬奇音频兼容 (48kHz AAC)", isOn: $normalizeAudioForNLE)
+                                    Toggle("达芬奇音频 (48 kHz AAC)", isOn: $normalizeAudioForNLE)
                                         .toggleStyle(.checkbox)
                                         .font(.system(size: 12))
                                 }
-                                Toggle("导出时弹窗选路径", isOn: askLocationBinding)
+                                Toggle("每次选路径", isOn: askLocationBinding)
                                     .toggleStyle(.checkbox)
                                     .font(.system(size: 12))
-                                Toggle("完成后在访达显示", isOn: $revealInFinder)
+                                Toggle("在访达显示", isOn: $revealInFinder)
                                     .toggleStyle(.checkbox)
                                     .font(.system(size: 12))
                                 Spacer()
@@ -3981,7 +3993,7 @@ struct ExportBurnSheet: View {
                         }
                         .padding(.top, 8)
                     } label: {
-                        Text("更多专业选项（轨道语言、快捷后缀、码率与 48kHz 音频）")
+                        Text("更多选项 · 轨道、命名、码率与音频")
                             .font(.system(size: 12, weight: .medium))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
@@ -4006,11 +4018,11 @@ struct ExportBurnSheet: View {
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundColor(BilineTheme.textMuted)
                         if includesVideo && trashOriginalAfterBurn {
-                            Text("（烧录校验后原片移入废纸篓，成片沿用原名）")
+                            Text("校验后原片入回收站，成片尽量沿用原名")
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(BilineTheme.red)
                         } else if includesVideo && videoNameWasDisambiguated {
-                            Text("（与原片同名，自动追加后缀保护原片不覆盖）")
+                            Text("重名已加后缀，原片不会被覆盖")
                                 .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.warmGold)
                         }
@@ -4076,8 +4088,8 @@ struct ExportBurnSheet: View {
         .alert(item:$overflowAction) { action in
             Alert(title:Text("仍有 \(delivery?.remaining ?? 0) 句越过安全区"),
                   message:Text((widthInputs?.placement.offset ?? 0) != 0
-                        ? "当前水平偏移可能让字幕部分或全部移出画面。可回到样式检视器的“版面安全”，将 X 归零后再导出。"
-                        : "可能出现字幕裁切。可返回逐句预览，或保留当前排版继续。"),
+                        ? "字幕可能移出画面，可在「版面安全」将 X 归零。"
+                        : "字幕可能被裁切，可返回逐句预览。"),
                   primaryButton:.cancel(Text("返回检查")),
                   secondaryButton:.default(Text("仍然导出")) { exportReviewed(action) })
         }
@@ -4119,9 +4131,9 @@ struct ExportBurnSheet: View {
             return "开始硬件烧录"
         case .both:
             if let est = burnEstimate {
-                return "导出字幕并烧录 · \(est.formattedDurationRange)"
+                return "导出并烧录 · \(est.formattedDurationRange)"
             }
-            return "导出字幕并烧录"
+            return "导出并烧录"
         }
     }
 
@@ -4232,20 +4244,20 @@ struct ExportBurnSheet: View {
                     Image(systemName: "sparkles.tv.fill")
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundColor(BilineTheme.warmGold)
-                    Text("可选快捷交付：Higgsfield 双语成片预设")
+                    Text("Higgsfield 双语预设")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                     if appliedHiggsfieldPreset {
-                        PillBadge(text: "已启用（仅当前工程）", color: BilineTheme.green)
+                        PillBadge(text: "本工程已启用", color: BilineTheme.green)
                     }
                 }
-                Text("一键配齐：SRT 通用 + H.264 Rec.709 MP4（保持源片原生分辨率与帧率 · 48kHz 双声道 AAC · 暖黄简中在上 / 近白原文在下 · 保护原片不覆盖）")
+                Text("SRT + H.264 MP4 · 译文在上，原文在下，保留原片。")
                     .font(.system(size: 10.5))
                     .foregroundColor(BilineTheme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Button(appliedHiggsfieldPreset ? "重新套用预设" : "一键套用") {
+            Button(appliedHiggsfieldPreset ? "重新套用预设" : "套用预设") {
                 applyHiggsfieldMasterExportPreset()
             }
             .buttonStyle(.borderedProminent)
@@ -4326,12 +4338,12 @@ struct ExportBurnSheet: View {
                     Image(systemName: report.hasBlockingTimelineIssue ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
                         .font(.system(size: 13))
                         .foregroundColor(report.hasBlockingTimelineIssue ? BilineTheme.warmGold : BilineTheme.green)
-                    Text("导出前自动质检与全片多点原画大字遮挡巡检（共 \(navigableCues.count) 句可逐句翻检）")
+                    Text("遮挡抽查 · 可逐句预览 \(navigableCues.count) 句")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                     Spacer()
                     if report.overlapCount > 0 {
-                        Button("一键修重叠 (\(report.overlapCount))") {
+                        Button("修复重叠 \(report.overlapCount) 处") {
                             state.fixAllOverlaps()
                         }
                         .buttonStyle(.borderedProminent)
@@ -4339,7 +4351,7 @@ struct ExportBurnSheet: View {
                         .controlSize(.mini)
                     }
                     if report.untranslatedCount > 0 || report.pendingReviewCount > 0 {
-                        Button("去局部复审 (\(report.untranslatedCount + report.pendingReviewCount))") {
+                        Button("局部复审 \(report.untranslatedCount + report.pendingReviewCount) 句") {
                             dismiss()
                             state.openPendingDeltaPolishSheet()
                         }
@@ -4358,7 +4370,7 @@ struct ExportBurnSheet: View {
                         text: report.isContinuousNumberingReady && report.overlapCount == 0
                             ? "编号连续 · 0 重叠"
                             : (report.emptyCueCount > 0
-                                ? "已略过 \(report.emptyCueCount) 条未输出字幕"
+                                ? "本次未输出 \(report.emptyCueCount) 句"
                                 : "重叠 \(report.overlapCount) 处"),
                         color: (report.overlapCount == 0 && report.emptyCueCount == 0) ? BilineTheme.green : BilineTheme.warmGold
                     )
@@ -4367,7 +4379,7 @@ struct ExportBurnSheet: View {
                         color: BilineTheme.warmGold
                     )
                     PillBadge(
-                        text: report.preservesOriginalSourceFile ? "保留原片不覆盖" : "烧完移原片入回收站",
+                        text: report.preservesOriginalSourceFile ? "保留原片不覆盖" : "烧录后原片移入回收站",
                         color: report.preservesOriginalSourceFile ? BilineTheme.green : BilineTheme.red
                     )
                     Spacer(minLength: 0)
@@ -4388,7 +4400,7 @@ struct ExportBurnSheet: View {
                                 if !occlusionPreviewUsedSource {
                                     VStack {
                                         HStack {
-                                            Text("无源帧 · 遮挡未验")
+                                            Text("无原画，暂无法检查遮挡")
                                                 .font(.system(size: 9.5, weight: .semibold))
                                                 .foregroundColor(BilineTheme.warmGold)
                                                 .padding(.horizontal, 6)
@@ -4404,7 +4416,7 @@ struct ExportBurnSheet: View {
                             } else if isRenderingOcclusionPreview {
                                 ProgressView().controlSize(.small)
                             } else {
-                                Text("抽帧预览就绪中…")
+                                Text("正在准备预览…")
                                     .font(.system(size: 10.5))
                                     .foregroundColor(BilineTheme.textMuted)
                             }
@@ -4454,14 +4466,14 @@ struct ExportBurnSheet: View {
 
                             if let sample = activeSample {
                                 HStack(spacing: 6) {
-                                    Text("#\(sample.cue.index)  \(PacificTime.formatTimecode(ms: sample.cue.startMs)) → \(PacificTime.formatTimecode(ms: sample.cue.endMs))\(sample.isTailEndScreenWindow ? " · 片尾画面文字核对区" : "")")
+                                    Text("#\(sample.cue.index)  \(PacificTime.formatTimecode(ms: sample.cue.startMs)) → \(PacificTime.formatTimecode(ms: sample.cue.endMs))\(sample.isTailEndScreenWindow ? " · 片尾文字" : "")")
                                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                                         .foregroundColor(sample.isTailEndScreenWindow ? BilineTheme.warmGold : BilineTheme.paperWhite)
                                     if occlusionGraphicRisk {
-                                        PillBadge(text: "检测到原画大字重叠风险", color: BilineTheme.red)
+                                        PillBadge(text: "可能遮挡画面文字", color: BilineTheme.red)
                                     } else if sample.cue.verticalOffsetAt1080p != nil {
                                         let effPx = Int((project.customStyle.bottomMarginAt1080p + (sample.cue.verticalOffsetAt1080p ?? 0)).rounded())
-                                        PillBadge(text: "本句独立底距 \(effPx)px · 已避让", color: BilineTheme.green)
+                                        PillBadge(text: "本句底距 \(effPx) px", color: BilineTheme.green)
                                     }
                                 }
                                 let lines = SubtitleCodec.resolveVisibleTracks(
@@ -4474,12 +4486,12 @@ struct ExportBurnSheet: View {
 
                                 // Per-cue targeted avoidance (moves ONLY this cue or syncs sibling end-card cues without shifting 400+ cues!)
                                 HStack(spacing: 5) {
-                                    Text("单句精准避让")
+                                    Text("本句底距")
                                         .font(.system(size: 10.5))
                                         .foregroundColor(BilineTheme.textMuted)
                                     if let sug = occlusionSuggestedOffset1080 {
                                         let sugMargin = Int((project.customStyle.bottomMarginAt1080p + sug).rounded())
-                                        Button("智能净空位 (\(sugMargin)px)") {
+                                        Button("自动避让 \(sugMargin) px") {
                                             var updated = sample.cue
                                             updated.verticalOffsetAt1080p = sug
                                             state.updateCue(updated)
@@ -4488,7 +4500,7 @@ struct ExportBurnSheet: View {
                                         .tint(BilineTheme.warmGoldDim)
                                         .controlSize(.mini)
                                     }
-                                    ForEach([(18.0, "本句贴底 18px"), (316.0, "本句越顶 316px")], id: \.0) { targetMargin, label in
+                                    ForEach([(18.0, "本句贴底 18px"), (316.0, "本句底距 316px")], id: \.0) { targetMargin, label in
                                         let desiredOffset = targetMargin - project.customStyle.bottomMarginAt1080p
                                         let isCurrent = sample.cue.verticalOffsetAt1080p.map { abs($0 - desiredOffset) < 2.0 } ?? false
                                         Button(label) {
@@ -4510,7 +4522,7 @@ struct ExportBurnSheet: View {
                                             preset: selection.renderingPreset
                                         )
                                         if !unsyncedTailSiblings.isEmpty {
-                                            Button("同步片尾相邻 \(unsyncedTailSiblings.count) 句") {
+                                            Button("同步片尾 \(unsyncedTailSiblings.count) 句") {
                                                 for var sib in unsyncedTailSiblings {
                                                     sib.verticalOffsetAt1080p = curOff
                                                     state.updateCue(sib)
@@ -4536,7 +4548,7 @@ struct ExportBurnSheet: View {
                             }
 
                             HStack(spacing: 6) {
-                                Text("全片底距（本工程）")
+                                Text("本工程底距")
                                     .font(.system(size: 10.5))
                                     .foregroundColor(BilineTheme.textMuted)
                                 ForEach([18.0, 48.0, 108.0, 316.0], id: \.self) { marginPx in
@@ -4690,7 +4702,7 @@ struct ExportBurnSheet: View {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         panel.directoryURL = outputDir
-        panel.prompt = "设为默认输出目录"
+        panel.prompt = "设为默认目录"
         if panel.runModal() == .OK, let dir = panel.url {
             outputDir = dir
             state.saveDefaultExportDirectory(mode: "custom", customPath: dir.path)
@@ -4711,7 +4723,7 @@ struct ExportBurnSheet: View {
             panel.canCreateDirectories = true
             panel.directoryURL = outputDir
             panel.message = currentExportSelection.savePanelSummary
-            panel.prompt = "导出字幕到此文件夹"
+            panel.prompt = "导出字幕"
             if panel.runModal() == .OK, let dir = panel.url {
                 outputDir = dir
                 let safeBase = HiggsfieldExportPreset.safeSubtitleBaseName(
@@ -4748,7 +4760,7 @@ struct ExportBurnSheet: View {
         panel.canCreateDirectories = true
         panel.isExtensionHidden = false
         panel.message = currentExportSelection.savePanelSummary
-        panel.prompt = activeTab == .both ? "导出字幕并烧录" : "开始烧录保存"
+        panel.prompt = activeTab == .both ? "导出并烧录" : "保存并烧录"
         if panel.runModal() == .OK, let outURL = panel.url {
             var stagedCompanions: [AppState.PreparedSubtitleFile] = []
             let confirmedVideoDest: ExportDestination
@@ -4821,10 +4833,10 @@ struct QueueView: View {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("后台任务队列与断点续作")
+                        Text("任务与进度")
                             .font(.system(size: 18, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("相同输入可复用已保存的结果。断网时未收到回执的请求仍可能计费，强制重跑会跳过缓存。")
+                        Text("回执缺失也可能已扣费，强制重跑不复用缓存。")
                             .font(.system(size: 12))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
@@ -4853,7 +4865,7 @@ struct QueueView: View {
                         Text("当前没有排队或历史任务")
                             .font(.system(size: 13.5, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("在工作台发起语音转写、双语翻译或硬件烧录后，任务进度与续作入口会实时显示在这里。")
+                        Text("可在这里查看进度或继续任务。")
                             .font(.system(size: 12))
                             .foregroundColor(BilineTheme.textMuted)
                     }
@@ -4895,12 +4907,12 @@ struct QueueView: View {
                                     .foregroundColor(BilineTheme.textSecondary)
                                 Spacer()
                                 if job.totalChunks > 0 {
-                                    Text("块进度 \(job.completedChunks)/\(job.totalChunks)")
+                                    Text("已处理 \(job.completedChunks)/\(job.totalChunks) 段")
                                         .font(.system(size: 11, design: .monospaced))
                                         .foregroundColor(BilineTheme.teal)
                                 }
                                 if job.status == .pausedResumable {
-                                    Button("打开工程核对进度") {
+                                    Button("打开工程") {
                                         if let p = state.projects.first(where: { $0.id == job.projectId }) {
                                             guard state.openProject(p) else { return }
                                             state.selectedSection = .studio
@@ -4956,10 +4968,10 @@ struct LedgerView: View {
             VStack(alignment: .leading, spacing: 16) {
                 HStack(alignment: .top) {
                     VStack(alignment: .leading, spacing: 4) {
-                        Text("费用账本、缓存复用统计与脱敏日志")
+                        Text("账单与日志")
                             .font(.system(size: 19, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("所有 API Key 在落盘和复制前强制脱敏；时间一律按美西太平洋时间（PST/PDT）记录。")
+                        Text("日志已隐藏密钥，时间按美西显示。")
                             .font(.system(size: 13.5))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
@@ -4986,7 +4998,7 @@ struct LedgerView: View {
                         Button {
                             NSPasteboard.general.clearContents()
                             NSPasteboard.general.setString(state.exportRedactedDiagnosticsLog(), forType: .string)
-                            state.showToast("已复制脱敏运行日志到剪贴板")
+                            state.showToast("已复制脱敏日志")
                         } label: {
                             Label("复制日志", systemImage: "doc.on.doc")
                         }
@@ -4997,10 +5009,10 @@ struct LedgerView: View {
 
                 // 4 KPI Cards
                 HStack(spacing: 12) {
-                    kpiCard(title: "本月云端实花", value: String(format: "$%.4f", state.monthSpendUSD), sub: String(format: "月度上限 $%.2f", state.settings.monthlyBudgetLimitUSD), accent: BilineTheme.warmGold)
-                    kpiCard(title: "缓存累计省下", value: String(format: "$%.4f", state.totalSavedByCacheUSD), sub: "译块 \(state.cacheStats.translationChunks) · 听块 \(state.cacheStats.asrChunks)", accent: BilineTheme.green)
-                    kpiCard(title: "本地离线转写", value: String(format: "%.1f 分钟", state.totalLocalAudioSeconds / 60.0), sub: "Apple Silicon $0.00", accent: BilineTheme.teal)
-                    kpiCard(title: "预算安全余量", value: String(format: "$%.2f", max(0, state.settings.monthlyBudgetLimitUSD - state.monthSpendUSD)), sub: "超限自动熔断防失控", accent: BilineTheme.paperWhite)
+                    kpiCard(title: "本月云端费用", value: String(format: "$%.4f", state.monthSpendUSD), sub: String(format: "月度上限 $%.2f", state.settings.monthlyBudgetLimitUSD), accent: BilineTheme.warmGold)
+                    kpiCard(title: "缓存累计节省", value: String(format: "$%.4f", state.totalSavedByCacheUSD), sub: "翻译 \(state.cacheStats.translationChunks) · 转写 \(state.cacheStats.asrChunks)", accent: BilineTheme.green)
+                    kpiCard(title: "本机转写", value: String(format: "%.1f 分钟", state.totalLocalAudioSeconds / 60.0), sub: "Apple Silicon $0.00", accent: BilineTheme.teal)
+                    kpiCard(title: "账面余量", value: String(format: "$%.2f", max(0, state.settings.monthlyBudgetLimitUSD - state.monthSpendUSD)), sub: "未扣除预留，超限暂停付费", accent: BilineTheme.paperWhite)
                 }
 
                 // Usage Records
@@ -5010,7 +5022,7 @@ struct LedgerView: View {
                         .foregroundColor(BilineTheme.paperWhite)
 
                     if state.usageRecords.isEmpty {
-                        Text("尚无真实 API 扣费记录。所有离线转写、样式精校、ASS/SRT/VTT 导出与原生硬字幕烧录均为 $0.00。")
+                        Text("暂无扣费记录，本机处理 $0.00。")
                             .font(.system(size: 13))
                             .foregroundColor(BilineTheme.textMuted)
                             .padding(14)
@@ -5089,13 +5101,13 @@ struct LedgerView: View {
             .padding(20)
         }
         .background(BilineTheme.canvasBg)
-        .alert("确认清空本地翻译与转写缓存？", isPresented: $confirmClearCaches) {
+        .alert("清空翻译与转写缓存？", isPresented: $confirmClearCaches) {
             Button("取消", role: .cancel) {}
             Button("确认清空", role: .destructive) {
                 state.clearAllCaches()
             }
         } message: {
-            Text("将清空 \(state.cacheStats.translationChunks) 个翻译块缓存与 \(state.cacheStats.asrChunks) 个语音转写块缓存。不影响当前工程已保存的字幕，但下次对相同片段重新翻译或转写时将重新调用 API。")
+            Text("清空翻译 \(state.cacheStats.translationChunks) 段、转写 \(state.cacheStats.asrChunks) 段缓存，不删原视频和已存字幕，云端重跑可能再次收费。")
         }
     }
 
@@ -5136,7 +5148,7 @@ struct CostGateSheet: View {
                     .font(.system(size: 20))
                     .foregroundColor(BilineTheme.warmGold)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("调用前核对费用与缓存")
+                    Text("核对费用与缓存")
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
                     Text(gate.title)
@@ -5147,13 +5159,13 @@ struct CostGateSheet: View {
             }
 
             VStack(spacing: 8) {
-                row("调用引擎与模型", "\(est.provider.displayName) · \(est.modelId)")
-                row("待译句数 / 缓存命中", "\(est.cuesToTranslate) 句待译 · \(est.cachedCues) 句复用本地缓存（$0）")
-                row("分块统计", "共 \(est.totalChunks) 块 · 其中 \(est.cachedChunks) 块直接命中缓存")
-                row("预估 Token 用量", "输入 ~\(est.estimatedInputTokens) / 输出 ~\(est.estimatedOutputTokens)")
+                row("服务与模型", "\(est.provider.displayName) · \(est.modelId)")
+                row("字幕", "\(est.cuesToTranslate) 句待处理 · \(est.cachedCues) 句免费复用")
+                row("分段", "共 \(est.totalChunks) 段 · 复用 \(est.cachedChunks) 段")
+                row("预计 Token", "输入 ~\(est.estimatedInputTokens) / 输出 ~\(est.estimatedOutputTokens)")
                 Divider().background(BilineTheme.border)
                 HStack {
-                    Text("本次预估花费")
+                    Text("预计费用")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
                     Spacer()
@@ -5163,7 +5175,7 @@ struct CostGateSheet: View {
                 }
                 if est.savedByCacheUSD > 0 {
                     HStack {
-                        Text("已通过块级缓存为你省下")
+                        Text("缓存节省")
                             .font(.system(size: 11.5))
                             .foregroundColor(BilineTheme.green)
                         Spacer()
@@ -5178,7 +5190,7 @@ struct CostGateSheet: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(BilineTheme.border, lineWidth: 1))
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
-            Text("续作会复用已保存且输入一致的结果。服务端已处理但本机未收到的请求，重试可能再次计费。")
+            Text("缓存免费，回执待核时重试可能重复扣费。")
                 .font(.system(size: 11))
                 .foregroundColor(BilineTheme.textMuted)
 
@@ -5186,7 +5198,7 @@ struct CostGateSheet: View {
                 Spacer()
                 Button("取消") { onDismiss() }
                     .buttonStyle(.bordered)
-                Button("确认并开始翻译") {
+                Button("确认并开始") {
                     let action = gate.onConfirm
                     onDismiss()
                     action()
@@ -5321,7 +5333,7 @@ struct TranscribeSheet: View {
                     Text("语音转写")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    BilineInfoTip(text: "OpenAI 自动按停顿切块并在本机对轴；识别到中文原片将自动切为「中文直出」并跳过翻译。")
+                    BilineInfoTip(text: "自动按停顿分段，中文原片可跳过翻译。")
                 }
                 Spacer()
                 Button {
@@ -5364,7 +5376,7 @@ struct TranscribeSheet: View {
                                         .font(.system(size: 12.5, weight: .semibold))
                                         .foregroundColor(BilineTheme.paperWhite)
                                     if eng.isCloudAPI && !hasKey {
-                                        Text("未填 Key")
+                                        Text("未填密钥")
                                             .font(.system(size: 10, weight: .medium))
                                             .foregroundColor(BilineTheme.red)
                                             .padding(.horizontal, 5)
@@ -5438,7 +5450,7 @@ struct TranscribeSheet: View {
                             .buttonStyle(.plain)
                             .focusEffectDisabled()
                             .disabled(state.isDiscoveringModels || missingKey != nil)
-                            .help("刷新官方最新转写模型列表（$0.00 只读）")
+                            .help("免费刷新转写模型")
                         }
                         if let note = asrModels.first(where: { $0.id == selectedModelId })?.tierNote, !note.isEmpty {
                             HStack(spacing: 8) {
@@ -5458,7 +5470,7 @@ struct TranscribeSheet: View {
 
                 // Glossary (Multi-Pack Checkable) & Language Row
                 HStack(spacing: 10) {
-                    Text("词库语言")
+                    Text("词库与语言")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundColor(BilineTheme.paperWhite)
                         .frame(width: 58, alignment: .leading)
@@ -5470,14 +5482,14 @@ struct TranscribeSheet: View {
                             selectedGlossaryPackId = GlossaryPack.allPacksId
                         } label: {
                             HStack {
-                                Text("全部词库（默认 · \(state.glossary.count) 条）")
+                                Text("全部词库 · \(state.glossary.count) 条")
                                 if selectedGlossaryPackId == GlossaryPack.allPacksId {
                                     Image(systemName: "checkmark")
                                 }
                             }
                         }
                         Divider()
-                        Section("可同时勾选多个词库联合参考") {
+                        Section("可多选词库") {
                             ForEach(state.glossaryPacks) { pack in
                                 let cnt = state.glossary.filter { $0.packId == pack.id }.count
                                 Button {
@@ -5595,7 +5607,7 @@ struct TranscribeSheet: View {
                     } else if let gap = introGapMs {
                         HStack(spacing: 8) {
                             Spacer().frame(width: 58)
-                            Text("当前片头 00:00→\(formatMMSS(gap)) 无字幕（常见于日语/混剪片头）")
+                            Text("片头 00:00 → \(formatMMSS(gap)) 暂无字幕")
                                 .font(.system(size: 11))
                                 .foregroundColor(BilineTheme.warmGold)
                             Spacer()
@@ -5618,10 +5630,10 @@ struct TranscribeSheet: View {
                     Divider().opacity(0.5).padding(.leading, 13)
                     HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 1.5) {
-                            Text("片头缺口先试听再确认（云端补听可能额外计费）")
+                            Text("片头先试听，云端补听可能另收费")
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(BilineTheme.paperWhite)
-                            Text("最长 45 秒。先在本机试听。每次发送及切换服务商都需再次确认。")
+                            Text("本机试听最多 45 秒，每次发送或更换服务商均需确认。")
                                 .font(.system(size: 10.5))
                                 .foregroundColor(BilineTheme.textSecondary)
                         }
@@ -5649,7 +5661,7 @@ struct TranscribeSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(state.downloadingWhisperModelId != nil
                              ? (state.whisperDownloadStatus ?? "正在下载本地 Whisper 模型…")
-                             : "尚未下载本地 Whisper 模型（需先下 1 个模型才可离线转写）")
+                             : "离线转写需先下载或指定 Whisper 模型。")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundColor(BilineTheme.paperWhite)
                         if state.downloadingWhisperModelId != nil {
@@ -5663,7 +5675,7 @@ struct TranscribeSheet: View {
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                     } else {
-                        Button("一键下载推荐模型 (\(recModel.sizeLabel))") {
+                        Button("下载推荐模型 (\(recModel.sizeLabel))") {
                             state.downloadWhisperModel(recModel)
                         }
                         .buttonStyle(.borderedProminent)
@@ -5680,7 +5692,7 @@ struct TranscribeSheet: View {
             if let missingKey {
                 HStack(spacing: 8) {
                     Image(systemName: "key.fill").foregroundColor(BilineTheme.red)
-                    Text("尚未保存 \(missingKey.displayName) API Key，请先在「设置」中存入钥匙串。")
+                    Text("请在「设置」把 \(missingKey.displayName) 密钥存入钥匙串。")
                         .font(.system(size: 11.5))
                         .foregroundColor(BilineTheme.red)
                     Spacer()
@@ -5710,25 +5722,25 @@ struct TranscribeSheet: View {
                         Text("·")
                             .foregroundColor(BilineTheme.textMuted)
                         Text(mayRescue
-                             ? String(format: "预估 $%.4f（补听另估 $%.4f）", estimate.estimatedCostUSD, rescueEstimate)
-                             : (selectedEngine.isCloudAPI ? String(format: "预估 ~$%.4f", estimate.estimatedCostUSD) : "$0.00（本机离线）"))
+                             ? String(format: "预计 $%.4f（补听另计约 $%.4f）", estimate.estimatedCostUSD, rescueEstimate)
+                             : (selectedEngine.isCloudAPI ? String(format: "预计 $%.4f", estimate.estimatedCostUSD) : "$0.00（本机离线）"))
                             .font(.system(size: 14, weight: .semibold, design: .monospaced))
                             .foregroundColor(selectedEngine.isCloudAPI || mayRescue ? BilineTheme.warmGold : BilineTheme.green)
                     }
-                    Text("\(estimate.modelId) · \(estimate.totalChunks) 块 · 词库 \(chosenGlossaryCount) 条" + (selectedEngine.isCloudAPI ? " · 最终扣费以服务商官方账单为准" : " · 单行智能断句"))
+                    Text("\(estimate.modelId) · \(estimate.totalChunks) 段 · 词库 \(chosenGlossaryCount) 条" + (selectedEngine.isCloudAPI ? " · 扣费以服务商账单为准" : " · 单行智能断句"))
                         .font(.system(size: 10.5))
                         .foregroundColor(BilineTheme.textSecondary)
                         .lineLimit(1)
                     Text(state.cues.isEmpty
-                         ? "按段复用本地去重缓存，避免重复计费"
-                         : (isRangeMode ? "仅替换该时间段字幕，保留其余 \(state.cues.count) 句原文与译文不动" : "整片转写将替换当前 \(state.cues.count) 句原文"))
+                         ? "匹配的缓存可免费复用"
+                         : (isRangeMode ? "仅替换段内字幕，保留锁定与已确认句" : "整片转写将替换现有 \(state.cues.count) 句原文和译文"))
                         .font(.system(size: 10.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
                 Spacer(minLength: 8)
                 Button("取消") { dismiss() }
                     .buttonStyle(.bordered)
-                Button(isRangeMode ? "开始补转区间" : (localRescue ? "本机转写 · 补听前询问" : (selectedEngine.isCloudAPI ? "开始转写" : "开始离线转写"))) {
+                Button(isRangeMode ? "开始补转区间" : (localRescue ? "本机转写" : (selectedEngine.isCloudAPI ? "开始转写" : "开始离线转写"))) {
                     let eng = selectedEngine
                     let lang = selectedLanguage
                     let range = parsedRange
@@ -5748,6 +5760,7 @@ struct TranscribeSheet: View {
                     )
                 }
                 .buttonStyle(.borderedProminent)
+                .help(mayRescue ? "云端补听另行确认，可能额外收费" : "按所选范围转写")
                 .tint(BilineTheme.warmGoldDim)
                 .disabled(missingKey != nil || state.activeProject?.videoPath == nil || (isRangeMode && parsedRange == nil))
             }

@@ -418,7 +418,7 @@ struct StylePreviewSurface: View {
             .pickerStyle(.segmented)
             .controlSize(.small)
             .frame(maxWidth: 224)
-            .help("100% 按输出像素显示，200% 放大两倍。拖动画面可平移，双击复位。")
+            .help("100% 显示原尺寸，拖动平移，双击复位")
             Button(action: togglePanel) {
                 Label(detached ? "收回" : "弹出",
                       systemImage: detached ? "arrow.down.right.and.arrow.up.left" : "macwindow.on.rectangle")
@@ -427,7 +427,7 @@ struct StylePreviewSurface: View {
             }
             .controlSize(.small)
             .focusEffectDisabled()
-            .help(detached ? "收回至中央监视器" : "在独立浮窗中查看，仍可拖动右侧滑杆")
+            .help(detached ? "收回到监视器" : "浮窗预览时仍可调字幕样式")
         }
         .padding(.horizontal, 10)
         .frame(height: 35)
@@ -442,7 +442,7 @@ struct StylePreviewSurface: View {
                     .foregroundStyle(BilineTheme.warmGold)
             }
             .buttonStyle(.plain)
-            .help("切换中英样字，不会改动字幕或时间轴")
+            .help("样字只供预览，不改字幕和时间轴")
             Text(subject.label)
             ViewThatFits(in: .horizontal) {
                 Text(sourceLabel(subject)).foregroundStyle(BilineTheme.textMuted)
@@ -466,7 +466,7 @@ struct StylePreviewSurface: View {
         .lineLimit(1)
         .padding(.horizontal, 10)
         .frame(height: 26)
-        .help("这里显示按成片分辨率换算、自动缩小后的排版字号。预览倍率不改变成片。")
+        .help("这是成片字号，预览倍率不影响导出")
     }
 
     private func sourceLabel(_ subject: StylePreviewSubject) -> String {

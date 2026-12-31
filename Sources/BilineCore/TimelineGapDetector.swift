@@ -9,6 +9,9 @@ public struct AcousticGapBin: Codable, Hashable, Sendable {
     public var rms: Float
     public var zcr: Float
     public var hfRatio: Float
+    /// Present only at the center of each local classifier window. Older profiles
+    /// without model results retain the signal-only fallback.
+    var speechConfidence: Float?
 
     public init(rms: Float, zcr: Float, hfRatio: Float) {
         self.rms = rms
@@ -23,8 +26,8 @@ public enum GapAcousticClassification: String, Codable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .suspectedDialogue: return "高疑似漏句"
-        case .ambientOrBGM: return "环境音 / BGM（默认跳过）"
+        case .suspectedDialogue: return "疑似漏句"
+        case .ambientOrBGM: return "其他声音"
         }
     }
 }
@@ -44,7 +47,7 @@ public struct SuspectedSpeechGap: Identifiable, Codable, Hashable, Sendable {
 
     public var gapDurationMs: Int { max(0, gapEndMs - gapStartMs) }
     public var suggestedDurationMs: Int { max(0, suggestedEndMs - suggestedStartMs) }
-    public var isRecommendedByDefault: Bool { classification == .suspectedDialogue }
+    public var isRecommendedByDefault: Bool { false }
 
     public init(
         gapStartMs: Int,
@@ -73,8 +76,7 @@ public struct SuspectedSpeechGap: Identifiable, Codable, Hashable, Sendable {
 
 public enum TimelineGapDetector {
 
-    /// Fast (<0.25s for 15-min 4K video) 100% deterministic Float32 native-rate PCM acoustic profiler
-    /// downmixing and anti-alias-decimating in pure Swift to 8 kHz virtual ticks (avoiding CoreAudio 16-bit TPDF random dither).
+    /// One decode, shared by the 8 kHz energy meter and on-device speech detector.
     public static func extractAcousticProfile(
         from mediaURL: URL,
         binMs: Int = 50,
@@ -109,9 +111,9 @@ public enum TimelineGapDetector {
         let targetRate: Double = 8_000.0
         let samplesPerBin = max(1, Int((targetRate * Double(safeBinMs) / 1000.0).rounded()))
 
-        // Primary 100% bit-exact single-threaded Float32 8 kHz stream via ffmpeg (avoids macOS AVAssetReader XPC
-        // intermittent 1-2 AAC packet drops on long MP4s while using <256 KB RAM and ~0.18s for 15-min 4K video).
+        // Primary single-threaded Float32 stream avoids AVAssetReader packet drops on long MP4s.
         if allowFFmpegPipe, mediaURL.isFileURL, let ffmpeg = ShellRunner.locateBinary("ffmpeg") {
+            let speech = GapSpeechAnalysis()
             var ffBins: [AcousticGapBin] = []
             ffBins.reserveCapacity(totalMs / safeBinMs + 8)
             var ffSumSq: Double = 0
@@ -137,6 +139,7 @@ public enum TimelineGapDetector {
             func ffPush(_ rawX: Float32) {
                 let finite = rawX.isFinite ? Double(rawX) : 0.0
                 let x = max(-1.0, min(1.0, finite))
+                speech?.append(Float(x))
                 ffSumSq += x * x
                 if ffHasPrev {
                     let d = x - ffPrev
@@ -179,10 +182,13 @@ public enum TimelineGapDetector {
                 while true {
                     if Task.isCancelled {
                         cancelled = true
+                        try? handle.close()
                         if proc.isRunning { proc.terminate() }
                         break
                     }
-                    let chunk = (try? handle.read(upToCount: 65_536)) ?? Data()
+                    // Drain Foundation’s autoreleased buffers here, rather than
+                    // retaining the entire PCM stream to the end of a long scan.
+                    let chunk = autoreleasepool { (try? handle.read(upToCount: 65_536)) ?? Data() }
                     if chunk.isEmpty { break }
                     if !carry.isEmpty {
                         var combined = carry
@@ -216,7 +222,8 @@ public enum TimelineGapDetector {
                 if cancelled { return ([], 0) }
                 ffFlush()
                 if proc.terminationStatus == 0, !ffBins.isEmpty {
-                    return (ffBins, totalMs)
+                    speech?.finish(into: &ffBins, binMs: safeBinMs)
+                    return Task.isCancelled ? ([], 0) : (ffBins, totalMs)
                 }
             }
         }
@@ -230,6 +237,7 @@ public enum TimelineGapDetector {
             let chCount = Int(fmt.channelCount)
             if sr.isFinite, sr >= 8_000, chCount >= 1, chCount <= 16,
                let pcmBuf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: 32_768) {
+                let speech = GapSpeechAnalysis()
                 var afBins: [AcousticGapBin] = []
                 afBins.reserveCapacity(totalMs / safeBinMs + 8)
                 var afSumSq: Double = 0
@@ -257,6 +265,7 @@ public enum TimelineGapDetector {
 
                 func afPush8k(_ rawX: Double) {
                     let x = max(-1.0, min(1.0, rawX.isFinite ? rawX : 0.0))
+                    speech?.append(Float(x))
                     afSumSq += x * x
                     if afHasPrev {
                         let d = x - afPrev
@@ -312,7 +321,8 @@ public enum TimelineGapDetector {
                 if !readFailed {
                     afFlushBin()
                     if !afBins.isEmpty {
-                        return (afBins, totalMs)
+                        speech?.finish(into: &afBins, binMs: safeBinMs)
+                        return Task.isCancelled ? ([], 0) : (afBins, totalMs)
                     }
                 }
             }
@@ -333,6 +343,7 @@ public enum TimelineGapDetector {
         reader.add(output)
         guard reader.startReading() else { return ([], totalMs) }
 
+        let speech = GapSpeechAnalysis()
         let fixedBinCount = max(1, (totalMs + safeBinMs - 1) / safeBinMs)
         var binSumSq = [Double](repeating: 0, count: fixedBinCount)
         var binDiffSq = [Double](repeating: 0, count: fixedBinCount)
@@ -348,6 +359,7 @@ public enum TimelineGapDetector {
         func pushPTSVirtual8kSample(_ rawX: Double, atMs timeMs: Double) {
             let bIdx = min(fixedBinCount - 1, max(0, Int(timeMs / Double(safeBinMs))))
             let x = max(-1.0, min(1.0, rawX))
+            speech?.append(Float(x))
             binSumSq[bIdx] += x * x
             if hasPrev {
                 let d = x - prevSample
@@ -401,6 +413,7 @@ public enum TimelineGapDetector {
 
             let ptsSec = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
             let baseMs = (ptsSec.isFinite && ptsSec >= 0) ? (ptsSec * 1000.0) : 0.0
+            speech?.align(toMs: baseMs)
             let frameCount = floatCount / streamChannels
             let invChannels = 1.0 / Double(streamChannels)
             for f in 0..<frameCount {
@@ -438,11 +451,12 @@ public enum TimelineGapDetector {
                 bins.append(AcousticGapBin(rms: 0, zcr: 0, hfRatio: 0))
             }
         }
-        return (bins, totalMs)
+        speech?.finish(into: &bins, binMs: safeBinMs)
+        return Task.isCancelled ? ([], 0) : (bins, totalMs)
     }
 
-    /// Scans all timeline intervals between existing cues (including opening & tail) and separates real missed speech
-    /// (including multilingual ad montages) from broadband foley (spray, dishwashing) and flat background music beds.
+    /// Keep lower-confidence sounds available for manual review. Neither
+    /// class implies that the user approved sending a segment for recognition.
     public static func detectGaps(
         cues: [SubtitleCue],
         profileBins: [AcousticGapBin],
@@ -451,15 +465,16 @@ public enum TimelineGapDetector {
         minGapMs: Int = 1_500
     ) -> [SuspectedSpeechGap] {
         let safeBinMs = max(20, binMs)
-        let effectiveTotalMs = max(totalDurationMs, profileBins.count * safeBinMs)
+        let effectiveTotalMs = totalDurationMs > 0 ? totalDurationMs : profileBins.count * safeBinMs
         guard effectiveTotalMs >= minGapMs, !profileBins.isEmpty else { return [] }
 
         let sortedCues = cues.sorted { $0.startMs < $1.startMs }
         var rawIntervals: [(Int, Int)] = []
         var prevEnd = 0
         for cue in sortedCues {
-            if cue.startMs - prevEnd >= minGapMs {
-                rawIntervals.append((prevEnd, cue.startMs))
+            let start = min(effectiveTotalMs, cue.startMs)
+            if start - prevEnd >= minGapMs {
+                rawIntervals.append((prevEnd, start))
             }
             prevEnd = max(prevEnd, cue.endMs)
         }
@@ -473,12 +488,18 @@ public enum TimelineGapDetector {
         let globalP75 = sortedGlobalRMS[min(sortedGlobalRMS.count - 1, Int(Double(sortedGlobalRMS.count) * 0.75))]
         let activeThreshold = max(Float(0.012), globalP75 * 0.22)
 
+        var classifiedAnchors = 0
+        var speechAnchors = 0
         var cuePeakSamples: [Float] = []
         cuePeakSamples.reserveCapacity(sortedCues.count)
         for cue in sortedCues {
             let b0 = max(0, cue.startMs / safeBinMs)
             let b1 = min(profileBins.count, max(b0 + 1, cue.endMs / safeBinMs))
             if b1 > b0 {
+                if let speech = profileBins[b0..<b1].compactMap(\.speechConfidence).max() {
+                    classifiedAnchors += 1
+                    if speech >= 0.5 { speechAnchors += 1 }
+                }
                 if let peak = profileBins[b0..<b1].map(\.rms).max() {
                     cuePeakSamples.append(peak)
                 }
@@ -490,6 +511,9 @@ public enum TimelineGapDetector {
             : cuePeakSamples[min(cuePeakSamples.count - 1, Int(Double(cuePeakSamples.count) * 0.25))]
         let vocalPeakThreshold = max(Float(0.028), refSpeechP25Peak * 0.72)
 
+        // If the classifier cannot hear even the reference voices in this
+        // recording, keep a conservative signal-based fallback available.
+        let weakReference = classifiedAnchors >= 2 && speechAnchors == 0
         var results: [SuspectedSpeechGap] = []
         for (gs, ge) in rawIntervals {
             let insetMs = min(80, max(0, (ge - gs) / 10))
@@ -520,11 +544,17 @@ public enum TimelineGapDetector {
             }
 
             let activeMs = activeBins * safeBinMs
-            // Completely quiet pause -> skip entirely
-            guard activeMs >= 500 else { continue }
-
+            let speechRange = supportedSpeech(
+                in: slice, baseMs: b0 * safeBinMs, binMs: safeBinMs, gapStartMs: gs, gapEndMs: ge
+            )
             let voicedMs = voicedOffsets.count * safeBinMs
             let strongVocalMs = strongVocalBins * safeBinMs
+            let allowFallback = weakReference || !slice.contains { $0.speechConfidence != nil }
+            // Keep short words available for audition even if the optional local
+            // classifier is unavailable and the original 500 ms energy test fails.
+            let voiceBurst = allowFallback && activeMs >= 300 && voicedMs >= 250 && strongVocalMs >= 100
+            guard activeMs >= 500 || voiceBurst || (speechRange != nil && maxRMS > 0.0001) else { continue }
+
             let meanRMS = sumRMS / Float(max(1, slice.count))
             var varAcc: Float = 0
             for bin in slice {
@@ -534,14 +564,23 @@ public enum TimelineGapDetector {
             let stdRMS = sqrt(varAcc / Float(max(1, slice.count)))
             let cv = stdRMS / max(1e-5, meanRMS)
 
-            let isDialogue = (voicedMs >= 900 && strongVocalMs >= 350 && cv >= 0.50 && maxRMS >= vocalPeakThreshold)
+            let isDialogue = speechRange != nil || (
+                voiceBurst && cv >= 0.45 &&
+                hasSpeechRhythm(in: slice, binMs: safeBinMs, peak: vocalPeakThreshold,
+                                active: activeThreshold, activeMs: activeMs)
+            )
 
             // Compute tight suggested sub-range around voiced islands (clamped strictly inside [gs, ge] with 40ms safety buffer)
             let safeMinStart = gs == 0 ? 0 : min(ge - 100, gs + 40)
             let safeMaxEnd = ge >= effectiveTotalMs ? effectiveTotalMs : max(safeMinStart + 100, ge - 40)
             let suggestedStart: Int
             let suggestedEnd: Int
-            if let firstOff = voicedOffsets.first, let lastOff = voicedOffsets.last {
+            if let speechRange {
+                // Keep nearby words masked by music without proposing a minute
+                // of unrelated effects for one short line in a large gap.
+                suggestedStart = max(safeMinStart, speechRange.lowerBound - 3_000)
+                suggestedEnd = min(safeMaxEnd, speechRange.upperBound + 3_000)
+            } else if let firstOff = voicedOffsets.first, let lastOff = voicedOffsets.last {
                 let rawS = (b0 + firstOff) * safeBinMs - 220
                 let rawE = (b0 + lastOff + 1) * safeBinMs + 260
                 suggestedStart = max(safeMinStart, min(safeMaxEnd - 200, rawS))
@@ -551,19 +590,7 @@ public enum TimelineGapDetector {
                 suggestedEnd = safeMaxEnd
             }
 
-            let reason: String
-            if isDialogue {
-                reason = String(
-                    format: "检测到明显人声对白包络（有效人声 %.1fs · 强声峰 %.1fs · 调制比 %.2f）",
-                    Double(voicedMs) / 1000.0,
-                    Double(strongVocalMs) / 1000.0,
-                    cv
-                )
-            } else if voicedMs < 700 && activeMs >= 1000 {
-                reason = "高频摩擦/环境动作音（如喷雾、水流或洗刷声），无持续人声共振峰，默认跳过"
-            } else {
-                reason = "平稳背景音乐或界面演示底噪（缺乏前景人声峰值与音节起伏），默认跳过"
-            }
+            let reason = isDialogue ? "可能有对白，请先试听。" : "可能是配乐或音效。"
 
             results.append(SuspectedSpeechGap(
                 gapStartMs: gs,
@@ -582,33 +609,88 @@ public enum TimelineGapDetector {
         return results
     }
 
+    /// One isolated model response is common on explosions and other transients.
+    /// Require a second supporting observation inside the same gap, never one
+    /// that overlaps the already-captioned lines to its left or right.
+    private static func supportedSpeech(
+        in bins: [AcousticGapBin], baseMs: Int, binMs: Int, gapStartMs: Int, gapEndMs: Int
+    ) -> ClosedRange<Int>? {
+        let halfWindow = GapSpeechAnalysis.windowMs / 2
+        var previous: (ms: Int, score: Float)?
+        var first: Int?
+        var last = 0
+        for (offset, bin) in bins.enumerated() {
+            guard let score = bin.speechConfidence, score >= 0.40 else { continue }
+            let ms = baseMs + offset * binMs + binMs / 2
+            // The center is quantized to a meter bin. Include both edges
+            // of that uncertainty when checking the classifier’s context.
+            guard ms - halfWindow - binMs / 2 >= gapStartMs,
+                  ms + halfWindow + binMs / 2 <= gapEndMs else { continue }
+            if let prior = previous, ms - prior.ms <= halfWindow + binMs / 2,
+               max(score, prior.score) >= 0.50 {
+                first = first ?? prior.ms
+                last = ms
+            }
+            previous = (ms, score)
+        }
+        return first.map { $0...last }
+    }
+
+    /// On older profiles, look for distinct syllable-like pulses or a
+    /// combination of loudness and spectral changes around vowel-like sounds.
+    /// A single impact, stationary tone or sustained scream is insufficient.
+    private static func hasSpeechRhythm(
+        in bins: [AcousticGapBin], binMs: Int, peak: Float, active: Float, activeMs: Int
+    ) -> Bool {
+        func inVoiceBand(_ bin: AcousticGapBin) -> Bool {
+            bin.rms >= active && bin.zcr >= 0.035 && bin.zcr < 0.20 &&
+                bin.hfRatio >= 0.12 && bin.hfRatio < 0.65
+        }
+        var bursts = 0
+        var voicedMs = 0
+        var pauseMs = 0
+        var levelChanges = 0
+        var spectrumChanges = 0
+        var previous: AcousticGapBin?
+        for bin in bins {
+            let vocal = inVoiceBand(bin)
+            if vocal && bin.rms >= peak * 0.60 {
+                pauseMs = 0
+                if voicedMs < 100 && voicedMs + binMs >= 100 {
+                    bursts += 1
+                    if bursts >= 3 { return true }
+                }
+                voicedMs += binMs
+            } else if bin.rms < peak * 0.25 {
+                pauseMs += binMs
+                if pauseMs >= 80 { voicedMs = 0 }
+            }
+            if let prev = previous, vocal || inVoiceBand(prev) {
+                let high = max(prev.rms, bin.rms)
+                let low = min(prev.rms, bin.rms)
+                if high >= peak * 0.6 && high >= 2 * low { levelChanges += 1 }
+                if high >= peak * 0.5 && low >= active * 0.5 &&
+                    abs(bin.zcr - prev.zcr) >= 0.05 && abs(bin.hfRatio - prev.hfRatio) >= 0.15 {
+                    spectrumChanges += 1
+                }
+            }
+            previous = bin
+        }
+        // Require evidence of both articulation and energy changes. Scale the
+        // minimum up with non-silent duration to avoid summing isolated noise.
+        let changes = levelChanges + spectrumChanges
+        return levelChanges >= 2 && spectrumChanges >= 1 && changes >= 4 && changes * 500 >= activeMs
+    }
+
     /// Rejects unmistakable non-speech ASR hallucinations (`[Music]`, `♪`, `(applause)`, watermark credits)
     /// while preserving all genuine short dialogue (`Thank you.`, `(Wait for me!)`, multilingual short phrases).
     public static func filterNonSpeechHallucinations(_ cues: [SubtitleCue]) -> [SubtitleCue] {
-        let bannedExact: Set<String> = [
-            "thanks for watching.", "thanks for watching",
-            "thank you for watching.", "thank you for watching", "subtitles by", "amara.org",
-            ".", "..", "...", "…", "[music]", "(music)", "（音乐）", "♪", "♪♪",
-            "視聴ありがとうございました", "ご視聴ありがとうございました", "mbc뉴스", "자막 제공",
-        ]
-        return cues.filter { cue in
-            let raw = cue.sourceText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !raw.isEmpty else { return false }
-            let low = raw.lowercased()
-            if bannedExact.contains(low) { return false }
-            if isPureBracketedSoundEffect(raw) { return false }
-            if raw.replacingOccurrences(of: "♪", with: "")
-                .replacingOccurrences(of: "♫", with: "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-                .isEmpty {
-                return false
-            }
-            return true
-        }
+        ASRScreening.review(cues).cues
     }
 
     public static func isPureBracketedSoundEffect(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trailing = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".!?…。！？,，"))
+        let trimmed = raw.trimmingCharacters(in: trailing)
         let isBracketed = (trimmed.hasPrefix("[") && trimmed.hasSuffix("]"))
             || (trimmed.hasPrefix("(") && trimmed.hasSuffix(")"))
             || (trimmed.hasPrefix("（") && trimmed.hasSuffix("）"))
@@ -622,9 +704,14 @@ public enum TimelineGapDetector {
             "music", "applause", "laughter", "laugh", "sigh", "gasp", "cough", "spray", "water",
             "dish", "washing", "click", "typing", "keyboard", "beep", "buzz", "noise", "silence",
             "ambient", "bgm", "sfx", "sound", "cheering", "groan", "grunt", "footsteps",
-            "音乐", "音效", "掌声", "笑声", "叹气", "喷雾", "水声", "洗碗", "洗盘", "点击", "静音", "环境音", "背景音",
+            "音楽", "拍手", "音乐", "音效", "掌声", "笑声", "叹气", "喷雾", "水声", "洗碗", "洗盘", "点击", "静音", "环境音", "背景音",
         ]
-        return sfxTokens.contains { inner == $0 || inner.hasPrefix($0 + " ") || inner.hasSuffix(" " + $0) }
+        if sfxTokens.contains(inner) { return true }
+        let descriptors = ["background", "soft", "faint", "loud", "dramatic", "tense", "instrumental",
+                           "playing", "plays", "continues", "starts", "stops", "fades", "in", "out", "of"]
+        let words = inner.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        return words.contains(where: sfxTokens.contains)
+            && words.allSatisfy { sfxTokens.contains($0) || descriptors.contains($0) }
     }
 
     // MARK: - General Multilingual Rescue Coverage & Sub-Window Diagnosis (P1-01)
@@ -882,10 +969,8 @@ public enum TimelineGapDetector {
                 kind: .singleShotSubWindow,
                 suggestedLanguage: "auto",
                 diagnosticNote: String(
-                    format: "独立镜头/声纹语段 #%d（人声 %.1fs%@）：可单独预听或指定原语种局部补转",
-                    idx + 1,
-                    Double(isl.voicedMs) / 1000.0,
-                    preRollMs > 0 ? " · 含 \(preRollMs)ms 辅音识别预卷" : ""
+                    format: "片段 %d · %.1f 秒，可单独试听。",
+                    idx + 1, Double(isl.voicedMs) / 1000.0
                 )
             ))
         }
@@ -1062,7 +1147,7 @@ public enum TimelineGapDetector {
                     kind: .uncoveredVoicedIsland,
                     suggestedLanguage: "auto",
                     diagnosticNote: String(
-                        format: "检测到 %.1fs 未落字人声空洞（疑似短语种切换或被主语种忽略），建议预听后单独补转或指定原语种",
+                        format: "有 %.1f 秒未转写，请先试听。",
                         Double(holeVoicedMs) / 1000.0
                     )
                 ))
@@ -1096,7 +1181,7 @@ public enum TimelineGapDetector {
                     voicedDurationMs: spanVoiced,
                     kind: .crossShotRunOn,
                     suggestedLanguage: "auto",
-                    diagnosticNote: "检测到相邻两镜在停顿处出现句尾介词/冠词跨镜粘连（如串句断词），建议按停顿拆分子窗重转或核听修正"
+                    diagnosticNote: "两句可能连在一起，请试听。"
                 ))
             }
         }

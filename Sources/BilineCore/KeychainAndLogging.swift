@@ -120,9 +120,9 @@ public enum AppSigningKind: String, Sendable, Equatable {
     public var plainSummary: String {
         switch self {
         case .developerID, .appleDevelopment, .localCertificate:
-            return "使用相同签名更新时通常可复用授权。旧条目仍可能需要由你在系统提示中确认。"
+            return "沿用签名通常免重复授权，旧密钥可能需确认。"
         case .adHoc, .unsigned:
-            return "临时签名每次重编或更新都会改变指纹，导致 macOS 重新询问钥匙串密码；运行 scripts/sign-app.sh 可一键绑定本机签名"
+            return "更新后，系统可能再次询问钥匙串权限。"
         }
     }
 }

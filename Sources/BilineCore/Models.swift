@@ -28,6 +28,7 @@ public enum CueFlag: String, Codable, Hashable, Sendable, CaseIterable {
     case highCPS = "high_cps"
     case glossaryAffected = "glossary_affected"
     case needsReview = "needs_review"
+    case suspectedHallucination = "suspected_hallucination"
 
     public var label: String {
         switch self {
@@ -39,6 +40,7 @@ public enum CueFlag: String, Codable, Hashable, Sendable, CaseIterable {
         case .highCPS: return "语速偏快"
         case .glossaryAffected: return "术语变更待重译"
         case .needsReview: return "待复审"
+        case .suspectedHallucination: return "疑似幻觉"
         }
     }
 }
@@ -280,9 +282,11 @@ public struct SubtitleCue: Codable, Hashable, Sendable, Identifiable {
         isLocked || reviewStateOverride == .humanConfirmed || effectiveReviewState == .humanConfirmed
     }
 
+    public var hasSourceText: Bool { sourceText.contains { !$0.isWhitespace } }
+
     /// True when local delta re-polish should include this cue (newly untranslated OR merged/modified awaiting review).
     public var needsTargetedAIReview: Bool {
-        guard !isProtectedFromAutomatedOverwrite else { return false }
+        guard hasSourceText, !isProtectedFromAutomatedOverwrite else { return false }
         let state = effectiveReviewState
         return state == .untranslated || state == .needsPolishReview
     }
@@ -1221,10 +1225,10 @@ public enum TranscriptionEngine: String, Codable, Hashable, Sendable, CaseIterab
 
     public var pricingNote: String {
         switch self {
-        case .geminiAPI: return "约 $0.005/分钟（推荐 · 原生支持多语种混剪、动漫日语片段与术语表；2.5 Lite 约 $0.0004/分）"
-        case .openAIWhisper: return "$0.006/分钟（whisper-1 词级对轴，gpt-transcribe 自动停顿切块 + 声纹对轴，片头试听后再补听）"
-        case .localWhisper: return "$0.00（本机 Metal GPU 离线运行，支持注入术语词表）"
-        case .localAppleSpeech: return "$0.00（Apple 原生 45 秒分段离线兜底）"
+        case .geminiAPI: return "约 $0.005/分钟，2.5 Lite 约 $0.0004/分钟"
+        case .openAIWhisper: return "whisper-1 约 $0.006/分钟，片头补转另确认"
+        case .localWhisper: return "$0.00 · 本机离线，可用词库"
+        case .localAppleSpeech: return "$0.00 · Apple 离线转写"
         }
     }
 }
@@ -1535,10 +1539,10 @@ public enum GapRescueCoverageState: String, Codable, Hashable, Sendable {
 
     public var badgeLabel: String {
         switch self {
-        case .responseReceived: return "已返回待贴"
-        case .emptyOrFiltered: return "未落盘对白"
-        case .partialUncovered: return "部分覆盖·有漏段"
-        case .appliedCovered: return "已贴回待核"
+        case .responseReceived: return "待应用"
+        case .emptyOrFiltered: return "未找到对白"
+        case .partialUncovered: return "部分完成"
+        case .appliedCovered: return "待核对"
         case .contentVerified: return "内容已核"
         }
     }
@@ -1551,9 +1555,9 @@ public enum ResidualSubWindowKind: String, Codable, Hashable, Sendable {
 
     public var label: String {
         switch self {
-        case .uncoveredVoicedIsland: return "人声空洞待补"
-        case .crossShotRunOn: return "跨镜头串句待拆"
-        case .singleShotSubWindow: return "独立语段子窗"
+        case .uncoveredVoicedIsland: return "疑似漏句"
+        case .crossShotRunOn: return "可能串句"
+        case .singleShotSubWindow: return "分段试听"
         }
     }
 }
@@ -1869,23 +1873,26 @@ public struct CueBatchUndoSnapshot: Codable, Hashable, Sendable, Identifiable {
     public var createdAt: Date
     public var replacementGroups: [CueUndoReplacementGroup]
     public var previousCues: [SubtitleCue]
+    public var deletion: CueDeletion?
 
     public init(
         id: UUID = UUID(),
         label: String,
         createdAt: Date = Date(),
         replacementGroups: [CueUndoReplacementGroup] = [],
-        previousCues: [SubtitleCue] = []
+        previousCues: [SubtitleCue] = [],
+        deletion: CueDeletion? = nil
     ) {
         self.id = id
         self.label = label
         self.createdAt = createdAt
         self.replacementGroups = replacementGroups
         self.previousCues = previousCues
+        self.deletion = deletion
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, label, createdAt, replacementGroups, previousCues
+        case id, label, createdAt, replacementGroups, previousCues, deletion
     }
 
     public init(from decoder: Decoder) throws {
@@ -1895,6 +1902,7 @@ public struct CueBatchUndoSnapshot: Codable, Hashable, Sendable, Identifiable {
         createdAt = (try? c.decode(Date.self, forKey: .createdAt)) ?? Date()
         replacementGroups = (try? c.decodeIfPresent([CueUndoReplacementGroup].self, forKey: .replacementGroups)) ?? []
         previousCues = (try? c.decodeIfPresent([SubtitleCue].self, forKey: .previousCues)) ?? []
+        deletion = try c.decodeIfPresent(CueDeletion.self, forKey: .deletion)
     }
 }
 
@@ -1923,6 +1931,14 @@ public struct BilineProject: Codable, Hashable, Sendable, Identifiable {
     public var batchGroupName: String?
     public var completedGapRescues: [CompletedGapRescueRecord]
     public var batchUndoHistory: [CueBatchUndoSnapshot]
+
+    /// A successful replacement starts a new manuscript. A failed or empty
+    /// recognition must not discard the previous track's undo history.
+    public mutating func resetTrackHistory() {
+        batchUndoHistory.removeAll()
+        completedGapRescues.removeAll()
+        pendingResumeCheckpoint = nil
+    }
     public var pendingResumeCheckpoint: ResumableTaskCheckpoint?
     public var createdAt: Date
     public var updatedAt: Date
@@ -2318,13 +2334,13 @@ public enum EditorialPolishStyle: String, Codable, Hashable, Sendable, CaseItera
     public var detail: String {
         switch self {
         case .cinemaFlow:
-            return "打破直译与中英倒装，按意群自然顺排进原时间槽。"
+            return "调整语序，让对白更自然。"
         case .vlogPunchy:
-            return "去掉冗余口水词、节奏干脆紧凑，优先保证单行好读。"
+            return "精简口头语，优先保证单行好读。"
         case .faithfulSmooth:
-            return "贴近当前译文，仅修复断层、病句与不自然衔接。"
+            return "保留原译，只改病句和衔接。"
         case .chineseTypoFix:
-            return "仅修正同音错别字、口语断句与标点，绝不改写原意。"
+            return "只改错字、断句和标点，保留原意。"
         }
     }
 }
@@ -2372,13 +2388,13 @@ public enum StudioTranslationMode: String, Codable, Hashable, Sendable, CaseIter
     public var detail: String {
         switch self {
         case .translateAndPolish:
-            return "一次请求同时翻译和顺排。修复异常回复时可能另有费用。"
+            return "同时翻译和审校，异常重试可能另收费。"
         case .pendingDeltaReview:
-            return "仅提交新增未译句与合并/修改后的待复审句，原已审与人工确认项不重复扣费。"
+            return "只译未译、复审改句，已审和已确认句不重付。"
         case .fastTranslate:
-            return "用主力快模型低成本出初稿，适合长片快速过一遍。"
+            return "先出翻译初稿，适合长片。"
         case .polishExisting:
-            return "仅对已有译文做语序精校，保留原译可一键还原。"
+            return "只校对已有译文，可还原。"
         }
     }
 }

@@ -12,7 +12,7 @@ final class TrialBudgetWindow: ObservableObject {
     private let trial: BudgetTrial?
     @Published private(set) var balance: TrialBalance?
     @Published private(set) var rows: [TrialEntry] = []
-    @Published private(set) var message = "先运行工程 A，在另一个窗口同时运行 B，查看预留和余额。"
+    @Published private(set) var message = "先运行 A，再到另一窗口运行 B，查看剩余额度。"
     @Published private(set) var running = false
 
     init(trial: BudgetTrial? = nil) {
@@ -44,7 +44,7 @@ final class TrialBudgetWindow: ObservableObject {
         guard let ledger else { return }
         do {
             try ledger.reconcile(row.id, verifiedChargeMicros: paid ? row.estimate : 0)
-            message = paid ? "已记录模拟扣费，没有结果。需要重新请求时请单独确认。" : "已核实未扣费，额度已释放。可从断点继续。"
+            message = paid ? "模拟已扣费但无结果，重试需另行确认。" : "未扣费，已释放额度，可继续。"
         } catch { message = error.localizedDescription }
         announce()
     }
@@ -73,7 +73,7 @@ final class TrialBudgetWindow: ObservableObject {
                 guard result != nil else { throw TrialError.invalid }
                 announce()
             }
-            message = "工程 \(project) 已完成，复用 \(reused) 块，新增模拟请求 \(amounts.count - reused) 次。"
+            message = "工程 \(project) 完成，复用 \(reused) 块，新增模拟请求 \(amounts.count - reused) 次。"
         } catch { message = error.localizedDescription }
     }
 
@@ -105,7 +105,7 @@ struct TemporaryBudgetView: View {
                 Text("模拟金额 · 不联网").foregroundStyle(.secondary)
                 Button("关闭") { dismiss() }
             }
-            Text("两个窗口共用 $0.10 模拟额度。A 分两块预留 $0.04、$0.02，B 需要 $0.07。退出应用后开启新演练。")
+            Text("共用模拟额度 $0.10，A 预留 $0.04 和 $0.02，B 需 $0.07，退出重置。")
                 .foregroundStyle(.secondary)
             if let b = model.balance {
                 HStack(spacing:26) {
@@ -164,8 +164,8 @@ struct TemporaryBudgetView: View {
             Button("暂不处理", role:.cancel) {}
         } message: { row in
             Text(row.phase == .unknown
-                 ? "\(row.label) 没有回执。未确定时请保留预留额度。"
-                 : "\(row.label) 已扣费但没有可用结果，重新请求会另占一笔模拟预算。")
+                 ? "\(row.label) 无回执，未核实时请保留额度。"
+                 : "\(row.label) 已扣费但无结果，重试另占模拟预算。")
         }
         .onDisappear { activeRun?.cancel() }
     }

@@ -69,7 +69,7 @@ extension SQLiteStore {
             if row.stage == .preparingMove { try row.resolveMove() }
             try MediaStamp.verifiedDeliveries(row.deliveries)
         } catch {
-            return review(.unavailable, "成品、附件或回收站原片缺失或有变动，请恢复原文件后刷新。")
+            return review(.unavailable, "成品、附件或原片有变，请恢复后刷新。")
         }
 
         let revised = current.revision != row.expectedRevision
@@ -86,7 +86,7 @@ extension SQLiteStore {
                 if !MediaStamp.samePath(binding, movie) {
                     if linkedToSource && Self.isVacantAfterMove(source) {
                         if revised {
-                            return review(.repairLink, "原片已移走，新稿仍指向空路径。可先把视频关联修复到已核实的成片。")
+                            return review(.repairLink, "原片已移动，可将新稿关联到已核实的成片。")
                         }
                     } else {
                         guard currentStamp != nil else { return review(.unavailable, "工程当前关联的视频不可用。") }

@@ -68,21 +68,21 @@ struct BatchPipelineView: View {
 
                 if hasMixed && batch.recipe.styleRoutingMode == .autoByAspectRatio {
                     PillBadge(
-                        text: "\(breakdown.portrait) 竖 + \(breakdown.landscapeOrSquare) 横/方 · 自动分幅",
+                        text: "\(breakdown.portrait) 竖 · \(breakdown.landscapeOrSquare) 横/方 · 智能分幅",
                         color: BilineTheme.green
                     )
                 } else if hasMixed && batch.recipe.styleRoutingMode == .singleUnified {
-                    PillBadge(text: "混有横竖屏 · 建议右侧切智能分幅", color: BilineTheme.warmGold)
+                    PillBadge(text: "含横竖屏，可用智能分幅", color: BilineTheme.warmGold)
                 }
 
                 if batch.recipe.willBurnVideo && batch.recipe.sourceVideoAction == .trashOriginalAndKeepName {
-                    PillBadge(text: "烧完移原片进废纸篓", color: BilineTheme.red)
+                    PillBadge(text: "烧录后原片移入回收站", color: BilineTheme.red)
                 }
 
                 Spacer()
 
                 if batch.failedCount > 0 && !batch.isRunning {
-                    Button("重试失败 (\(batch.failedCount))") {
+                    Button("重试失败项 (\(batch.failedCount))") {
                         batch.resetFailedToQueued()
                         triggerBatchStart()
                     }
@@ -108,12 +108,12 @@ struct BatchPipelineView: View {
                     .buttonStyle(.bordered)
                     .tint(BilineTheme.red)
                     .controlSize(.regular)
-                    .help("清空批量队列，或一步同步将对应历史记录移入回收站")
+                    .help("清空队列时可选择保留历史记录")
                     .popover(isPresented: $showClearQueuePopover, arrowEdge: .bottom) {
                         VStack(alignment: .leading, spacing: 2) {
                             clearPopoverRow(
-                                "清空并同步移入回收站（推荐 · 免清两遍）",
-                                subtitle: "同时清空当前队列与对应历史记录（可还原，原片与成片不动）",
+                                "清空并回收",
+                                subtitle: "历史移入回收站，可还原，原片和成片保留。",
                                 icon: "arrow.uturn.backward.circle.fill",
                                 tint: BilineTheme.green
                             ) {
@@ -127,8 +127,8 @@ struct BatchPipelineView: View {
                             if batch.completedCount > 0 {
                                 Divider().padding(.vertical, 4)
                                 clearPopoverRow(
-                                    "仅移除已完成条目（\(batch.completedCount) 条）",
-                                    subtitle: "保留排队中条目和历史记录",
+                                    "移除已完成项（\(batch.completedCount)）",
+                                    subtitle: "保留其余任务和历史记录",
                                     icon: "checkmark.circle",
                                     tint: BilineTheme.paperWhite
                                 ) {
@@ -138,15 +138,15 @@ struct BatchPipelineView: View {
                             }
                             Divider().padding(.vertical, 4)
                             clearPopoverRow(
-                                "仅清空排队列表（保留历史记录）",
-                                subtitle: "下次仍可在「历史记录」里找回本批工程",
+                                "仅清空队列",
+                                subtitle: "工程仍可从历史记录打开",
                                 icon: "list.bullet.rectangle",
                                 tint: BilineTheme.textSecondary
                             ) {
                                 showClearQueuePopover = false
                                 batch.clearAll()
                                 lastAnchorItemId = nil
-                                state.showToast("已清空当前排队列表（历史记录已保留）")
+                                state.showToast("队列已清空，历史记录仍保留。")
                             }
                         }
                         .padding(10)
@@ -159,11 +159,11 @@ struct BatchPipelineView: View {
                     Button {
                         pickVideosToBatch()
                     } label: {
-                        Label("选择多条本地视频…", systemImage: "film.stack")
+                        Label("选择本地视频…", systemImage: "film.stack")
                     }
                     if !state.projects.isEmpty {
                         Divider()
-                        Section("从历史记录快速加入") {
+                        Section("从历史记录加入") {
                             ForEach(state.projects.filter { $0.videoPath != nil }.prefix(8)) { p in
                                 Button(p.title) {
                                     _ = batch.enqueue(projects: [p], store: state.store)
@@ -228,7 +228,7 @@ struct BatchPipelineView: View {
                             Image(systemName: "plus.circle.dashed")
                                 .font(.system(size: 14))
                                 .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.textMuted)
-                            Text("继续拖入视频即可追加 · 点第 1 条后按住 ⇧ Shift 点末条快速连续多选 · 双击任意一条进工作台精修")
+                            Text("拖入视频追加 · ⇧ 连选 · 双击进工作台")
                                 .font(.system(size: 12.5))
                                 .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.textMuted)
                             Spacer()
@@ -264,7 +264,7 @@ struct BatchPipelineView: View {
                     sidebarCard(step: "①", title: "语言与样式") {
                         VStack(alignment: .leading, spacing: 11) {
                             HStack(spacing: 10) {
-                                sidebarField("原片语言", tip: "默认「自动识别」视频里的口播语言；指定具体语种可进一步提升识别准确率。") {
+                                sidebarField("原片语言", tip: "自动识别不准时，可手动指定语言。") {
                                     Picker("", selection: $batch.recipe.sourceLanguage) {
                                         ForEach(BatchSourceLanguage.allCases) { lang in
                                             Text(lang.label).tag(lang)
@@ -275,7 +275,7 @@ struct BatchPipelineView: View {
                                     .disabled(batch.isRunning)
                                 }
 
-                                sidebarField("翻译成", tip: "选择要翻译成的目标语言（支持 15 种常用语言及任意自定义语言）；选「不翻译」则只出原语单字幕。") {
+                                sidebarField("翻译成", tip: "可自定义语言，选「不翻译」只出原文。") {
                                     Picker("", selection: $batch.recipe.targetLanguage) {
                                         ForEach(TranslationTargetLanguage.allCases) { target in
                                             Text(target.displayName).tag(target)
@@ -288,7 +288,7 @@ struct BatchPipelineView: View {
                             }
 
                             if batch.recipe.targetLanguage == .custom {
-                                TextField("输入任意目标语言（如：粤语、荷兰语、Hindi）", text: $batch.recipe.customTargetLanguage)
+                                TextField("输入目标语言", text: $batch.recipe.customTargetLanguage)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 13))
                                     .disabled(batch.isRunning)
@@ -299,16 +299,17 @@ struct BatchPipelineView: View {
                                 let tgtName = batch.recipe.effectiveTargetLanguageDisplayName
                                 VStack(alignment: .leading, spacing: 8) {
                                     HStack(spacing: 6) {
-                                        Toggle("合并「\(srcName)」与「\(tgtName)」为双语", isOn: $batch.recipe.mergeBilingualSubtitles)
+                                        Toggle("双语字幕", isOn: $batch.recipe.mergeBilingualSubtitles)
                                             .toggleStyle(.checkbox)
+                                            .accessibilityLabel("合并「\(srcName)」与「\(tgtName)」为双语")
                                             .font(.system(size: 13, weight: .medium))
                                             .disabled(batch.isRunning)
-                                        BilineInfoTip(text: "勾选：将「\(srcName)（原文）」与「\(tgtName)（译文）」合并为上下双语字幕；取消勾选：仅输出「\(tgtName)」单语字幕。")
+                                        BilineInfoTip(text: "勾选保留原文和译文，取消后只导出译文。")
                                         Spacer()
                                     }
 
                                     if batch.recipe.mergeBilingualSubtitles {
-                                        sidebarField("双语上下顺序", tip: "支持点击飞滑或按住左右拖动切换「译文在上 · 原文在下」与「原文在上 · 译文在下」，主轨大字样式自动随上方那一行。") {
+                                        sidebarField("双语上下顺序", tip: "点按或拖动换序，上行使用主字幕样式。") {
                                             VStack(alignment: .leading, spacing: 6) {
                                                 BilineOpticalSegmentedControl(
                                                     options: BilingualTrackOrderOption.allCases,
@@ -324,14 +325,14 @@ struct BatchPipelineView: View {
                                                 .opacity(batch.isRunning ? 0.6 : 1.0)
 
                                                 Text(batch.recipe.swapTrackOrder
-                                                     ? "当前：上轨「\(srcName)」· 下轨「\(tgtName)」"
-                                                     : "当前：上轨「\(tgtName)」· 下轨「\(srcName)」")
+                                                     ? "上方 \(srcName) · 下方 \(tgtName)"
+                                                     : "上方 \(tgtName) · 下方 \(srcName)")
                                                     .font(.system(size: 11.5))
                                                     .foregroundColor(BilineTheme.textSecondary)
                                             }
                                         }
                                     } else {
-                                        Text("仅输出「\(tgtName)」单语字幕（不保留「\(srcName)」轨，工作台仍保留原稿）")
+                                        Text("只导出「\(tgtName)」字幕，工作台保留原稿。")
                                             .font(.system(size: 12))
                                             .foregroundColor(BilineTheme.green)
                                             .fixedSize(horizontal: false, vertical: true)
@@ -341,7 +342,7 @@ struct BatchPipelineView: View {
 
                             Divider().opacity(0.45)
 
-                            sidebarField("画幅匹配", tip: "「智能分幅」自动识别每条视频的横/竖屏宽高并套用默认预设，无需逐条设置；想换默认预设点右侧「修改」即可。") {
+                            sidebarField("画幅匹配", tip: "按横竖屏自动套用样式，可分别修改。") {
                                 Picker("", selection: $batch.recipe.styleRoutingMode) {
                                     ForEach(BatchStyleRoutingMode.allCases) { mode in
                                         Text(mode.label).tag(mode)
@@ -390,7 +391,7 @@ struct BatchPipelineView: View {
                                         Divider().opacity(0.45)
 
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text("横屏 / 方屏默认预设")
+                                            Text("横屏和方屏预设")
                                                 .font(.system(size: 11.5, weight: .semibold))
                                                 .foregroundColor(BilineTheme.teal)
                                             Picker("", selection: $batch.recipe.landscapeStylePresetId) {
@@ -404,7 +405,7 @@ struct BatchPipelineView: View {
                                         }
 
                                         VStack(alignment: .leading, spacing: 4) {
-                                            Text("竖屏 9:16 默认预设")
+                                            Text("竖屏预设")
                                                 .font(.system(size: 11.5, weight: .semibold))
                                                 .foregroundColor(BilineTheme.warmGold)
                                             Picker("", selection: $batch.recipe.portraitStylePresetId) {
@@ -434,7 +435,7 @@ struct BatchPipelineView: View {
 
                             Divider().opacity(0.45)
 
-                            sidebarField("字幕标点", tip: "非破坏性作用于预览、导出与烧录。「去句号逗号」去掉句末句号和逗号、句中逗号改空格，保留？！和小数缩写。") {
+                            sidebarField("字幕标点", tip: "仅影响预览、导出和烧录，原稿不变。") {
                                 Picker("", selection: $batch.recipe.punctuationStyle) {
                                     ForEach(SubtitlePunctuationStyle.allCases) { p in
                                         Text(p.label).tag(p)
@@ -481,15 +482,15 @@ struct BatchPipelineView: View {
                             if batch.recipe.targetLanguage.isTranslationEnabled {
                                 VStack(alignment: .leading, spacing: 5) {
                                     HStack(spacing: 5) {
-                                        Toggle("边译边审（同步修听写错字）", isOn: $batch.recipe.enableEditorialPolish)
+                                        Toggle("边译边审", isOn: $batch.recipe.enableEditorialPolish)
                                             .toggleStyle(.checkbox)
                                             .font(.system(size: 13, weight: batch.recipe.enableEditorialPolish ? .semibold : .regular))
                                             .disabled(batch.isRunning)
                                         Spacer()
                                         PillBadge(text: "付费", color: BilineTheme.warmGold)
-                                        BilineInfoTip(text: "与工作台「边译边审」一致：一次 AI 调用同时修正原文听写错字并译成自然单行\(batch.recipe.effectiveTargetLanguageDisplayName)，不重复扣两遍费；取消勾选则走快速直译。")
+                                        BilineInfoTip(text: "翻译时同步纠错，关闭后只做直译。")
                                     }
-                                    Text("调用：\(batch.recipe.enableEditorialPolish ? batch.recipe.activeEditorialModelLabel(settings: state.settings) : batch.recipe.activeTranslationModelLabel(settings: state.settings))")
+                                    Text("模型 · \(batch.recipe.enableEditorialPolish ? batch.recipe.activeEditorialModelLabel(settings: state.settings) : batch.recipe.activeTranslationModelLabel(settings: state.settings))")
                                         .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundColor(BilineTheme.textMuted)
                                         .padding(.leading, 20)
@@ -498,7 +499,7 @@ struct BatchPipelineView: View {
                             } else {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack(spacing: 5) {
-                                        Toggle("AI 错别字轻校", isOn: $batch.recipe.enableChineseTypoProofread)
+                                        Toggle("AI 校对错字", isOn: $batch.recipe.enableChineseTypoProofread)
                                             .toggleStyle(.checkbox)
                                             .font(.system(size: 13, weight: batch.recipe.enableChineseTypoProofread ? .semibold : .regular))
                                             .disabled(batch.isRunning)
@@ -507,9 +508,9 @@ struct BatchPipelineView: View {
                                             text: "付费",
                                             color: batch.recipe.enableChineseTypoProofread ? BilineTheme.warmGold : BilineTheme.textMuted
                                         )
-                                        BilineInfoTip(text: "对照标题与词库修正同音错字（如偷偷加→抖加、智商税），不改时间轴。")
+                                        BilineInfoTip(text: "参考标题和词库改同音错字，保留时间轴。")
                                     }
-                                    Text("调用：\(batch.recipe.activeEditorialModelLabel(settings: state.settings))")
+                                    Text("模型 · \(batch.recipe.activeEditorialModelLabel(settings: state.settings))")
                                         .font(.system(size: 11.5, design: .monospaced))
                                         .foregroundColor(BilineTheme.textMuted)
                                         .padding(.leading, 20)
@@ -588,7 +589,7 @@ struct BatchPipelineView: View {
                                         Text("原片处理")
                                             .font(.system(size: 12.5, weight: .semibold))
                                             .foregroundColor(isTrashOrig ? BilineTheme.red : BilineTheme.textSecondary)
-                                        BilineInfoTip(text: "选「烧完移原片进废纸篓」会在校验新成片完整无误后，把原视频安全移入废纸篓（可还原），成片直接沿用原名。")
+                                        BilineInfoTip(text: "校验成片后再移原片，可从回收站还原。")
                                         Spacer()
                                     }
                                     Picker("", selection: $batch.recipe.sourceVideoAction) {
@@ -611,13 +612,13 @@ struct BatchPipelineView: View {
 
                             Divider().opacity(0.45)
 
-                            Toggle("跑完自动清理临时缓存", isOn: $batch.recipe.autoCleanTempCache)
+                            Toggle("完成后清理临时缓存", isOn: $batch.recipe.autoCleanTempCache)
                                 .toggleStyle(.checkbox)
                                 .font(.system(size: 12.5))
                                 .disabled(batch.isRunning)
 
                             if batch.recipe.deliveryMode == .subtitlesOnly || batch.recipe.deliveryMode == .subtitlesAndVideo {
-                                Toggle("同时导出 .ass 样式字幕", isOn: $batch.recipe.includeASSFile)
+                                Toggle("同时导出 ASS", isOn: $batch.recipe.includeASSFile)
                                     .toggleStyle(.checkbox)
                                     .font(.system(size: 12.5))
                                     .disabled(batch.isRunning)
@@ -680,7 +681,7 @@ struct BatchPipelineView: View {
                 if s.itemCount > 0 {
                     VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("按时长粗估")
+                            Text("按时长估算")
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundColor(BilineTheme.textSecondary)
                             Spacer()
@@ -694,7 +695,7 @@ struct BatchPipelineView: View {
                             .lineLimit(1)
                     }
                 } else {
-                    Text("请先在左侧添加或勾选至少 1 条视频")
+                    Text("请先添加或勾选视频。")
                         .font(.system(size: 12.5))
                         .foregroundColor(BilineTheme.textMuted)
                 }
@@ -702,12 +703,14 @@ struct BatchPipelineView: View {
                 Button {
                     triggerBatchStart()
                 } label: {
-                    Label("查看明细并开始批量", systemImage: "play.fill")
+                    Label("核对费用", systemImage: "play.fill")
                         .font(.system(size: 14, weight: .bold))
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 3)
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("查看明细并开始批量")
+                .help("查看明细，确认后才开始处理")
                 .tint(BilineTheme.warmGoldDim)
                 .controlSize(.large)
                 .disabled(s.itemCount == 0)
@@ -773,10 +776,10 @@ struct BatchPipelineView: View {
             Image(systemName: "square.stack.3d.up.fill")
                 .font(.system(size: 32))
                 .foregroundColor(isDropTargeted ? BilineTheme.warmGold : BilineTheme.textSecondary)
-            Text("把一批视频直接拖到这里，一条龙自动跑完")
+            Text("拖入视频建立队列")
                 .font(.system(size: 16, weight: .bold))
                 .foregroundColor(BilineTheme.paperWhite)
-            Text("默认按宽高自动分套横/竖屏样式；任何一条都可随时点「进工作台」单独微调字幕、对轴或重译。")
+            Text("自动匹配横竖屏样式，确认费用后开始。")
                 .font(.system(size: 13))
                 .foregroundColor(BilineTheme.textSecondary)
                 .multilineTextAlignment(.center)
@@ -793,7 +796,7 @@ struct BatchPipelineView: View {
                 .controlSize(.large)
 
                 if let active = state.activeProject, active.videoPath != nil {
-                    Button("加入当前工作台视频") {
+                    Button("加入当前视频") {
                         _ = batch.enqueue(projects: [active], store: state.store)
                     }
                     .buttonStyle(.bordered)
@@ -846,7 +849,7 @@ struct BatchPipelineView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     if item.detectedChinese {
-                        PillBadge(text: "中文原语", color: BilineTheme.teal)
+                        PillBadge(text: "中文原片", color: BilineTheme.teal)
                     }
                 }
                 HStack(spacing: 7) {
@@ -880,7 +883,7 @@ struct BatchPipelineView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
-                    .help("在访达中直接定位成片视频：\(URL(fileURLWithPath: revealPath).lastPathComponent)")
+                    .help("在访达中查看「\(URL(fileURLWithPath: revealPath).lastPathComponent)」")
                 }
 
                 Button {
@@ -893,7 +896,7 @@ struct BatchPipelineView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.regular)
                 .disabled(batch.isRunning && item.phase.isRunning)
-                .help("进入完整工作台单独微调字幕、对轴、换样式或重新烧录导出")
+                .help("在工作台单独编辑或重新导出")
 
                 if item.hasCustomStyleOverride && !batch.isRunning {
                     Button {
@@ -904,7 +907,7 @@ struct BatchPipelineView: View {
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.regular)
-                    .help("取消独立样式，恢复按画幅自动匹配")
+                    .help("恢复按画幅匹配样式")
                 }
 
                 if !batch.isRunning {
@@ -918,7 +921,7 @@ struct BatchPipelineView: View {
                     }
                     .buttonStyle(.plain)
                     .focusEffectDisabled()
-                    .help("从本次批量队列移出（不删历史记录和原视频）")
+                    .help("仅移出队列，保留历史记录和原视频")
                 }
             }
         }
@@ -1072,10 +1075,10 @@ struct BatchPipelineView: View {
                     .font(.system(size: 20, weight: .semibold))
                     .foregroundColor(BilineTheme.warmGold)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("批量启动确认 · 费用明细")
+                    Text("核对批量费用")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(BilineTheme.paperWhite)
-                    Text("共 \(s.itemCount) 条视频（总时长 \(PacificTime.formatTimecode(ms: Int(s.totalDurationSeconds * 1000)))）· 预计 \(s.formattedETA)")
+                    Text("共 \(s.itemCount) 条 · 时长 \(PacificTime.formatTimecode(ms: Int(s.totalDurationSeconds * 1000))) · 预计 \(s.formattedETA)")
                         .font(.system(size: 13))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -1085,11 +1088,11 @@ struct BatchPipelineView: View {
             // Itemized Receipt Breakdown
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
-                    Text("执行环节与所调模型")
+                    Text("步骤与模型")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(BilineTheme.textSecondary)
                     Spacer()
-                    Text("预估费用")
+                    Text("预计费用")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundColor(BilineTheme.textSecondary)
                 }
@@ -1113,7 +1116,7 @@ struct BatchPipelineView: View {
                             Text(line.roleDescription)
                                 .font(.system(size: 12.5))
                                 .foregroundColor(BilineTheme.textSecondary)
-                            Text("调用：\(line.engineAndModel)\(line.detailNote.isEmpty ? "" : " · \(line.detailNote)")")
+                            Text("模型 · \(line.engineAndModel)\(line.detailNote.isEmpty ? "" : " · \(line.detailNote)")")
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundColor(BilineTheme.textMuted)
                         }
@@ -1133,10 +1136,10 @@ struct BatchPipelineView: View {
                 // Grand Total Row
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("合计预估 API 花费")
+                        Text("预计 API 总费用")
                             .font(.system(size: 14, weight: .bold))
                             .foregroundColor(BilineTheme.paperWhite)
-                        Text("已命中缓存的字幕免费复用。若需新增付费，会暂停并请你重新确认。")
+                        Text("复用缓存免费，新增费用需再次确认。")
                             .font(.system(size: 12))
                             .foregroundColor(BilineTheme.textSecondary)
                     }
@@ -1168,13 +1171,13 @@ struct BatchPipelineView: View {
                         "语言与字幕",
                         value: approval.recipe.targetLanguage.isTranslationEnabled
                             ? (approval.recipe.mergeBilingualSubtitles
-                                ? "\(approval.recipe.sourceLanguage.label) → \(approval.recipe.effectiveTargetLanguageDisplayName) · 合并双语（\(approval.recipe.swapTrackOrder ? "原文在上 · 译文在下" : "译文在上 · 原文在下")）"
-                                : "\(approval.recipe.sourceLanguage.label) → \(approval.recipe.effectiveTargetLanguageDisplayName) · 仅译文单字幕")
-                            : "\(approval.recipe.sourceLanguage.label) · 不翻译（仅原语单字幕）"
+                                ? "\(approval.recipe.sourceLanguage.label) → \(approval.recipe.effectiveTargetLanguageDisplayName) · 双语（\(approval.recipe.swapTrackOrder ? "原文在上 · 译文在下" : "译文在上 · 原文在下")）"
+                                : "\(approval.recipe.sourceLanguage.label) → \(approval.recipe.effectiveTargetLanguageDisplayName) · 仅译文")
+                            : "\(approval.recipe.sourceLanguage.label) · 仅原文，不翻译"
                     )
                     receiptMetaRow("画幅与样式", value: approval.recipe.styleRoutingMode == .autoByAspectRatio
-                        ? "智能分幅（\(breakdown.portrait) 条竖屏 · \(breakdown.landscapeOrSquare) 条横/方屏）"
-                        : "全部强制统一套用同一套预设")
+                        ? "智能分幅 · \(breakdown.portrait) 条竖屏 · \(breakdown.landscapeOrSquare) 条横屏或方屏"
+                        : "使用同一预设")
                     receiptMetaRow("字幕标点", value: approval.recipe.punctuationStyle.label)
                     receiptMetaRow("交付方式", value: approval.recipe.willExportFiles
                         ? "\(approval.recipe.deliveryMode.label) · \(approval.recipe.outputDestination.label)"
@@ -1183,8 +1186,8 @@ struct BatchPipelineView: View {
                         receiptMetaRow(
                             "原片处理",
                             value: approval.recipe.sourceVideoAction == .trashOriginalAndKeepName
-                                ? "烧录校验完整后移原片进废纸篓（成片沿用原名）"
-                                : "保留原视频（同目录成片加 _硬字幕）",
+                                ? "校验后原片入回收站，成片尽量沿用原名"
+                                : "保留原视频，同目录成片加 _硬字幕",
                             accentColor: approval.recipe.sourceVideoAction == .trashOriginalAndKeepName ? BilineTheme.red : nil
                         )
                     }
@@ -1197,19 +1200,20 @@ struct BatchPipelineView: View {
 
             HStack {
                 Text(approval.recoverySummary == nil
-                    ? "单条出错不影响其余视频，完成后可进工作台精修。"
-                    : "已有成品只核对记录及本次允许的清理操作，不会重新收费或烧录。")
+                    ? "单条出错可进工作台修正，其余视频继续。"
+                    : "已交付部分只按授权核对或清理，不重复扣费或烧录。")
                     .font(.system(size: 12))
                     .foregroundColor(BilineTheme.textMuted)
                 Spacer()
                 Button("取消") { showConfirmSheet = false }
                     .buttonStyle(.bordered)
                     .controlSize(.large)
-                Button("确认开跑") {
+                Button("确认开始") {
                     showConfirmSheet = false
                     state.startBatchPipelineRun(on: batch, approval: approval)
                 }
                 .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("确认开跑")
                 .tint(BilineTheme.warmGoldDim)
                 .controlSize(.large)
             }
@@ -1314,7 +1318,7 @@ struct BatchPipelineView: View {
         panel.allowedContentTypes = [.movie, .mpeg4Movie, .quickTimeMovie]
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
-        panel.prompt = "加入批量流水线"
+        panel.prompt = "加入批量队列"
         guard panel.runModal() == .OK, !panel.urls.isEmpty else { return }
         let urls = panel.urls
         Task {
@@ -1332,7 +1336,7 @@ struct BatchPipelineView: View {
             }
             if !added.isEmpty {
                 let count = batch.enqueue(projects: added, store: state.store)
-                state.showToast("已将 \(count) 条视频加入批量流水线")
+                state.showToast("已将 \(count) 条视频加入队列")
             }
         }
     }
@@ -1342,7 +1346,7 @@ struct BatchPipelineView: View {
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.prompt = "设为批量输出目录"
+        panel.prompt = "设为输出目录"
         if panel.runModal() == .OK, let dir = panel.url {
             batch.recipe.unifiedOutputDirPath = dir.path
         }
@@ -1383,7 +1387,7 @@ struct BatchPipelineView: View {
             }
             if !created.isEmpty {
                 let n = batch.enqueue(projects: created, store: state.store)
-                state.showToast("已追加 \(n) 条视频到批量队列")
+                state.showToast("已向队列追加 \(n) 条视频")
             }
         }
         return true

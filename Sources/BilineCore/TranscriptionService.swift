@@ -18,6 +18,8 @@ public struct TranscriptionResult: Sendable {
     public var cacheHitChunks: Int
     public var apiCalledChunks: Int
     public var rescuedIntroCueCount: Int
+    public var rejectedNonSpeechCount: Int = 0
+    public var hasPendingReceipt = false
     public var alignmentMethod: String
     public var warningMessage: String?
 
@@ -107,6 +109,7 @@ public struct OpenAIChunkParseResult: Sendable {
     public var hadNativeTimestamps: Bool
     public var billedDurationSeconds: Double?
     public var asrUsage: OpenAIASRUsage
+    public var screening = ASRScreeningReport()
 
     public init(
         words: [WordTiming],
@@ -585,7 +588,7 @@ public enum TranscriptionService {
         let modelId = settings.geminiASRModel.isEmpty ? "gemini-3.8-flash" : settings.geminiASRModel
         let pricing = ModelPricing.find(provider: .gemini, modelId: modelId)
 
-        onProgress?(0.05, timeRangeMs == nil ? "正在提取并压缩音频分块（每 3 分钟一块）…" : "正在切取目标区间音频…")
+        onProgress?(0.05, timeRangeMs == nil ? "正在按 3 分钟分段提取音频…" : "正在切取目标区间音频…")
         let chunkDir = workingDir.appendingPathComponent("asr_gemini_chunks", isDirectory: true)
         let (chunks, totalDuration) = try await extractCompressedAudioChunks(
             from: videoURL,
@@ -597,33 +600,49 @@ public enum TranscriptionService {
         let gHash = TranslationPipeline.glossaryFingerprint(glossary)
         var allCues: [SubtitleCue] = []
         var prevTailLines: [String] = []
+        var legacyTail: [String]?
         var totalCost = 0.0
         var totalSaved = 0.0
         var totalInTok = 0
         var totalOutTok = 0
         var cacheHits = 0
         var apiCalls = 0
+        var rejectedCount = 0
+        var pendingReceipt = false
 
         for (idx, chunk) in chunks.enumerated() {
             try Task.checkCancellation()
             let pct = 0.10 + 0.85 * (Double(idx) / Double(max(1, chunks.count)))
             let audioData = try Data(contentsOf: chunk.url)
-            let context = [videoTitle, String(preset.maxSourceCharsPerLine), String(preset.maxChineseCharsPerLine)]
-                + prevTailLines + glossary.prefix(40).map { "\($0.sourceTerm) (\($0.notes))" }
-            let contextTag = TranslationPipeline.sha256Hex(String(decoding: try JSONEncoder().encode(context), as: UTF8.self))
-            let hash = chunkFingerprint(audioData: audioData, engine: "gemini_api", modelId: modelId,
+            func fingerprint(tail: [String]) throws -> String {
+                let context = [videoTitle, String(preset.maxSourceCharsPerLine), String(preset.maxChineseCharsPerLine)]
+                    + tail + glossary.prefix(40).map { "\($0.sourceTerm) (\($0.notes))" }
+                let contextTag = TranslationPipeline.sha256Hex(String(decoding: try JSONEncoder().encode(context), as: UTF8.self))
+                return chunkFingerprint(audioData: audioData, engine: "gemini_api", modelId: modelId,
                                         language: language, glossaryHash: gHash, extraTag: contextTag)
-
-            let cached = store?.lookupASRCache(hash: hash)
+            }
+            // Before screening, a noisy tail was part of the next checkpoint's identity.
+            // Reuse its already-paid result or hold, without sending that tail again.
+            let hash = try fingerprint(tail: prevTailLines)
+            let legacyHash = try legacyTail.map(fingerprint)
+            legacyTail = nil
+            let current = store?.lookupASRCache(hash: hash)
+            let cached = current ?? legacyHash.flatMap { store?.lookupASRCache(hash: $0) }
             if timeRangeMs?.startMs == 0 {
                 try await confirmIntro(audio: audioData, chunk: chunk, model: modelId, provider: .gemini,
                                        settings: settings, cached: cached != nil,
                                        terms: min(40, glossary.count), title: !videoTitle.isEmpty, review: reviewIntro)
             }
             if let cached {
-                let shifted = shiftCues(cached.cues, byOffsetMs: chunk.offsetMs)
+                let savedKey = current == nil ? (legacyHash ?? hash) : hash
+                if store?.isAwaitingASRReceipt(for: savedKey) == true { pendingReceipt = true }
+                let screened = ASRScreening.review(cached.cues)
+                rejectedCount += (cached.screening?.rejectedCount ?? 0) + screened.rejectedCount
+                let shifted = shiftCues(screened.cues, byOffsetMs: chunk.offsetMs)
                 allCues.append(contentsOf: shifted)
                 prevTailLines = shifted.suffix(2).map(\.sourceText)
+                let prior = cached.cues.suffix(2).map(\.sourceText)
+                if prior != prevTailLines { legacyTail = prior }
                 cacheHits += 1
                 totalSaved += cached.savedCostHintUSD
                 onProgress?(pct, "Gemini 转写第 \(idx + 1)/\(chunks.count) 块命中缓存（$0.00 复用）")
@@ -645,7 +664,8 @@ public enum TranscriptionService {
                 projectId: usageProject?.id,
                 provider: "gemini_api",
                 modelId: modelId,
-                scopeKey: hash
+                scopeKey: hash,
+                previousScopeKey: legacyHash
             )
             let rawSegments: [RawASRSegment]
             let inTok: Int
@@ -708,21 +728,26 @@ public enum TranscriptionService {
             }
 
             let chunkCost = pricing.costUSD(inputTokens: inTok, cachedInputTokens: 0, outputTokens: outTok)
-            let localCues = buildSanitizedCuesFromSegments(rawSegments, maxChunkDurationMs: Int((chunk.durationSeconds * 1000.0).rounded()))
+            let screened = ASRScreening.review(buildSanitizedCuesFromSegments(
+                rawSegments, maxChunkDurationMs: Int((chunk.durationSeconds * 1000.0).rounded())))
+            let localCues = displayedSegments(screened.cues, durationMs: Int((chunk.durationSeconds * 1000.0).rounded()))
+            let report = ASRScreeningReport(rejectedCount: screened.rejectedCount)
+            rejectedCount += screened.rejectedCount
             if hasUsageMetadata {
                 try store?.saveASRCheckpoint(
                     hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: chunkCost,
                     usage: usage(usageProject, engine: "gemini_api", model: modelId, cost: chunkCost, input: inTok, output: outTok),
-                    reservationId: reservationId
+                    reservationId: reservationId, screening: report
                 )
                 transport.onSettled?(chunkCost)
             } else {
+                pendingReceipt = true
                 transport.onPending?()
                 store?.markBudgetReservationUnknown(
                     reservationId,
                     detail: "Gemini 音频 HTTP 200 回复缺少 usageMetadata (\(modelId))"
                 )
-                try store?.saveASRCache(hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: 0)
+                try store?.saveASRCache(hash: hash, engine: "gemini_api", modelId: modelId, cues: localCues, words: [], costUSD: 0, screening: report)
             }
 
             let shifted = shiftCues(localCues, byOffsetMs: chunk.offsetMs)
@@ -735,12 +760,10 @@ public enum TranscriptionService {
             totalCost += chunkCost
         }
 
-        var cleaned = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
-        if timeRangeMs != nil {
-            cleaned = TimelineGapDetector.filterNonSpeechHallucinations(cleaned)
-        }
+        let pass = ASRScreening.review(allCues)
+        let cleaned = SegmentationAndQC.splitAllOverlongCues(pass.cues, preset: preset)
         onProgress?(1.0, String(format: "Gemini 转写完成（%d 句 · 实花 $%.4f）", cleaned.count, totalCost))
-        return TranscriptionResult(
+        var result = TranscriptionResult(
             cues: cleaned,
             words: [],
             engineUsed: "gemini_api",
@@ -753,6 +776,9 @@ public enum TranscriptionService {
             cacheHitChunks: cacheHits,
             apiCalledChunks: apiCalls
         )
+        result.rejectedNonSpeechCount = rejectedCount + pass.rejectedCount
+        result.hasPendingReceipt = pendingReceipt
+        return result
     }
 
     private struct RejectedGeminiASRPayload: Error {
@@ -907,7 +933,8 @@ public enum TranscriptionService {
 
     public static func parseGeminiASRJSON(_ jsonText: String, chunkIndex: Int = 0) throws -> [SubtitleCue] {
         let raw = try parseGeminiASRRawSegments(jsonText, chunkIndex: chunkIndex)
-        return buildSanitizedCuesFromSegments(raw, maxChunkDurationMs: Int.max)
+        let checked = ASRScreening.review(buildSanitizedCuesFromSegments(raw, maxChunkDurationMs: Int.max))
+        return displayedSegments(checked.cues, durationMs: Int.max)
     }
 
     private static func parseGeminiASRRawSegments(_ jsonText: String, chunkIndex: Int) throws -> [RawASRSegment] {
@@ -920,14 +947,24 @@ public enum TranscriptionService {
         for item in arr {
             let text = (item["text"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { continue }
-            guard let start = item["start_sec"] as? Double, let end = item["end_sec"] as? Double,
-                  start.isFinite, end.isFinite, start >= 0, end > start,
+            guard let start = TaskLifecycleGuards.strictNonNegativeDouble(item["start_sec"]),
+                  let end = TaskLifecycleGuards.strictNonNegativeDouble(item["end_sec"]), end > start,
                   end < Double(Int.max / 2) / 1_000 else {
                 throw TranslationError.malformedJSON(chunkIndex: chunkIndex, detail: "语音片段时间无效")
             }
-            out.append(RawASRSegment(startSec: max(0, start), endSec: max(start + 0.25, end), text: text))
+            out.append(RawASRSegment(startSec: start, endSec: end, text: text))
         }
         return out
+    }
+
+    // Apply a readable minimum only after deciding whether the original sound was speech.
+    private static func displayedSegments(_ cues: [SubtitleCue], durationMs: Int) -> [SubtitleCue] {
+        var shown = boundedCues(cues, durationMs: durationMs)
+        for i in shown.indices {
+            shown[i].index = i + 1
+            shown[i].endMs = min(durationMs, max(shown[i].endMs, shown[i].startMs + 280))
+        }
+        return shown
     }
 
     private static func buildSanitizedCuesFromSegments(_ raw: [RawASRSegment], maxChunkDurationMs: Int) -> [SubtitleCue] {
@@ -935,17 +972,9 @@ public enum TranscriptionService {
         for seg in raw.sorted(by: { $0.startSec < $1.startSec }) {
             let clean = SegmentationAndQC.sanitizeSingleLine(seg.text)
             guard !clean.isEmpty else { continue }
-            // Retain parenthesized dialogue, especially short Japanese asides.
-            let tags = ["music", "applause", "laughter", "silence", "音楽", "音乐", "掌声", "笑声", "拍手"]
-            if tags.contains(where: { clean.lowercased() == "[\($0)]" || clean.lowercased() == "(\($0))" }) { continue }
             guard seg.startSec < Double(maxChunkDurationMs) / 1000 else { continue }
-            var startMs = max(0, Int((seg.startSec * 1000.0).rounded()))
-            var endMs = max(startMs + 280, Int((seg.endSec * 1000.0).rounded()))
-            if maxChunkDurationMs < Int.max {
-                startMs = min(startMs, max(0, maxChunkDurationMs - 200))
-                endMs = min(endMs, maxChunkDurationMs)
-                if endMs <= startMs { endMs = startMs + 200 }
-            }
+            let startMs = max(0, Int((seg.startSec * 1000.0).rounded()))
+            let endMs = min(maxChunkDurationMs, Int((seg.endSec * 1000.0).rounded()))
             cues.append(SubtitleCue(index: cues.count + 1, startMs: startMs, endMs: endMs, sourceText: clean))
         }
         return cues
@@ -972,7 +1001,7 @@ public enum TranscriptionService {
         let modelId = settings.openAIASRModel.isEmpty ? "whisper-1" : settings.openAIASRModel
         let isWhisper1 = modelId.lowercased() == "whisper-1"
 
-        onProgress?(0.04, "正在分析人声能量包络以规划停顿切块与片头检测…")
+        onProgress?(0.04, "正在查找人声停顿和片头对白…")
         let energyBinMs = 100
         let (energyBins, energyDurationMs) = await ForcedAligner.extractAudioEnergyBins(
             from: videoURL,
@@ -1008,7 +1037,7 @@ public enum TranscriptionService {
             return span > 0 && span <= 60_000
         }()
         onProgress?(0.07, timeRangeMs == nil
-            ? (isWhisper1 ? "正在提取音频分块（whisper-1 原生词级时间戳）…" : "正在按人声停顿谷切分 ~60 秒短块（杜绝时间轴漂移）…")
+            ? (isWhisper1 ? "正在提取音频，准备逐词对轴…" : "正按停顿切分音频，每段约 60 秒…")
             : "正在切取目标区间音频…")
         let chunkDir = workingDir.appendingPathComponent("asr_openai_chunks", isDirectory: true)
         var (chunks, totalDuration) = try await extractCompressedAudioChunks(
@@ -1043,7 +1072,7 @@ public enum TranscriptionService {
            let cli = localCLI, let modelURL = localModelURL,
            let firstChunk = chunks.first, firstChunk.offsetMs == 0, firstChunk.durationSeconds >= 18.0 {
             let chunk0DurMs = max(1, Int((firstChunk.durationSeconds * 1000.0).rounded()))
-            onProgress?(0.09, "正在用本机 Metal 预检片头多语种与时间锚点（$0）…")
+            onProgress?(0.09, "本机正在检查片头语种和时间…")
             let initialAnchors = await extractLocalWhisperAnchorWords(
                 cliPath: cli,
                 modelURL: modelURL,
@@ -1094,6 +1123,8 @@ public enum TranscriptionService {
         var totalSaved = 0.0
         var cacheHits = 0
         var apiCalls = 0
+        var rejectedCount = 0
+        var pendingReceipt = false
         var usedNativeTimestamps = false
         var usedMetalAnchors = false
         var usedEnergyIslands = false
@@ -1131,18 +1162,18 @@ public enum TranscriptionService {
                                        terms: chunkPromptHint.isEmpty ? 0 : min(35, glossary.count), title: !videoTitle.isEmpty && !isOpeningChunk && chunkPromptHint.contains(videoTitle), review: reviewIntro)
             }
             if let cached {
-                let shiftedWords = shiftWords(cached.words, byOffsetMs: chunk.offsetMs)
-                allWords.append(contentsOf: shiftedWords)
-                if !shiftedWords.isEmpty {
-                    let built = SegmentationAndQC.segmentWordsIntoCues(
-                        words: shiftedWords,
-                        maxSourceChars: preset.maxSourceCharsPerLine,
-                        maxChineseChars: preset.maxChineseCharsPerLine
-                    )
-                    allCues.append(contentsOf: built)
+                if store?.isAwaitingASRReceipt(for: hash) == true { pendingReceipt = true }
+                // Re-check legacy results locally. Keep the original cache identity and receipt.
+                let screened = ASRScreening.review(cached.cues, words: cached.words)
+                rejectedCount += (cached.screening?.rejectedCount ?? 0) + screened.rejectedCount
+                let localCues: [SubtitleCue]
+                if screened.words.isEmpty {
+                    localCues = screened.cues
                 } else {
-                    allCues.append(contentsOf: shiftCues(cached.cues, byOffsetMs: chunk.offsetMs))
+                    localCues = ASRScreening.regroup(screened.words, segments: screened.cues, preset: preset)
                 }
+                allWords.append(contentsOf: shiftWords(screened.words, byOffsetMs: chunk.offsetMs))
+                allCues.append(contentsOf: shiftCues(localCues, byOffsetMs: chunk.offsetMs))
                 cacheHits += 1
                 totalSaved += cached.savedCostHintUSD
                 onProgress?(pct, "OpenAI 转写第 \(idx + 1)/\(chunks.count) 块命中缓存（$0.00 复用）")
@@ -1251,11 +1282,7 @@ public enum TranscriptionService {
             if parsed.hadNativeTimestamps {
                 usedNativeTimestamps = true
                 if !finalChunkWords.isEmpty {
-                    finalChunkCues = SegmentationAndQC.segmentWordsIntoCues(
-                        words: finalChunkWords,
-                        maxSourceChars: preset.maxSourceCharsPerLine,
-                        maxChineseChars: preset.maxChineseCharsPerLine
-                    )
+                    finalChunkCues = ASRScreening.regroup(finalChunkWords, segments: parsed.fallbackCues, preset: preset)
                 } else if !finalChunkCues.isEmpty {
                     finalChunkCues = SegmentationAndQC.splitAllOverlongCues(finalChunkCues, preset: preset)
                 }
@@ -1263,7 +1290,7 @@ public enum TranscriptionService {
                 // Model returned accurate punctuated text without native timestamps -> Force-align!
                 var anchorWords: [WordTiming] = precomputedAnchorsByIndex[idx] ?? []
                 if anchorWords.isEmpty, canUseLocalMetalAnchors, let cli = localCLI, let modelURL = localModelURL {
-                    onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块正在用本机 Metal 毫秒对轴（$0）…")
+                    onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块正在本机免费对轴…")
                     anchorWords = await extractLocalWhisperAnchorWords(
                         cliPath: cli,
                         modelURL: modelURL,
@@ -1313,7 +1340,7 @@ public enum TranscriptionService {
                     finalChunkWords = aligned.words
                     finalChunkCues = aligned.cues
                 }
-            } else if finalChunkCues.isEmpty,
+            } else if finalChunkCues.isEmpty, parsed.screening.rejectedCount == 0,
                       timeRangeMs == nil,
                       canUseLocalMetalAnchors,
                       let cli = localCLI,
@@ -1322,7 +1349,7 @@ public enum TranscriptionService {
                 // recover speech with $0 local Metal whisper-cli instead of leaving a 55-second blank hole!
                 let activeMs = chunkEnergyBins.filter { $0 >= 0.018 }.count * energyBinMs
                 if activeMs >= 2_200 {
-                    onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块云端返回为空，正在用本机 Metal 自动补漏（$0）…")
+                    onProgress?(min(0.90, pct + 0.01), "第 \(idx + 1)/\(chunks.count) 块没有云端结果，正在本机免费补听…")
                     let fallbackWords = await extractLocalWhisperAnchorWords(
                         cliPath: cli,
                         modelURL: modelURL,
@@ -1351,14 +1378,22 @@ public enum TranscriptionService {
             )
             let chunkCost = priced.costUSD ?? 0
             finalChunkWords = ForcedAligner.boundedWords(finalChunkWords, durationMs: chunkDurMs)
-            finalChunkCues = boundedCues(finalChunkCues, durationMs: chunkDurMs)
+            let screened = ASRScreening.review(
+                boundedCues(finalChunkCues, durationMs: chunkDurMs),
+                words: finalChunkWords)
+            finalChunkCues = screened.cues
+            finalChunkWords = screened.words
+            var report = parsed.screening
+            report.rejectedCount += screened.rejectedCount
+            rejectedCount += report.rejectedCount
             if priced.requiresManualReconciliation {
+                pendingReceipt = true
                 transport.onPending?()
                 store?.markBudgetReservationUnknown(
                     reservationId,
                     detail: "OpenAI 音频未知计价或缺少用量回执 (\(modelId))：audio_in=\(parsed.asrUsage.audioInputTokens), text_in=\(parsed.asrUsage.textInputTokens), in=\(priced.inputTokens), out=\(priced.outputTokens)"
                 )
-                try store?.saveASRCache(hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues, words: finalChunkWords, costUSD: 0)
+                try store?.saveASRCache(hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues, words: finalChunkWords, costUSD: 0, screening: report)
             } else {
                 try store?.saveASRCheckpoint(
                     hash: hash, engine: "openai_whisper", modelId: modelId, cues: finalChunkCues,
@@ -1371,7 +1406,7 @@ public enum TranscriptionService {
                         input: priced.inputTokens,
                         output: priced.outputTokens
                     ),
-                    reservationId: reservationId
+                    reservationId: reservationId, screening: report
                 )
                 transport.onSettled?(chunkCost)
             }
@@ -1384,23 +1419,20 @@ public enum TranscriptionService {
         }
 
         // Strict single-line + overlap sanitization across the entire timeline
-        var mergedCues = SegmentationAndQC.splitAllOverlongCues(allCues, preset: preset)
-        if timeRangeMs != nil {
-            mergedCues = TimelineGapDetector.filterNonSpeechHallucinations(mergedCues)
-        }
-        mergedCues = SegmentationAndQC.fixOverlaps(mergedCues, minGapMs: 40)
+        let pass = ASRScreening.review(allCues, words: allWords)
+        let mergedCues = SegmentationAndQC.splitAllOverlongCues(pass.cues, preset: preset)
 
         let alignmentLabel: String = {
-            if usedMetalAnchors && usedNativeTimestamps { return "原生时间 + Metal 补轴" }
-            if usedMetalAnchors { return "Metal 毫秒强制对轴（$0）" }
-            if usedEnergyIslands { return "声纹语段强制对轴（$0）" }
+            if usedMetalAnchors && usedNativeTimestamps { return "逐词时间与本机补轴" }
+            if usedMetalAnchors { return "本机逐词对轴" }
+            if usedEnergyIslands { return "本机按停顿对轴" }
             if usedNativeTimestamps { return "原生时间戳" }
             return cacheHits > 0 ? "缓存复用" : ""
         }()
 
         var result = TranscriptionResult(
             cues: mergedCues,
-            words: allWords,
+            words: pass.words,
             engineUsed: "openai_whisper",
             modelUsed: modelId,
             audioDurationSeconds: totalDuration,
@@ -1411,6 +1443,9 @@ public enum TranscriptionService {
             rescuedIntroCueCount: 0,
             alignmentMethod: alignmentLabel
         )
+
+        result.rejectedNonSpeechCount = rejectedCount + pass.rejectedCount
+        result.hasPendingReceipt = pendingReceipt
 
         // Automatic Mixed-Language / Japanese Opening Gap Rescue (00:00 -> firstCue.startMs)
         if timeRangeMs == nil && settings.autoRescueIntroGap {
@@ -1471,7 +1506,7 @@ public enum TranscriptionService {
 
         // Route 1: Gemini API key ready (native Japanese/English/Chinese mixed-language recognition over loud BGM)
         if keyStore.hasKey(for: .gemini) {
-            onProgress?(0.93, "检测到片头 \(gapLabel) 有声音但没有字幕，正在准备本机试听…")
+            onProgress?(0.93, "片头 \(gapLabel) 缺字幕，正在准备试听…")
             do {
                 let rescueDir = workingDir.appendingPathComponent("intro_rescue_gemini", isDirectory: true)
                 let gemRes = try await runGeminiAPITranscription(
@@ -1491,6 +1526,8 @@ public enum TranscriptionService {
                     onProgress: nil
                 )
                 rescuedCues = gemRes.cues
+                updated.rejectedNonSpeechCount += gemRes.rejectedNonSpeechCount
+                updated.hasPendingReceipt = updated.hasPendingReceipt || gemRes.hasPendingReceipt
                 updated.actualCostUSD += gemRes.actualCostUSD
                 updated.savedByCacheUSD += gemRes.savedByCacheUSD
                 updated.inputTokens += gemRes.inputTokens
@@ -1523,14 +1560,14 @@ public enum TranscriptionService {
             } catch {
                 // Ambiguous transport/timeout error: do not cascade to another service, but surface warning explicitly.
                 updated.warningMessage = "Gemini 片头补听未收到明确回执：\(error.localizedDescription)"
-                onProgress?(0.94, "片头补听未完成，保留正文。请核实回执后再决定是否重试。")
+                onProgress?(0.94, "已保留正文，重试片头补听前请先核对回执。")
                 return updated
             }
         }
 
         // Route 2: OpenAI voice-isolated rescue (bandpass 120–7500Hz + dynaudnorm + multilingual instruction for gpt-* models)
         if !Task.isCancelled, rescuedCues.isEmpty, keyStore.hasKey(for: .openAI) {
-            onProgress?(0.94, "检测到片头 \(gapLabel) 有声音但没有字幕，正在准备 OpenAI 增强人声试听…")
+            onProgress?(0.94, "片头 \(gapLabel) 缺字幕，正在准备增强试听…")
             do {
                 let rescueDir = workingDir.appendingPathComponent("intro_rescue_openai", isDirectory: true)
                 let (isoSlices, _) = try await extractCompressedAudioChunks(
@@ -1552,7 +1589,10 @@ public enum TranscriptionService {
                                            settings: settings, cached: saved != nil, enhanced: slice.mimeType == "audio/mp3",
                                            terms: 0, title: false, review: reviewIntro)
                     if let saved {
-                        rescuedCues = saved.cues
+                        if store?.isAwaitingASRReceipt(for: hash) == true { updated.hasPendingReceipt = true }
+                        let checked = ASRScreening.review(saved.cues)
+                        rescuedCues = checked.cues
+                        updated.rejectedNonSpeechCount += (saved.screening?.rejectedCount ?? 0) + checked.rejectedCount
                         updated.savedByCacheUSD += saved.savedCostHintUSD
                         updated.cacheHitChunks += 1
                     } else {
@@ -1643,7 +1683,7 @@ public enum TranscriptionService {
 
                         let gapDurMs = max(500, Int((slice.durationSeconds * 1000.0).rounded()))
                         if !parsed.words.isEmpty {
-                            rescuedCues = SegmentationAndQC.segmentWordsIntoCues(words: parsed.words, maxSourceChars: preset.maxSourceCharsPerLine)
+                            rescuedCues = ASRScreening.regroup(parsed.words, segments: parsed.fallbackCues, preset: preset)
                         } else if !parsed.fallbackCues.isEmpty {
                             rescuedCues = SegmentationAndQC.splitAllOverlongCues(parsed.fallbackCues, preset: preset)
                         } else if let plainText = parsed.plainText, !plainText.isEmpty {
@@ -1681,7 +1721,14 @@ public enum TranscriptionService {
                                 rescuedCues = aligned.cues
                             }
                         }
+                        let checked = ASRScreening.review(
+                            rescuedCues, words: parsed.words)
+                        rescuedCues = checked.cues
+                        var report = parsed.screening
+                        report.rejectedCount += checked.rejectedCount
+                        updated.rejectedNonSpeechCount += report.rejectedCount
                         if introPriced.requiresManualReconciliation {
+                            updated.hasPendingReceipt = true
                             transport.onPending?()
                             store?.markBudgetReservationUnknown(
                                 introResId,
@@ -1690,7 +1737,7 @@ public enum TranscriptionService {
                         } else {
                             try store?.saveASRCheckpoint(
                                 hash: hash, engine: "openai_whisper", modelId: rescueModel, cues: rescuedCues,
-                                words: parsed.words, costUSD: cost,
+                                words: checked.words, costUSD: cost,
                                 usage: usage(
                                     usageProject,
                                     engine: "openai_whisper",
@@ -1699,7 +1746,7 @@ public enum TranscriptionService {
                                     input: introPriced.inputTokens,
                                     output: introPriced.outputTokens
                                 ),
-                                reservationId: introResId
+                                reservationId: introResId, screening: report
                             )
                             transport.onSettled?(cost)
                         }
@@ -2136,10 +2183,10 @@ public enum TranscriptionService {
         }
         let durationMs = max(1, Int((chunkDurationSec * 1000).rounded()))
         func times(_ obj: [String: Any], fallback: Int, minimum: Int) -> (Int, Int)? {
-            guard let start = obj["start"] as? Double, start.isFinite, start >= 0, start < chunkDurationSec else { return nil }
+            guard let start = TaskLifecycleGuards.strictNonNegativeDouble(obj["start"]), start < chunkDurationSec else { return nil }
             let s = min(durationMs - 1, Int((start * 1000).rounded()))
-            let end = obj["end"] as? Double ?? 0
-            let e = end > 0 && end.isFinite ? Int((min(end, chunkDurationSec) * 1000).rounded()) : s + fallback
+            let end = TaskLifecycleGuards.strictNonNegativeDouble(obj["end"]) ?? 0
+            let e = end > start ? Int((min(end, chunkDurationSec) * 1000).rounded()) : s + fallback
             return (s, min(durationMs, max(s + minimum, e)))
         }
         var words: [WordTiming] = []
@@ -2147,30 +2194,59 @@ public enum TranscriptionService {
             for item in rawWords {
                 let text = SegmentationAndQC.sanitizeSingleLine(item["word"] as? String ?? "")
                 guard !text.isEmpty else { continue }
-                guard let (s, e) = times(item, fallback: 200, minimum: 40) else { continue }
+                guard let (s, e) = times(item, fallback: 200, minimum: 1) else { continue }
                 words.append(WordTiming(word: text, startMs: s, endMs: e, confidence: 0.96))
             }
         }
-        var fallbackCues: [SubtitleCue] = []
-        if let rawSegs = root["segments"] as? [[String: Any]] {
-            for seg in rawSegs {
-                let text = SegmentationAndQC.sanitizeSingleLine(seg["text"] as? String ?? "")
-                guard !text.isEmpty else { continue }
-                guard let (s, e) = times(seg, fallback: 1000, minimum: 240) else { continue }
-                fallbackCues.append(SubtitleCue(index: fallbackCues.count + 1, startMs: s, endMs: e, sourceText: text))
+        var segments: [SubtitleCue] = []
+        var quality: [ASRSegmentQuality] = []
+        let segmentsJSON = root["segments"] as? [[String: Any]] ?? []
+        for (index, seg) in segmentsJSON.enumerated() {
+            guard let (s, e) = times(seg, fallback: 1000, minimum: 1) else { continue }
+            // A display fallback of 1 s is not evidence that the next line was noise.
+            var limit = e
+            if (TaskLifecycleGuards.strictNonNegativeDouble(seg["end"]) ?? 0) * 1000 <= Double(s) {
+                for next in segmentsJSON.dropFirst(index + 1) {
+                    guard let text = next["text"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                          let start = times(next, fallback: 1, minimum: 1)?.0, start > s else { continue }
+                    limit = min(start, e)
+                    break
+                }
+            }
+            let text = SegmentationAndQC.sanitizeSingleLine(seg["text"] as? String ?? "")
+            let metrics = ASRSegmentQuality(segment: seg, startMs: s, endMs: limit)
+            // A missing transcript must not discard valid word timestamps on its own.
+            guard !text.isEmpty || metrics.shouldReject else { continue }
+            quality.append(metrics)
+            segments.append(SubtitleCue(index: segments.count + 1, startMs: s, endMs: limit, sourceText: text))
+        }
+        let hadTimes = !words.isEmpty || !segments.isEmpty
+        let screened = ASRScreening.review(segments, words: words, quality: quality)
+        var fallbackCues = screened.cues
+        for i in fallbackCues.indices { fallbackCues[i].index = i + 1 }
+        let restored = restorePunctuationFromSegments(words: screened.words, segmentTexts: fallbackCues.map(\.sourceText))
+        var plainText = (root["text"] as? String).map(SegmentationAndQC.sanitizeSingleLine)
+        var rejected = screened.rejectedCount
+        if rejected > 0 {
+            // Never re-align the provider's unfiltered top-level text after rejecting every segment.
+            plainText = fallbackCues.map(\.sourceText).joined(separator: " ")
+        } else if !hadTimes, let text = plainText, !text.isEmpty {
+            let plain = SubtitleCue(index: 1, startMs: 0, endMs: durationMs, sourceText: text)
+            if ASRScreening.review([plain]).cues.isEmpty {
+                plainText = nil
+                rejected = 1
             }
         }
-        let plainText = (root["text"] as? String).map { SegmentationAndQC.sanitizeSingleLine($0) }
-        let hasNative = !words.isEmpty || !fallbackCues.isEmpty
-        let restoredWords = restorePunctuationFromSegments(words: words, segmentTexts: fallbackCues.map(\.sourceText))
-        return OpenAIChunkParseResult(
-            words: ForcedAligner.boundedWords(restoredWords, durationMs: durationMs),
+        var result = OpenAIChunkParseResult(
+            words: ForcedAligner.boundedWords(restored, durationMs: durationMs),
             fallbackCues: boundedCues(fallbackCues, durationMs: durationMs),
             plainText: (plainText?.isEmpty == false) ? plainText : nil,
-            hadNativeTimestamps: hasNative,
+            hadNativeTimestamps: hadTimes,
             billedDurationSeconds: billedSeconds,
             asrUsage: asrUsage
         )
+        result.screening = ASRScreeningReport(rejectedCount: rejected, segments: quality)
+        return result
     }
 
     public static func parseOpenAIVerboseJSON(_ data: Data, chunkDurationSec: Double = 60, chunkIndex: Int = 0) throws -> (words: [WordTiming], fallbackCues: [SubtitleCue]) {
@@ -2970,6 +3046,10 @@ public enum TranscriptionService {
                 onProgress: onProgress
             )
         }
+        let reviewed = ASRScreening.review(res.cues, words: res.words)
+        res.cues = reviewed.cues
+        res.words = reviewed.words
+        res.rejectedNonSpeechCount += reviewed.rejectedCount
         if settings.autoConvertTraditionalToSimplified && SimplifiedChineseConverter.isPredominantlyChinese(res.cues) {
             let conv = SimplifiedChineseConverter.convertASRCuesToSimplified(res.cues)
             res.cues = conv.cues
@@ -3675,7 +3755,7 @@ public enum TranscriptionService {
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: localeId)),
               recognizer.isAvailable, recognizer.supportsOnDeviceRecognition else {
             throw NSError(domain: "Biline.ASR", code: 41, userInfo: [
-                NSLocalizedDescriptionKey: "当前语言的 Apple 原生语音识别暂不可用（\(localeId)）。建议使用 Gemini 或 OpenAI API 转写。",
+                NSLocalizedDescriptionKey: "Apple 暂不支持 \(localeId)，可选其他引擎。",
             ])
         }
 

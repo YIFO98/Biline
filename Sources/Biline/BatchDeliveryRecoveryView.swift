@@ -16,29 +16,29 @@ struct BatchDeliveryRecoveryView: View {
 
         var title: String {
             switch self {
-            case .move: return "请求继续移动原片？"
-            case .archive: return "结束这条旧交付的核对？"
+            case .move: return "继续移动原片？"
+            case .archive: return "结束核对这条旧回执？"
             case .repair: return "修复工程的视频关联？"
             }
         }
 
-        var confirm: String {
+        var confirm: (title: String, accessibilityLabel: String) {
             switch self {
-            case .move: return "加入队列，待确认"
-            case .archive: return "仅归档这条旧回执"
-            case .repair: return "仅修复视频关联"
+            case .move: return ("排队待确认", "加入队列，待确认")
+            case .archive: return ("仅归档旧回执", "仅归档这条旧回执")
+            case .repair: return ("修复视频关联", "仅修复视频关联")
             }
         }
 
         var message: String {
             switch self {
             case .move(let review):
-                return "「\(review.record.title)」已有 \(review.record.outputPaths.count) 件成品。本次批量确认允许移片且文件复核通过后，才会把原片移入字轨回收站。"
+                return "「\(review.record.title)」已有 \(review.record.outputPaths.count) 件成品，须在批量确认中允许移片并校验通过，原片才会移入字轨回收站。"
             case .archive(let review):
                 let name = review.record.outputPaths.first.map { URL(fileURLWithPath: $0).lastPathComponent }
-                return "将「\(review.record.title)」的这条回执移出待核对列表。保留所有文件和当前工程，不会把新稿标为已完成。\n\n\(name ?? "成品") · 共 \(review.record.outputPaths.count) 件"
+                return "仅归档「\(review.record.title)」的旧回执，保留工程和文件，新稿不会标为已完成。\n\n\(name ?? "成品") · 共 \(review.record.outputPaths.count) 件"
             case .repair(let review):
-                return "「\(review.projectTitle)」的原视频路径已失效。将关联到这次交付的成片，保留新稿和交付状态，不再移动文件。\n\(review.record.deliveredVideoURL?.path ?? "")"
+                return "「\(review.projectTitle)」原片路径失效，将关联至以下成片，保留新稿和交付状态，不移动文件。\n\(review.record.deliveredVideoURL?.path ?? "")"
             }
         }
     }
@@ -57,7 +57,7 @@ struct BatchDeliveryRecoveryView: View {
                     if let error {
                         Text(error).foregroundStyle(BilineTheme.red)
                     } else {
-                        Text("核对已有成品不重新转写、翻译或烧录。旧回执可单独结束核对。")
+                        Text("核对成品免费，不重复转写、翻译或烧录。")
                             .foregroundStyle(.secondary)
                         ForEach(reviews) { review in
                             Divider()
@@ -75,7 +75,8 @@ struct BatchDeliveryRecoveryView: View {
             get: { request != nil },
             set: { if !$0 { request = nil } }
         ), presenting: request) { action in
-            Button(action.confirm) { confirm(action) }
+            Button(action.confirm.title) { confirm(action) }
+                .accessibilityLabel(action.confirm.accessibilityLabel)
             Button("取消", role: .cancel) {}
         } message: { action in
             Text(action.message)
@@ -123,13 +124,14 @@ struct BatchDeliveryRecoveryView: View {
                 EmptyView()
             case .resume:
                 if exists {
-                    Text("该工程已在队列。若要核对这次交付，请先从队列移除对应条目。")
+                    Text("请先从队列移除此工程，再核对成品。")
                         .foregroundStyle(.secondary)
                 } else {
                     HStack {
-                        Button(record.movedOriginal ? "原片已移，核对记录" : "核对并保留原片") {
+                        Button(record.movedOriginal ? "核对移片记录" : "核对 · 留原片") {
                             enqueue(review, requestMove: false)
                         }
+                        .accessibilityLabel(record.movedOriginal ? "原片已移，核对记录" : "核对并保留原片")
                         if record.canRequestSourceMove && permitsMove {
                             Button("请求继续移片…") { request = .move(review) }
                         }
@@ -178,7 +180,7 @@ struct BatchDeliveryRecoveryView: View {
             try batch.enqueueRecovery(
                 review.record, store: state.store, allowSourceMove: requestMove, confirmedReview: review
             )
-            state.showToast("已加入核对队列。请查看明细并确认。")
+            state.showToast("已加入核对队列，请查看明细再确认。")
         } catch {
             state.showToast(error.localizedDescription)
         }

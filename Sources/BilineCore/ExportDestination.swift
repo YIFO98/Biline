@@ -97,9 +97,9 @@ public struct ExportDestination: Sendable {
             case .notRegularFile: return "不能覆盖文件夹、符号链接或特殊文件，请更换导出位置。"
             case .destinationChanged: return "导出期间目标文件已被更改，已保留现有文件。请换名重试。"
             case .existingFileCollision(let name):
-                return "目标目录已存在同名交付文件「\(name)」，已停止覆盖以保护既有成品。请改用新名称或通过「另存为…」确认替换。"
+                return "已保留同名文件「\(name)」，请改名或用「另存为」确认替换。"
             case .stagedArtifactChanged(let name):
-                return "暂存成品「\(name)」在发布前已发生变化或损坏，已中止整组发布并保留原有文件。"
+                return "「\(name)」已变更或损坏，整组导出已停止，原文件保留。"
             }
         }
     }

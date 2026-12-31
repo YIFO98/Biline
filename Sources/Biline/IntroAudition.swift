@@ -76,7 +76,7 @@ final class IntroAudition: ObservableObject {
                 }
             }
         } catch {
-            issue = "此段在本机无法播放。可重试或跳过，当前不会上传。"
+            issue = "本机无法试听，未上传，可重试或跳过。"
             heard = false
             playing = false
         }
@@ -128,7 +128,7 @@ struct IntroAuditionSheet: View {
 
     private var action: String {
         #if BILINE_OFFLINE_TESTS
-        return "确认演练 · 不发送"
+        return "确认演练"
         #else
         return proposal.cached ? "确认使用缓存" : "确认发送到 \(proposal.provider.displayName)"
         #endif
@@ -136,8 +136,8 @@ struct IntroAuditionSheet: View {
 
     var body: some View {
         VStack(alignment:.leading,spacing:15) {
-            Text("先听一下片头").font(.title2.weight(.semibold))
-            Text("可能是对白，也可能只是音乐或音效。跳过不会发送这段补听请求。")
+            Text("片头试听").font(.title2.weight(.semibold))
+            Text("听到对白再确认，跳过就不发送这段音频。")
                 .foregroundStyle(.secondary)
             VStack(alignment:.leading,spacing:12) {
                 HStack {
@@ -147,7 +147,7 @@ struct IntroAuditionSheet: View {
                     }
                     Toggle("试听静音", isOn: Binding(get: { audition.isMuted }, set: { audition.setMuted($0) }))
                         .toggleStyle(.switch).controlSize(.small)
-                        .help("仅控制本次片头试听，不更改播放器或系统音量")
+                        .help("仅影响本次试听，不改系统音量")
                     Spacer()
                     Text("\(PacificTime.formatTimecode(ms:proposal.startMs)) – \(PacificTime.formatTimecode(ms:proposal.endMs))")
                         .monospacedDigit()
@@ -161,25 +161,25 @@ struct IntroAuditionSheet: View {
                 .frame(height:5)
                 .accessibilityLabel("试听进度")
                 .accessibilityValue("\(Int(audition.fraction*100))%")
-                Text(proposal.enhanced ? "试听的是本机增强后的上传音频。" : "音频只在你按下试听时播放。")
+                Text(proposal.enhanced ? "试听的是本机增强后的音频。" : "点「本机试听」播放。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             .padding(14).background(.quaternary,in:RoundedRectangle(cornerRadius:10))
             HStack {
                 Text("\(proposal.provider.displayName) · \(proposal.model)").fontWeight(.medium)
                 Spacer()
-                Text(proposal.cached ? "复用缓存 · $0" : String(format:"预估 $%.5f", proposal.estimateUSD))
+                Text(proposal.cached ? "复用缓存 · $0" : String(format:"预计 $%.5f", proposal.estimateUSD))
                     .monospacedDigit()
             }
             #if BILINE_OFFLINE_TESTS
-            Text("离线演练 · 仅演示确认流程，不发送音频，不扣费。")
+            Text("离线演练不发音频，不扣费。")
             #else
             if proposal.cached {
-                Text("使用已保存结果，无需再次发送。")
+                Text("复用已存结果，无需再次发送。")
             } else {
-                Text("将发送至 \(proposal.endpointHost)，仅本次有效。")
-                Text("内容包括当前音频" + (proposal.includesTitle ? "、片名" : "") +
-                     (proposal.glossaryTerms > 0 ? "和最多 \(proposal.glossaryTerms) 条术语提示。" : "。"))
+                Text("仅本次发送至 \(proposal.endpointHost)。")
+                Text("发送本段音频" + (proposal.includesTitle ? "、片名" : "") +
+                     (proposal.glossaryTerms > 0 ? "及最多 \(proposal.glossaryTerms) 条术语提示。" : "。"))
             }
             #endif
             if let issue = audition.issue { Text(issue).foregroundStyle(.red) }
@@ -190,6 +190,9 @@ struct IntroAuditionSheet: View {
                 if !audition.heard { Text("试听后才能确认").font(.caption).foregroundStyle(.secondary) }
                 Button(action) { audition.end(proposal.id,approve:true) }
                     .buttonStyle(.borderedProminent)
+                    #if BILINE_OFFLINE_TESTS
+                    .accessibilityLabel("确认演练 · 不发送")
+                    #endif
                     .disabled(!audition.heard || audition.offer?.id != proposal.id)
             }
         }
@@ -218,8 +221,8 @@ extension AppState {
                                     model:cost.modelId,endpointHost:"离线模拟",estimateUSD:cost.estimatedCostUSD,
                                     cached:false,enhanced:false,glossaryTerms:0,includesTitle:false)
             let choice = await introAudition.ask(review, muted: isMuted, volume: volume)
-            showToast(choice == .skip ? "已跳过，未发送" : "试听确认完成，未发送、未扣费")
-        } catch { showToast("无法准备试听，请检查测试片音轨。") }
+            showToast(choice == .skip ? "已跳过，未发送" : "已确认试听，未发送、未扣费")
+        } catch { showToast("无法准备试听，请检查音轨。") }
     }
 }
 #endif
